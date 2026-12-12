@@ -1,0 +1,147 @@
+# HexEn — Bring Your Own DLSS 5 Weights (Public User Guide)
+
+This repository does **not** ship proprietary NVIDIA weights or copyrighted game screenshots. You can convert your own local copy of NVIDIA's DLSS 5 Neural Rendering DLL (`nvngx_dlssnr.dll`) — supporting **both** **`preset-b`** (`WEIGHTS_CC_SMALL_FP8`, 31 blocks / `114.14M` params) and **`preset-a`** (`WEIGHTS_HT`, 71 blocks / `145.76M` params) — directly into a Hexagon V81-optimized unified `1× + 2×` ladder bundle.
+
+> **Note on NVIDIA DLL versions**: `nvngx_dlssnr.dll` `310.9.16.0+` ships **both** `WEIGHTS_HT` (Preset A) and `WEIGHTS_CC_SMALL_FP8` (Preset B) inside the same DLL — you can convert either or both from one file and hot-swap between them live in-game inside the `Insert` control panel. Earlier `310.8.0` DLLs ship `WEIGHTS_HT` (Preset A) only and are auto-detected automatically.
+
+## Prerequisites
+- **Hardware**: Snapdragon X2 Elite / X2 Elite Extreme (Hexagon V81 NPU, Windows 11 ARM64)
+- **Qualcomm QAIRT / QNN SDK** (`2.53.0.261127` recommended; `2.51.40+` supported) — set `QAIRT_SDK_ROOT` (or pass `--qnn-sdk`, or place under `tooling/sdk/qairt/<version>`)
+- **Python 3.12+** (`numpy`, `pillow`, `scipy`)
+- **Your own `nvngx_dlssnr.dll`** (or a `.zip` containing it, or an already-extracted `preset-a` / `preset-b` directory)
+
+> **Preflight Version Check**: Both `convert_dlss5_weights` and `run_universal_overlay` automatically audit your Windows 11 ARM64 build, Hexagon V81 NPU & Adreno drivers, FastRPC ION runtime, QAIRT SDK, ARM64 compiler, and Python packages at startup (warning with direct download links if anything is outdated). You can also run `python -m scripts.check_dependencies` anytime.
+
+> **Safety**: `nvngx_dlssnr.dll` is **never loaded or executed**. `nrprobe/dlss5_extractor.py` statically parses the PE32+ resource section as raw data and strictly validates every tensor against the expected `preset-a` (71 blocks / 153 tensors) or `preset-b` (31 blocks / 77 tensors) binary layout.
+
+---
+
+## Step 1: Convert & Compile Your DLSS 5 Weights for Hexagon V81
+
+### Fastest Way — Interactive Windows File Picker (`HexEn.ps1` / `onboard_dlss5`)
+```powershell
+# Opens a native Windows file picker for nvngx_dlssnr.dll, detects Preset B & Preset A,
+# compiles into models\, and launches HexEn automatically:
+.\HexEn.ps1 --onboard
+
+# Or pass your DLL path directly and convert BOTH Preset B and Preset A in one command:
+python -m scripts.onboard_dlss5 --weights "C:\path\to\nvngx_dlssnr.dll" --preset both --launch
+```
+
+Every converted bundle receives the full Hexagon V81 V3.6 + `QAIRT 2.53.0` optimization pipeline:
+- **100%-exact Split-Alpha SmoothQuant `D_k`**, **full-resolution `m30`/`m70` `sc_in` merge-scale folding**, and **zero-op per-head `Q_h/K_h` dynamic-range equilibration** (`>140 dB` FP32 mathematical equivalence).
+- **Single-op `Gelu(0.61400 · x) · 2.91784`** on `U8` FFN blocks (`+4.05 dB` closer to native `cubic_silu` than 2-op `Sigmoid+Mul`) + **`W4-MSE` (`BW_AXIS_SCALE_OFFSET` `bitwidth=4`)** on the `100.7M`-param `C=1024` ViT.
+- **Per-graph `ENABLE_DLBC`** on spill-bearing resolutions, **`HMX_TIMEOUT_INTERVAL_US = 30000`**, **`sleepLatency = 10`**, and **zero-copy FastRPC cached ION shared memory** (`libcdsprpc.dll` `QNN_MEM_TYPE_ION`).
+
+### Option A — DLSS 5 `preset-b` (Fastest Real-Time, 31 Blocks / `114.14M` Params)
+```powershell
+# Full 5-resolution unified 1x + 2x ladder (320/384/448/512/640 -> 12 live presets, ~18 min compile):
+python -m scripts.convert_dlss5_weights `
+  --weights "C:\path\to\nvngx_dlssnr.dll" `
+  --preset preset-b `
+  --profile unified `
+  --output models\dlss5_presetb_unified
+
+# Faster 3-resolution ladder (320/384/512 -> 8 live presets, ~9 min compile):
+python -m scripts.convert_dlss5_weights `
+  --weights "C:\path\to\nvngx_dlssnr.dll" `
+  --preset preset-b `
+  --profile fast `
+  --output models\dlss5_presetb_fast
+
+# Maximum-fidelity W8 ViT ladder (384/512/640, +2-3 dB PSNR on dark shadows):
+python -m scripts.convert_dlss5_weights `
+  --weights "C:\path\to\nvngx_dlssnr.dll" `
+  --preset preset-b `
+  --profile hq `
+  --output models\dlss5_presetb_hq
+```
+
+### Option B — DLSS 5 `preset-a` (Deeper 71-Block / `145.76M`-Param `WEIGHTS_HT` — Full 5-Res Parity)
+Uses our Hexagon V81 `preset-a` optimizations: **flicker-free `ALL-71 U16` activations (`W8A16` on `C=512..32` + `W4A16-MSE` on the `100.7M` `C=1024` ViT, `Sigmoid+Mul`, `10%` range margin)** to eliminate 71-block `U8` quantization-staircase flicker (`16.4×` lower `±1 LSB` dither jump), `M4_bprep_win1` channel-wide window packing on `C>=256` (`12,844 → 6,332–7,248` QNN nodes), 71-block Split-Alpha SmoothQuant `D_k`, full-res `m70` `sc_in` folding, per-head `Q/K` equilibration, `ENABLE_DLBC` on `384..640`, per-graph `O=2` + VTCM-resident strips on `g_640` (`15.4×` less DDR spill than `O=1`), and 16-frame 3D-lit zero-copyright calibration with exact per-head `V_h` convex-hull bounds.
+
+```powershell
+# Default: Full 5-resolution Preset-A parity ladder (320/384/448/512/640 -> all 12 live 1x + 2x presets):
+python -m scripts.convert_dlss5_weights `
+  --weights "C:\path\to\nvngx_dlssnr.dll" `
+  --preset preset-a `
+  --profile unified `
+  --output models\dlss5_preseta_unified
+
+# Faster compile: 3-resolution Preset-A ladder (320/384/512 -> 8 live presets):
+python -m scripts.convert_dlss5_weights `
+  --weights "C:\path\to\nvngx_dlssnr.dll" `
+  --preset preset-a `
+  --profile fast `
+  --output models\dlss5_preseta_fast
+
+# Studio-grade ALL-71 U16 + W8A16 ViT Preset-A HQ mode (upgrades ViT from W4A16 -> W8A16, 45+ dB fidelity):
+python -m scripts.convert_dlss5_weights `
+  --weights "C:\path\to\nvngx_dlssnr.dll" `
+  --preset preset-a `
+  --profile hq `
+  --resolutions 320,384 `
+  --output models\dlss5_preseta_hq
+```
+
+### Option C — Studio `4K` (`3840×2160`) Still-Image Reference (`--profile ref4k`)
+Builds dedicated studio-grade `4K` UHD reference bundles (**Preset B 4K**: `W8-HQ` `512/640/960` monolithic + `1x_4k_ref` `2.31 s` / `2x_4k_ref` `4.63 s`; **Preset A 4K**: `ALL-71 U16 + W8A16` `384/512/640` monolithic + `1x_4k_ref` `7.07–8.05 s` / `2x_4k_ref` `16.12 s`) using Global-Anchored Overlapped-Tile synthesis (`Smooth_R(E_global) + (E_tile - Smooth_R(E_tile))` + 2D Hann feathering) for seamless 1:1 `4K` pixel-pitch relighting on still images and paused games:
+
+```powershell
+# Build BOTH Preset B 4K and Preset A 4K Reference bundles into models\dlss5_preset{b,a}_4k_ref:
+python -m scripts.convert_dlss5_weights `
+  --weights "C:\path\to\nvngx_dlssnr.dll" `
+  --preset both `
+  --profile ref4k
+
+# Or via the interactive onboarding wizard (choose option [4] Full Suite):
+.\HexEn.ps1 --onboard
+```
+*(In the live `Insert` overlay panel, check the **`[✓] Sync`** checkbox, select **`Preset B 4K`** or **`Preset A 4K`** in the `2×2` Model Family bar, and click **`1x 4K`** or **`2x 4K`** on any still image — Hexagon V81 renders once, returns to `0%` NPU static hold, and recomposes Split / Cursor Wipe / Loupe / X-Ray / `[Snap PNG]` at 120 Hz with `0` extra NPU calls!)*
+
+> **Tip**: Any bundles placed inside `models\<name>\` are **automatically discovered** as clickable **Model Family** tabs inside the live `Insert` overlay control panel!
+
+### Optional Calibration & Conversion Flags
+- `--preset auto|preset-a|preset-b|both`: Auto-detects the preset in a DLL or extracted folder (`both` converts Preset B → `models\dlss5_presetb_unified` and Preset A → `models\dlss5_preseta_unified`, or `*_4k_ref` with `--profile ref4k`, sequentially from a single `310.9.16+` DLL!).
+- `--profile unified|fast|hq|ref4k`: Selects the resolution ladder and quantization tier (`unified` = 5-res 12-preset parity for both Preset B & Preset A; `ref4k` = Studio `4K` `3840×2160` still-image reference).
+- `--output <dir>`: Defaults to `models\dlss5_preset{b,a}_unified` (or `models\dlss5_preset{b,a}_4k_ref` for `--profile ref4k`) when omitted.
+- `--calib-dir "C:\path\to\screenshots"`: Mixes up to 8 of your own PNG/JPG game screenshots with the built-in zero-copyright procedural HDR/3D calibration suite for game-specific quantization tuning.
+- `--resolutions 320,384,512`: Pick any custom subset of `{288, 320, 384, 448, 512, 640, 960, 1280}`.
+- `--wbits-512 4`: Optional `preset-a` flag to quantize `C=512` dense convs to `W4-MSE` (`-12.4 MB` per graph; default `8` for peak PSNR and speed).
+- `--qnn-sdk "C:\Qualcomm\AIStack\QAIRT\2.53.0.261127"`: Explicitly specify the QAIRT SDK path if not in `QAIRT_SDK_ROOT` / `tooling/sdk/qairt`.
+- `--extract-stages`: Also save extracted `manifest.json` + `model/stage-*.bin` files inside `<output>\extracted_<preset>`.
+
+---
+
+## Step 2: Launch the Real-Time Unified `1× + 2×` Overlay
+
+```powershell
+# Easiest: 1-click launcher (auto-discovers your compiled models\ bundles and starts whole-screen --sync):
+.\HexEn.ps1
+
+# Or directly via Python (auto-discovers models\dlss5_presetb_unified):
+python -m scripts.run_universal_overlay --sync --threads 8
+
+# Or launch a specific bundle explicitly:
+python -m scripts.run_universal_overlay --model-dir models\dlss5_preseta_unified --sync --threads 8
+
+# Lock directly onto a specific game window (use Borderless Windowed mode in-game):
+python -m scripts.run_universal_overlay --model-dir models\dlss5_presetb_unified --title "Cyberpunk" --sync --threads 8
+
+# Start with a 50/50 Split-Screen A/B comparison wipe on a specific preset:
+python -m scripts.run_universal_overlay --model-dir models\dlss5_presetb_unified --preset 1x_384 --split 50 --sync --threads 8
+```
+
+### Real-Time Overlay Controls & Hotkeys
+- **`Insert`** or **`Ctrl+Alt+M`**: Show / Hide the floating **`1× + 2×` Ladder & Model Family Control Panel** (shows active Preset A/B + zero-copy `ION` telemetry, excluded from capture via `WDA_EXCLUDEFROMCAPTURE`, clickable without stealing game focus, draggable by title bar with persistent position).
+- **`Ctrl+Alt+F5`** (or click top **Model Family** tabs): Hot-swap live between **Preset B ↔ Preset A ↔ User `models\*` Bundles** without losing game window capture.
+- **`Ctrl+Alt+PgUp` / `Ctrl+Alt+PgDn`**: Step UP / DOWN through all `1×` and `2×` presets live (`0.0 ms` switch).
+- **`Ctrl+Alt+2`**: Quick toggle between **`1×` ↔ `2×`** pass look.
+- **`Ctrl+Alt+C`** (or click **`[Split]`**): Cycle live **Split-Screen A/B Comparison Wipe** (`OFF → 50% → 25% → 75%`; raw game on left, DLSS 5 Hexagon V81 on right).
+- **`Ctrl+Alt+S`** (or **`[✓] Sync`** checkbox in the `Insert` panel): Live toggle **`[✓] Sync`** (0-lag lockstep + crisp 1-shot still-image & `4K` rendering) ↔ **Async** (unblocked native panel FPS).
+- **`Ctrl+Alt+F8`**: Toggle Enhancement ON / Bypass (`0%` NPU when bypassed).
+- **`Ctrl+Alt+F7`**: Toggle Fast Surface-Match FP16 Bilinear ↔ Native 4-Tap 3-Channel FP16 RGB-JBU.
+- **`Ctrl+Alt+F9` / `F10`**: Strength `-10%` / `+10%` (persisted automatically in `overlay_prefs.json`; pass `--no-prefs` to disable).
+- **`Ctrl+Alt+F11`**: Cycle Boost (`1.00× / 1.35× / 1.75× / 0.75×`).
+- **`Ctrl+Alt+F6`**: Toggle locking onto the currently focused foreground window ↔ whole-screen Monitor mode.
+- **`Ctrl+Alt+F12`**: Exit cleanly.

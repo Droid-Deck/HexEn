@@ -1,0 +1,722 @@
+"""Universal Any-App (Full-Screen or Windowed) CPU+Hexagon V81 Click-Through Overlay Launcher.
+
+Auto-builds `results/universal_hexagon_overlay/universal_hexagon_overlay.exe` if needed,
+lists active Windows applications, and launches the zero-GPU-contention click-through overlay
+running StudentV7 Apex (default) or StudentV6 HMX64 on Hexagon V81 + ARM64 NEON.
+
+Usage examples:
+  # Whole-screen Monitor 0 (default — works for ANY borderless/windowed app via WDA_EXCLUDEFROMCAPTURE):
+  python -m scripts.run_universal_overlay --sync --threads 8
+
+  # Interactive window/monitor picker:
+  python -m scripts.run_universal_overlay --pick --sync --threads 8
+
+  # Explicit monitor index (e.g., Monitor 0 or Monitor 1):
+  python -m scripts.run_universal_overlay --monitor 0 --sync --threads 8
+
+  # Attach to any window by title substring (case-insensitive):
+  python -m scripts.run_universal_overlay --title "Returnal" --sync --threads 8
+  python -m scripts.run_universal_overlay --title "Xonotic" --native
+
+  # Attach to whichever window you focus next (or press Ctrl+Alt+F6 anytime to toggle window/whole-screen):
+  python -m scripts.run_universal_overlay --active --sync --threads 8
+
+  # Automated silicon + DWM end-to-end self-test (windowed, resize, bypass, monitor):
+  python -m scripts.run_universal_overlay --self-test
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+from ctypes import wintypes
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from nrprobe.dependency_check import resolve_runtime_sdk, sdk_htp_environment, warn_if_insufficient
+from scripts import attention_modes
+
+
+def _discover_compiler() -> Path:
+    env_cxx = os.environ.get("HEXEN_CXX")
+    if env_cxx and Path(env_cxx).is_file():
+        return Path(env_cxx).resolve()
+    tc_root = ROOT / "tooling" / "native_toolchain"
+    if tc_root.is_dir():
+        matches = sorted(tc_root.glob("**/aarch64-w64-mingw32-clang++.exe"), reverse=True)
+        if matches:
+            return matches[0]
+    which = shutil.which("aarch64-w64-mingw32-clang++") or shutil.which("clang++")
+    if which:
+        return Path(which)
+    return (
+        ROOT
+        / "tooling"
+        / "native_toolchain"
+        / "llvm-mingw-20261020-ucrt-aarch64"
+        / "bin"
+        / "aarch64-w64-mingw32-clang++.exe"
+    )
+
+
+def _discover_qnn_include() -> Path:
+    for env_k in ("QAIRT_SDK_ROOT", "QNN_SDK_ROOT"):
+        v = os.environ.get(env_k)
+        if v:
+            inc = Path(v).resolve() / "include" / "QNN"
+            if (inc / "QnnInterface.h").is_file():
+                return inc
+    for base in (
+        ROOT / "qairt",
+        ROOT / "tooling" / "sdk" / "qairt",
+        Path(r"C:\Qualcomm\AIStack\QAIRT"),
+        Path(r"C:\Program Files\Qualcomm\AIStack\QAIRT"),
+    ):
+        if base.is_dir():
+            for d in sorted(base.iterdir(), reverse=True):
+                inc = d / "include" / "QNN"
+                if (inc / "QnnInterface.h").is_file():
+                    return inc
+    return ROOT / "tooling" / "sdk" / "qairt" / "2.53.0.261127" / "include" / "QNN"
+
+
+COMPILER = _discover_compiler()
+QNN_INCLUDE = _discover_qnn_include()
+CAPTURE_HEADERS = ROOT / "tooling" / "capture_headers"
+NATIVE_DIR = ROOT / "native"
+THIRD_PARTY_HEADERS = NATIVE_DIR / "third_party"
+OUT_DIR = ROOT / "results" / "universal_hexagon_overlay"
+EXE_PATH = OUT_DIR / "universal_hexagon_overlay.exe"
+PORTABLE_BIN_EXE = ROOT / "bin" / "universal_hexagon_overlay.exe"
+
+MODEL_CONFIGS = {
+    "unified": ROOT / "results" / "teacher_hexagon_v35" / "v35_unified_ladder",
+    "unified_preseta": ROOT / "results" / "teacher_hexagon_v35_preseta" / "v35_preseta_unified_ladder",
+    "unified_4k": ROOT / "results" / "teacher_hexagon_v35" / "v35_4k_ref_ladder",
+    "unified_preseta_4k": ROOT / "results" / "teacher_hexagon_v35_preseta" / "v35_preseta_4k_ref_ladder",
+    "v8": ROOT / "results" / "student_v8_apex_worker_r3" / "hexagon",
+    # V3.5 Optimized 1-Pass Pure-Hexagon (SmoothQuant + Gelu + U8-skip + W4/W8 ViT, 0% GPU, <3% CPU)
+    "teacher_v35_384": ROOT / "results" / "teacher_hexagon_v35" / "v35_pure_384_turbo",
+    "teacher_v35_384_hq": ROOT / "results" / "teacher_hexagon_v35" / "v35_pure_384_hq",
+    "teacher_v35_512": ROOT / "results" / "teacher_hexagon_v35" / "v35_pure_512_turbo",
+    "teacher_v35_640": ROOT / "results" / "teacher_hexagon_v35" / "v35_pure_640_turbo",
+    "teacher_v35_640_hq": ROOT / "results" / "teacher_hexagon_v35" / "v35_pure_640_hq",
+    # V3.5 Single-Graph Concatenated 2x-Pass Pure-Hexagon (1 QNN call, 100% shared 114.14M weights!)
+    "teacher_v35_2x_384": ROOT / "results" / "teacher_hexagon_v35" / "v35_2x_384_ultra",
+    "teacher_v35_2x_384_hq": ROOT / "results" / "teacher_hexagon_v35" / "v35_2x_384_hq",
+    "teacher_v35_2x_512": ROOT / "results" / "teacher_hexagon_v35" / "v35_2x_384_512_turbo",
+    "teacher_v35_2x_640": ROOT / "results" / "teacher_hexagon_v35" / "v35_2x_384_640_turbo",
+    # V3 & V2 & Hybrid & Student baselines (immutable)
+    "teacher_pure_v3": ROOT / "results" / "teacher_hexagon_v3" / "v3_pure_384_turbo",
+    "teacher_pure_512_v3": ROOT / "results" / "teacher_hexagon_v3" / "v3_pure_512_turbo",
+    "teacher_pure_640_v3": ROOT / "results" / "teacher_hexagon_v3" / "v3_pure_640_turbo",
+    "teacher_pure": ROOT / "results" / "teacher_hexagon_v2" / "v2_pure_384_golden",
+    "teacher_pure_512_turbo": ROOT / "results" / "teacher_hexagon_v2" / "v2_pure_512_turbo",
+    "teacher_pure_512": ROOT / "results" / "teacher_hexagon_v2" / "v2_pure_512_golden",
+    "teacher_pure_640": ROOT / "results" / "teacher_hexagon_v2" / "v2_pure_640_turbo",
+    "teacher_pure_640_hq": ROOT / "results" / "teacher_hexagon_v2" / "v2_pure_640_golden",
+    "teacher_fast": ROOT / "results" / "teacher_hexagon_opt" / "real_hybrid_384",
+    "teacher_512": ROOT / "results" / "teacher_hexagon_opt" / "real_hybrid_512",
+    "teacher": ROOT / "results" / "teacher_hexagon_opt" / "real_hybrid_640",
+    "teacher2x": ROOT / "results" / "teacher_hexagon_opt" / "real_hybrid_640",
+    "v7": ROOT / "results" / "returnal_suit_lighting_capture" / "student_v7_apex_worker" / "hexagon",
+    "v6": ROOT / "results" / "returnal_suit_lighting_capture" / "student_v6_hmx64_worker" / "hexagon",
+}
+
+DEFAULT_THREADS = {
+    "unified": 4,                 # Unified Preset-B 5-Res 1x+2x Hexagon V81 Ladder (12 live presets, 0-ms switching + Insert UI!)
+    "unified_preseta": 4,         # Unified Preset-A (71-blk, 145.8M) 5-Res 1x+2x Hexagon V81 Ladder (12 live presets + Insert UI!)
+    "unified_4k": 8,              # Preset-B 4K Still-Image Reference Ladder (high-res monolithic + 3840x2160 1x/2x tiled ref)
+    "unified_preseta_4k": 8,      # Preset-A 4K Still-Image Reference Ladder (high-res monolithic + 3840x2160 1x/2x tiled ref)
+    "teacher_v35_384": 4,         # V3.5 1x 384x224 Turbo (8.85 ms / 113 Hz NPU, 70.7 MB, fastest --sync!)
+    "teacher_v35_384_hq": 4,      # V3.5 1x 384x224 HQ (9.83 ms / 102 Hz NPU, 45.5/41.8 dB sub-10ms sweet spot!)
+    "teacher_v35_512": 4,         # V3.5 1x 512x288 Turbo (14.67 ms / 68 Hz NPU, 74.6 MB, 47.1/38.8 dB!)
+    "teacher_v35_640": 4,         # V3.5 1x 640x360 Turbo (22.58 ms / 44 Hz NPU, 79.9 MB, 44.8/39.6 dB native DLSS 5!)
+    "teacher_v35_640_hq": 4,      # V3.5 1x 640x360 HQ (23.74 ms / 42 Hz NPU, 47.5/38.9 dB native DLSS 5 HQ!)
+    "teacher_v35_2x_384": 4,      # V3.5 2x Single-Graph 384->384 Ultra (20.08 ms / 50 Hz NPU, 80.5 MB shared!)
+    "teacher_v35_2x_384_hq": 4,   # V3.5 2x Single-Graph 384->384 HQ (20.77 ms / 48 Hz NPU, 128 MB shared W8!)
+    "teacher_v35_2x_512": 4,      # V3.5 2x Single-Graph 384->512 (29.61 ms / 34 Hz NPU, 85.1 MB shared!)
+    "teacher_v35_2x_640": 4,      # V3.5 2x Single-Graph 384->640 (43.76 ms / 23 Hz NPU, 91.5 MB shared native 640!)
+    "teacher_pure_v3": 4,         # V3 Pure Hexagon 384x224 (10.7 ms / 93 Hz NPU, 43.6 dB, fastest --sync lockstep!)
+    "teacher_pure_512_v3": 4,     # V3 Pure Hexagon 512x288 (17.9 ms / 56 Hz NPU, 44.0/38.2 dB, 7.2x less spill!)
+    "teacher_pure_640_v3": 4,     # V3 Pure Hexagon 640x360 (25.9 ms / 39 Hz NPU, 45.5/40.4 dB native DLSS 5!)
+    "teacher_pure": 4,            # 100% Pure Hexagon V81 384x224 (12.0 ms / 84 Hz NPU, 43.4 dB, <5% CPU, 0% GPU)
+    "teacher_pure_512_turbo": 4,  # 100% Pure Hexagon V81 512x288 (16.7 ms / 60 Hz NPU, 43.6 dB, <5% CPU, 0% GPU)
+    "teacher_pure_512": 4,        # 100% Pure Hexagon V81 512x288 (20.1 ms / 50 Hz NPU, 45.1 dB, <5% CPU, 0% GPU)
+    "teacher_pure_640": 4,        # 100% Pure Hexagon V81 640x360 Native DLSS 5 (24.2 ms / 41 Hz NPU, 44.9 dB, <5% CPU, 0% GPU)
+    "teacher_pure_640_hq": 4,     # 100% Pure Hexagon V81 640x360 Native DLSS 5 HQ (30.0 ms / 33 Hz NPU, 47.6 dB, <5% CPU, 0% GPU)
+    "teacher_fast": 6,            # 384x224 Hybrid (5.2 ms NPU, leaves 12 Oryon cores free for games)
+    "teacher_512": 8,             # 512x288 Hybrid (8.8 ms NPU, leaves 10 Oryon cores free for games)
+    "teacher": 10,                # 640x360 Hybrid (11.9 ms NPU, leaves 8 Oryon cores free for games)
+    "teacher2x": 10,              # 640x360 2x Hybrid
+    "v8": 8,
+    "v7": 8,
+    "v6": 8,
+}
+
+SOURCES = [
+    NATIVE_DIR / "universal_hexagon_overlay.cpp",
+    NATIVE_DIR / "unified_overlay_panel.hpp",
+    NATIVE_DIR / "overlay_post_view.hpp",
+    NATIVE_DIR / "overlay_extras.hpp",
+    NATIVE_DIR / "overlay_idle.hpp",
+    NATIVE_DIR / "qnn_ion_shm.hpp",
+    NATIVE_DIR / "qnn_dep_check.hpp",
+    NATIVE_DIR / "universal_v7_engine.hpp",
+    NATIVE_DIR / "universal_v8_engine.hpp",
+    NATIVE_DIR / "universal_teacher_engine.hpp",
+    NATIVE_DIR / "returnal_fast_pool.hpp",
+    THIRD_PARTY_HEADERS / "json.hpp",
+]
+
+
+def resolve_default_bundle(model_key: str) -> Path:
+    """Resolve default model directory, preferring user-onboarded bundles in models/ before local results/."""
+    def _ready(p: Path) -> bool:
+        return (p / "context" / "context.bin").is_file()
+
+    if model_key == "unified":
+        models_dir = ROOT / "models"
+        ordered = [
+            models_dir / "dlss5_presetb_unified",
+            MODEL_CONFIGS["unified"],
+            models_dir / "dlss5_preseta_unified",
+        ]
+        if models_dir.is_dir():
+            ordered.extend(sorted(d for d in models_dir.iterdir() if d.is_dir()
+                                  and not d.name.endswith(("_narrow", "_clipped"))))
+        ordered.append(MODEL_CONFIGS["unified_preseta"])
+        for cand in ordered:
+            if _ready(cand):
+                return cand
+        return models_dir / "dlss5_presetb_unified"
+
+    if model_key == "unified_preseta":
+        for cand in (ROOT / "models" / "dlss5_preseta_unified", MODEL_CONFIGS["unified_preseta"]):
+            if _ready(cand):
+                return cand
+        return ROOT / "models" / "dlss5_preseta_unified"
+
+    if model_key == "unified_4k":
+        for cand in (ROOT / "models" / "dlss5_presetb_4k_ref", MODEL_CONFIGS["unified_4k"]):
+            if _ready(cand):
+                return cand
+        return ROOT / "models" / "dlss5_presetb_4k_ref"
+
+    if model_key == "unified_preseta_4k":
+        for cand in (ROOT / "models" / "dlss5_preseta_4k_ref", MODEL_CONFIGS["unified_preseta_4k"]):
+            if _ready(cand):
+                return cand
+        return ROOT / "models" / "dlss5_preseta_4k_ref"
+
+    return MODEL_CONFIGS[model_key]
+
+
+def build_overlay(force: bool = False) -> Path:
+    all_srcs_present = all(src.exists() for src in SOURCES)
+    if not force:
+        if PORTABLE_BIN_EXE.is_file():
+            bin_mtime = PORTABLE_BIN_EXE.stat().st_mtime
+            if not all_srcs_present or all(src.stat().st_mtime <= bin_mtime for src in SOURCES):
+                return PORTABLE_BIN_EXE
+        if EXE_PATH.exists() and all_srcs_present:
+            exe_mtime = EXE_PATH.stat().st_mtime
+            if all(src.stat().st_mtime <= exe_mtime for src in SOURCES):
+                return EXE_PATH
+
+    target_exe = PORTABLE_BIN_EXE if ((ROOT / "bin").is_dir() and not OUT_DIR.is_dir()) else EXE_PATH
+    target_dir = target_exe.parent
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    compiler = _discover_compiler()
+    if not compiler.exists():
+        raise FileNotFoundError(
+            f"ARM64 clang++ not found (checked {compiler} and PATH). "
+            "Install llvm-mingw (ucrt-aarch64) or set HEXEN_CXX."
+        )
+    tmp_exe = target_dir / "universal_hexagon_overlay.tmp.exe"
+    for prev in target_dir.glob("universal_hexagon_overlay.prev_*.exe"):
+        try:
+            prev.unlink()
+        except OSError:
+            pass
+    if tmp_exe.exists():
+        try:
+            tmp_exe.unlink()
+        except OSError:
+            pass
+    inc_flags = [
+        f"-I{QNN_INCLUDE}",
+        f"-I{THIRD_PARTY_HEADERS}",
+        f"-I{NATIVE_DIR}",
+    ]
+    if CAPTURE_HEADERS.is_dir():
+        inc_flags.append(f"-I{CAPTURE_HEADERS}")
+    cmd = [
+        str(compiler),
+        "-std=c++17",
+        "-O3",
+        "-ffp-contract=off",
+        "-static",
+        "-municode",
+        "-Wl,--stack,8388608",
+        "-march=armv8.6-a+fp16+dotprod+i8mm",
+        "-D_WIN32_WINNT=0x0A00",
+        *inc_flags,
+        str(NATIVE_DIR / "universal_hexagon_overlay.cpp"),
+        "-o",
+        str(tmp_exe),
+        "-lbcrypt",
+        "-lpsapi",
+        "-ld3d11",
+        "-ldxgi",
+        "-ldcomp",
+        "-ldwmapi",
+        "-lruntimeobject",
+        "-lole32",
+        "-luuid",
+        "-lwindowscodecs",
+        "-lpdh",
+        "-lgdi32",
+        "-luser32",
+        "-lshell32",
+        "-lversion",
+        "-ladvapi32",
+    ]
+    print(f"[build] Compiling {target_exe.relative_to(ROOT)}...", flush=True)
+    subprocess.run(cmd, check=True, cwd=str(ROOT))
+    try:
+        os.replace(tmp_exe, target_exe)
+    except PermissionError:
+        # On Windows, a running .exe can be renamed aside without affecting the live process.
+        prev_exe = target_dir / f"universal_hexagon_overlay.prev_{os.getpid()}.exe"
+        if target_exe.exists():
+            os.replace(target_exe, prev_exe)
+        os.replace(tmp_exe, target_exe)
+    print("[build] Done.", flush=True)
+    return target_exe
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+def _enable_dpi_awareness() -> None:
+    try:
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        pass
+
+
+def _process_name(pid: int) -> str:
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return "?"
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        sz = wintypes.DWORD(len(buf))
+        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+            return Path(buf.value).name
+        return "?"
+    finally:
+        k32.CloseHandle(h)
+
+
+def enumerate_windows() -> list[dict]:
+    _enable_dpi_awareness()
+    u32 = ctypes.windll.user32
+    dwm = ctypes.windll.dwmapi
+    DWMWA_CLOAKED = 14
+    MONITOR_DEFAULTTONEAREST = 2
+
+    windows: list[dict] = []
+    EnumProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def callback(hwnd: int, _lparam: int) -> bool:
+        if not u32.IsWindowVisible(hwnd) or u32.IsIconic(hwnd):
+            return True
+        cloaked = wintypes.DWORD(0)
+        if dwm.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0:
+            if cloaked.value != 0:
+                return True
+        length = u32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        title_buf = ctypes.create_unicode_buffer(length + 1)
+        u32.GetWindowTextW(hwnd, title_buf, length + 1)
+        title = title_buf.value.strip()
+        if not title:
+            return True
+
+        cr = wintypes.RECT()
+        if not u32.GetClientRect(hwnd, ctypes.byref(cr)):
+            return True
+        cw, ch = cr.right - cr.left, cr.bottom - cr.top
+        if cw < 160 or ch < 120:
+            return True
+
+        pid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == os.getpid():
+            return True
+
+        hm = u32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        fullscreen = False
+        if hm and u32.GetMonitorInfoW(hm, ctypes.byref(mi)):
+            mw = mi.rcMonitor.right - mi.rcMonitor.left
+            mh = mi.rcMonitor.bottom - mi.rcMonitor.top
+            fullscreen = (cw >= mw - 4) and (ch >= mh - 4)
+
+        windows.append({
+            "hwnd": int(hwnd),
+            "pid": int(pid.value),
+            "proc": _process_name(int(pid.value)),
+            "title": title,
+            "width": cw,
+            "height": ch,
+            "fullscreen": fullscreen,
+        })
+        return True
+
+    u32.EnumWindows(EnumProc(callback), 0)
+    return windows
+
+
+def print_windows(windows: list[dict]) -> None:
+    print("\nAvailable Windows:")
+    for i, w in enumerate(windows, 1):
+        kind = "Fullscreen" if w["fullscreen"] else "Windowed  "
+        print(f"  [{i:2d}] {kind} {w['width']:4d}x{w['height']:<4d}  {w['proc']:<26s}  \"{w['title']}\" (PID {w['pid']})")
+    print("  [ m] Monitor-wide mode (captures whole Monitor 0 with WDA_EXCLUDEFROMCAPTURE — works for ANY fullscreen/windowed app)")
+    print("  [ a] Active window lock (focus your app in 2.5s, or press Ctrl+Alt+F6 anytime to re-lock)")
+    print("  [ r] Refresh list   |   [ q] Quit")
+
+
+def _run_overlay(cmd: list[str], bundle: Path, sdk_htp: bool) -> int:
+    env = None
+    if sdk_htp:
+        lib, _ = resolve_runtime_sdk(bundle_dir=bundle)
+        if lib is None:
+            print("[HexEn] QAIRT SDK not found for --sdk-htp.", file=sys.stderr)
+            return 1
+        try:
+            env = sdk_htp_environment(lib)
+        except OSError as exc:
+            print(f"[HexEn] {exc}", file=sys.stderr)
+            return 1
+        print("[HexEn] Using the QAIRT SDK V81 runtime for this launch only.", flush=True)
+    code = subprocess.run(cmd, cwd=str(ROOT), env=env).returncode
+    if code:
+        u32 = code & 0xFFFFFFFF
+        print(f"[HexEn] Overlay exited with code {code} / 0x{u32:08X}.", file=sys.stderr)
+        if u32 == 0xC0000005:
+            flag = " --sdk-htp" if sdk_htp else ""
+            print(f"[HexEn] Access violation. Run Check-System.cmd --live{flag} to test HTP startup "
+                  "without loading a model or starting capture.", file=sys.stderr)
+    return code
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Universal CPU+Hexagon V81 Click-Through Overlay Launcher")
+    ap.add_argument("--sdk-htp", action="store_true",
+                    help="Use the QAIRT SDK V81 runtime with its Windows catalog for this launch only.")
+    ap.add_argument("--model", choices=list(MODEL_CONFIGS.keys()), default="unified",
+                    help="Model on Hexagon V81: 'unified' (Preset-B 1x+2x ladder), 'unified_preseta' (Preset-A 71-blk 1x+2x ladder), V3.5 singles, V3, V2, Hybrid, or v8/v7/v6")
+    ap.add_argument("--config", "--model-dir", dest="config", type=Path, default=None,
+                    help="Custom Hexagon model or user-converted DLSS 5 bundle directory (overrides --model)")
+    ap.add_argument("--attention", choices=attention_modes.MODES,
+                    help="Select a compiled global attention variant for this launch (default: stock).")
+    ap.add_argument("--preset", type=str, default=None,
+                    help="Initial ladder preset for unified bundles (e.g. 1x_320, 1x_384, 1x_512, 1x_640, 2x_320_384, 2x_384, 2x_384_512, 2x_512, 2x_384_640)")
+    ap.add_argument("--hide-menu", action="store_true",
+                    help="Start with the interactive 1x/2x control panel hidden (press Insert or Ctrl+Alt+M anytime to toggle)")
+    ap.add_argument("--mini-panel", action="store_true",
+                    help="Start the control panel collapsed into a compact 244x28 corner Mini-Pill (Ctrl+Alt+N to toggle)")
+    ap.add_argument("--list", action="store_true", help="List visible candidate windows and exit")
+    ap.add_argument("--title", type=str, default=None, help="Attach to first window whose title contains this substring")
+    ap.add_argument("--pid", type=int, default=None, help="Attach to window belonging to this PID")
+    ap.add_argument("--hwnd", type=int, default=None, help="Attach directly to decimal HWND")
+    ap.add_argument("--monitor", nargs="?", const=0, type=int, default=None, help="Whole-screen monitor-wide mode (index, default 0 — also the default when no target flag is given)")
+    ap.add_argument("--pick", "--interactive", "-i", dest="pick", action="store_true", help="Open interactive window/monitor picker instead of defaulting to whole-screen Monitor 0")
+    ap.add_argument("--active", action="store_true", help="Attach to currently focused foreground window after 2.5s")
+    ap.add_argument("--native", action="store_true", help="Start in native full-resolution RGB JBU mode (default: fast RGB-gated NEON)")
+    ap.add_argument("--fast", action="store_true", help="Explicitly start in fast RGB-gated NEON mode (overrides saved pref)")
+    ap.add_argument("--sync", action="store_true", help="Synchronous 0-frame-lag lockstep mode (zero motion separation even on fast whip-pans; ~60-65 FPS on teacher_pure)")
+    deadline = ap.add_mutually_exclusive_group()
+    deadline.add_argument("--npu-deadline-hz", type=int, metavar="HZ",
+                          help="Set the sync NPU budget to the source rate (15-240 Hz, default 60). Implies sync, no FPS cap.")
+    deadline.add_argument("--no-npu-deadline", action="store_true",
+                          help="Disable guarded duty cycling for this launch. Idle power savings stay enabled.")
+    ap.add_argument("--async", dest="async_mode", action="store_true", help="Explicitly start in decoupled async mode (overrides saved pref)")
+    ap.add_argument("--legacy-bridge", action="store_true", help="Use legacy unaligned mixed-res bridge for A/B comparison (default: aligned active-rect)")
+    ap.add_argument("--max-npu-hz", type=float, default=None, help="Optional async NPU cadence cap in Hz (e.g. 45.0; 0=uncapped)")
+    ap.add_argument("--rpc-polling-us", type=int, default=None, help="Fixed FastRPC polling timeout in us (defaults to 800 for short-strip Preset B 2x_320, 1000 elsewhere). An explicit value overrides both.")
+    ap.add_argument("--rpc-polling-pass2-us", type=int, default=None, help="Optional FastRPC polling timeout in us for 2x Pass 2 (default: same as Pass 1)")
+    ap.add_argument("--rpc-control-latency-us", type=int, default=None, help="Optional FastRPC control latency hint in us (opt-in)")
+    ap.add_argument("--npu-wakeup-prio", action=argparse.BooleanOptionalAction, default=None, help="Raise sleeping NPU coordinator thread wakeup priority/QoS (default: on)")
+    ap.add_argument("--temporal-sigmoid-skip", action=argparse.BooleanOptionalAction, default=None, help="Bit-exact NEON temporal sigmoid fast path (default: on)")
+    ap.add_argument("--reuse-published-history", action=argparse.BooleanOptionalAction, default=None, help="Retain immutable PublishedEffect as temporal history owner (default: on)")
+    ap.add_argument("--park-bypass", action=argparse.BooleanOptionalAction, default=None, help="Park worker thread and stop hidden panel timer during Bypass (default: on)")
+    ap.add_argument("--relax-idle-power", action=argparse.BooleanOptionalAction, default=None, help="Relax HTP DCVS/RPC polling vote after >=500 ms sustained Bypass/idle (default: on)")
+    ap.add_argument("--fast-host-pipeline", action=argparse.BooleanOptionalAction, default=None, help="Zero-alloc persistent compose scratches, zero-copy row cache, NEON expand & fused downsample (default: on)")
+    ap.add_argument("--fast-npu-lift", action=argparse.BooleanOptionalAction, default=None, help="Zero-copy Pass-1 proxy read and register-direct 16->32 NEON NPU lift (default: on)")
+    ap.add_argument("--session-log", type=Path, default=None, help="Write sustained Present1(1) pacing & correction-age telemetry JSON")
+    ap.add_argument("--session-seconds", type=int, default=0, help="Auto-exit cleanly after N seconds when --session-log is set (0=manual)")
+    ap.add_argument("--capture", choices=["auto", "wgc", "dxgi"], default="auto",
+                    help="Capture backend: auto (WGC with automatic DXGI Desktop Duplication fallback on stall/failure), wgc, or dxgi")
+    ap.add_argument("--force-borderless", action="store_true",
+                    help="Convert a windowed target game into borderless fullscreen (helps DX9/DX11 games like Skyrim)")
+    ap.add_argument("--start-off", action="store_true", help="Start in Bypass mode (press Ctrl+Alt+F8 to enable)")
+    ap.add_argument("--always-visible", action="store_true", help="Keep overlay visible even when target window loses focus")
+    ap.add_argument("--split", choices=["off", "50", "25", "75", "cursor", "loupe"], default=None,
+                    help="Initial Split-Screen / Cursor comparison view (off, 50, 25, 75, cursor, loupe; or press Ctrl+Alt+C live)")
+    ap.add_argument("--hud-guard", action=argparse.BooleanOptionalAction, default=None,
+                    help="Highlight / bright white HUD text protection roll-off (Ctrl+Alt+H live; default: off)")
+    ap.add_argument("--auto-preset", action=argparse.BooleanOptionalAction, default=None,
+                    help="Auto-Cadence preset governor stepping within the active 1x/2x ladder (Ctrl+Alt+A live; default: off)")
+    ap.add_argument("--xray", choices=["off", "delta", "heatmap"], default=None,
+                    help="Live Neural X-Ray relighting view (off, delta, heatmap; Ctrl+Alt+D live)")
+    ap.add_argument("--snapshot-dir", type=Path, default=None,
+                    help="Directory for Ctrl+Alt+P matched Before/After/Split PNG snapshots (default: results/snapshots)")
+    ap.add_argument("--no-prefs", action="store_true",
+                    help="Disable loading/saving persistent UI preferences (overlay_prefs.json)")
+    ap.add_argument("--strength", type=int, default=None, help="Initial effect strength 10..100 (default: saved pref or 100)")
+    ap.add_argument("--boost", type=float, default=None, help="Effect boost 0.25..3.0 (default: saved pref or 1.0)")
+    ap.add_argument("--temporal-reprojection", action="store_true",
+                    help="Align previous neural edits during confident camera pans (experimental)")
+    ap.add_argument("--temporal", type=float, default=0.30, help="Motion-gated temporal EMA 0.0..0.85 (default: 0.30)")
+    ap.add_argument("--passes", type=int, default=None, help="Neural passes 1..4 (default: 2 for teacher2x, 1 otherwise)")
+    ap.add_argument("--threads", type=int, default=None, help="ARM64 worker threads (game-friendly defaults: 4 teacher_pure, 6 teacher_fast, 8 teacher_512/v8/v7, 10 teacher)")
+    ap.add_argument("--rebuild", action="store_true", help="Force rebuild of the native overlay executable")
+    ap.add_argument("--build-only", action="store_true", help="Build native executable and exit")
+    ap.add_argument("--skip-dep-check", action="store_true", help="Skip startup driver, QAIRT runtime, & dependency version audit")
+    ap.add_argument("--self-test", nargs="?", const=str(OUT_DIR / "selftest_report.json"), default=None,
+                    help="Run live automated silicon + DWM self-test and write JSON report")
+    args = ap.parse_args()
+    if args.npu_deadline_hz is not None:
+        if not 15 <= args.npu_deadline_hz <= 240 or args.async_mode:
+            ap.error("--npu-deadline-hz requires 15-240 Hz and sync mode")
+        args.sync = True
+
+    if args.list:
+        wins = enumerate_windows()
+        print_windows(wins)
+        return 0
+
+    cfg_dir = args.config or resolve_default_bundle(args.model)
+    if args.attention and not args.build_only:
+        try:
+            if not args.config and args.attention != "stock":
+                cfg_dir = attention_modes.variant_path(args.model, args.attention)
+            if not (cfg_dir / "context/context.bin").is_file():
+                ap.error(f"Missing {args.attention} bundle at {cfg_dir}. Compile it before launching.")
+            attention_modes.validate_selection(cfg_dir, args.attention, args.preset)
+        except (ValueError, OSError, KeyError) as exc:
+            ap.error(str(exc))
+    if not args.skip_dep_check:
+        warn_if_insufficient(mode="overlay", bundle_dir=cfg_dir)
+
+    exe = build_overlay(force=args.rebuild)
+    if args.build_only:
+        return 0
+
+    passes = args.passes if args.passes is not None else (2 if args.model == "teacher2x" else 1)
+    threads = args.threads if args.threads is not None else DEFAULT_THREADS.get(args.model, 8)
+
+    if not (cfg_dir / "context" / "context.bin").exists():
+        print(
+            "\n[HexEn] No compiled DLSS 5 Hexagon V81 bundle found yet.\n"
+            "        HexEn ships zero proprietary NVIDIA weights. Onboard your own local nvngx_dlssnr.dll in one step:\n"
+            "          1) Interactive file picker : .\\HexEn.ps1 --onboard   (or: python -m scripts.onboard_dlss5)\n"
+            "          2) Direct CLI conversion   : python -m scripts.convert_dlss5_weights --weights \"C:\\path\\to\\nvngx_dlssnr.dll\"\n"
+            f"        (Checked: {cfg_dir})",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
+
+    cmd = [str(exe), "--config", str(cfg_dir), "--threads", str(threads)]
+    if args.attention:
+        cmd.append("--explicit-family")
+    if args.npu_deadline_hz is not None:
+        cmd += ["--npu-deadline-hz", str(args.npu_deadline_hz)]
+    elif args.no_npu_deadline:
+        cmd.append("--no-npu-deadline")
+    if args.temporal_reprojection:
+        cmd.append("--temporal-reprojection")
+
+    if args.self_test is not None:
+        out_json = Path(args.self_test).resolve()
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        if args.sync:
+            cmd.append("--sync")
+        cmd += ["--passes", str(passes), "--self-test", str(out_json)]
+        print(f"[self-test] Running live Hexagon V81 + DWM verification ({args.model.upper()}, passes={passes}, sync={args.sync}, threads={threads}) -> {out_json}", flush=True)
+        return _run_overlay(cmd, cfg_dir, args.sdk_htp)
+
+    # Resolve target selection
+    target_args: list[str] = []
+    if args.monitor is not None:
+        target_args = ["--monitor", str(args.monitor)]
+    elif args.hwnd is not None:
+        target_args = ["--hwnd", str(args.hwnd)]
+    elif args.active:
+        target_args = ["--active"]
+    elif args.title is not None:
+        # Check SkyrimPrefs.ini (read-only) to warn immediately if Exclusive Fullscreen is enabled
+        if "skyrim" in args.title.lower():
+            for sub in ("Skyrim Special Edition", "Skyrim Special Edition GOG", "Skyrim"):
+                ini = Path.home() / "Documents" / "My Games" / sub / "SkyrimPrefs.ini"
+                if ini.exists():
+                    try:
+                        txt = ini.read_text(encoding="utf-8", errors="ignore").lower()
+                        if "bfull screen=1" in txt and "bborderless=1" not in txt:
+                            print(
+                                f"[tip] {ini} has bFull Screen=1 (Exclusive Fullscreen).\n"
+                                f"      Set bFull Screen=0 and bBorderless=1 in Skyrim Launcher / SkyrimPrefs.ini so Windows DWM lets the overlay draw above Skyrim!",
+                                flush=True,
+                            )
+                    except OSError:
+                        pass
+        wins = enumerate_windows()
+        matches = [w for w in wins if args.title.lower() in w["title"].lower()]
+        # Prefer non-launcher windows first
+        matches.sort(key=lambda w: ("launcher" in w["title"].lower(), -(w["width"] * w["height"])))
+        if matches:
+            match = matches[0]
+            print(f"[target] Matched \"{match['title']}\" ({match['proc']}, {match['width']}x{match['height']}) [auto-reattach enabled]")
+            target_args = ["--hwnd", str(match["hwnd"]), "--title-match", args.title]
+        else:
+            print(f"[target] Waiting for window matching {args.title!r} to open (auto-attach enabled)...")
+            target_args = ["--title-match", args.title]
+    elif args.pid is not None:
+        wins = enumerate_windows()
+        match = next((w for w in wins if w["pid"] == args.pid), None)
+        if not match:
+            print(f"No visible window matched pid={args.pid!r}.", file=sys.stderr)
+            print_windows(wins)
+            return 2
+        print(f"[target] Matched \"{match['title']}\" ({match['proc']}, {match['width']}x{match['height']})")
+        target_args = ["--hwnd", str(match["hwnd"])]
+    elif args.pick:
+        # Interactive selection menu
+        while True:
+            wins = enumerate_windows()
+            print_windows(wins)
+            choice = input("\nSelect target [number / m / a / r / q]: ").strip().lower()
+            if choice == "q":
+                return 0
+            if choice == "r":
+                continue
+            if choice == "a":
+                target_args = ["--active"]
+                break
+            if choice.startswith("m"):
+                idx = int(choice[1:]) if len(choice) > 1 and choice[1:].isdigit() else 0
+                target_args = ["--monitor", str(idx)]
+                break
+            if choice.isdigit() and 1 <= int(choice) <= len(wins):
+                sel = wins[int(choice) - 1]
+                print(f"[target] Selected \"{sel['title']}\" ({sel['proc']}, {sel['width']}x{sel['height']})")
+                target_args = ["--hwnd", str(sel["hwnd"])]
+                break
+            print("Invalid selection.")
+    else:
+        print("[target] Whole-screen Monitor 0 (default; pass --pick for window picker, --title <name>, or press Ctrl+Alt+F6 live to lock/unlock a window)", flush=True)
+        target_args = ["--monitor", "0"]
+
+    cmd += target_args
+    if args.native:
+        cmd.append("--native")
+    elif args.fast:
+        cmd.append("--fast")
+    if args.sync:
+        cmd.append("--sync")
+    elif args.async_mode:
+        cmd.append("--async")
+    if args.legacy_bridge:
+        cmd.append("--legacy-bridge")
+    if args.max_npu_hz is not None:
+        cmd += ["--max-npu-hz", str(args.max_npu_hz)]
+    if args.rpc_polling_us is not None:
+        cmd += ["--rpc-polling-us", str(args.rpc_polling_us)]
+    if args.rpc_polling_pass2_us is not None:
+        cmd += ["--rpc-polling-pass2-us", str(args.rpc_polling_pass2_us)]
+    if args.rpc_control_latency_us is not None:
+        cmd += ["--rpc-control-latency-us", str(args.rpc_control_latency_us)]
+    if args.npu_wakeup_prio is not None:
+        cmd.append("--npu-wakeup-prio" if args.npu_wakeup_prio else "--no-npu-wakeup-prio")
+    if args.temporal_sigmoid_skip is not None:
+        cmd.append("--temporal-sigmoid-skip" if args.temporal_sigmoid_skip else "--no-temporal-sigmoid-skip")
+    if args.reuse_published_history is not None:
+        cmd.append("--reuse-published-history" if args.reuse_published_history else "--no-reuse-published-history")
+    if args.park_bypass is not None:
+        cmd.append("--park-bypass" if args.park_bypass else "--no-park-bypass")
+    if args.relax_idle_power is not None:
+        cmd.append("--relax-idle-power" if args.relax_idle_power else "--no-relax-idle-power")
+    if args.fast_host_pipeline is not None:
+        cmd.append("--fast-host-pipeline" if args.fast_host_pipeline else "--no-fast-host-pipeline")
+    if args.fast_npu_lift is not None:
+        cmd.append("--fast-npu-lift" if args.fast_npu_lift else "--no-fast-npu-lift")
+    if args.session_log is not None:
+        cmd += ["--session-log", str(args.session_log)]
+    if args.session_seconds > 0:
+        cmd += ["--session-seconds", str(args.session_seconds)]
+    if args.capture != "auto":
+        cmd += ["--capture", args.capture]
+    if args.force_borderless:
+        cmd.append("--force-borderless")
+    if args.start_off:
+        cmd.append("--start-off")
+    if args.always_visible:
+        cmd.append("--always-visible")
+    if args.hide_menu:
+        cmd.append("--hide-menu")
+    if args.mini_panel:
+        cmd.append("--mini-panel")
+    if args.preset:
+        cmd += ["--preset", args.preset]
+    if args.split:
+        cmd += ["--split", args.split]
+    if args.hud_guard is not None:
+        cmd.append("--hud-guard" if args.hud_guard else "--no-hud-guard")
+    if args.auto_preset is not None:
+        cmd.append("--auto-preset" if args.auto_preset else "--no-auto-preset")
+    if args.xray:
+        cmd += ["--xray", args.xray]
+    if args.snapshot_dir is not None:
+        cmd += ["--snapshot-dir", str(args.snapshot_dir)]
+    if args.no_prefs:
+        cmd.append("--no-prefs")
+    if args.strength is not None:
+        cmd += ["--strength", str(args.strength)]
+    if args.boost is not None:
+        cmd += ["--boost", str(args.boost)]
+    cmd += [
+        "--temporal", str(args.temporal),
+        "--passes", str(passes),
+    ]
+
+    print(f"[launch] Model: {args.model.upper()} (passes={passes}, threads={threads}, dir={cfg_dir.name})", flush=True)
+    return _run_overlay(cmd, cfg_dir, args.sdk_htp)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,45 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "terminal_numeric.glsl"
+
+layout(local_size_x = 128) in;
+layout(set=0,binding=0,std430) readonly buffer Source { u16vec4 input_groups[]; };
+layout(set=0,binding=2,std430) readonly buffer Left { float left_factor[]; };
+layout(set=0,binding=3,std430) readonly buffer Right { float right_factor[]; };
+layout(set=0,binding=4,std430) writeonly buffer Destination { uint16_t cubic[]; };
+layout(set=0,binding=6,std430) readonly buffer Publication { uint16_t cubic_table[]; };
+layout(push_constant) uniform Shape { uint width; } p;
+
+shared float compressed[16];
+
+vec4 decode_e4(uvec4 code) {
+    uvec4 exponent = (code >> 4) & 15u;
+    vec4 value = vec4(code & 15u) * uintBitsToFloat((exponent + 117u) << 23);
+    return mix(value, -value, notEqual(code & 256u, uvec4(0)));
+}
+
+void main() {
+    uint pixel = gl_WorkGroupID.z * p.width + gl_WorkGroupID.y;
+    uint lane = gl_SubgroupInvocationID & 7u;
+    uint coord = gl_SubgroupID * 8u + (gl_SubgroupInvocationID >> 3);
+    uint weight = coord * 32u + lane * 4u;
+    precise vec4 terms = decode_e4(uvec4(input_groups[pixel * 8u + lane])) *
+        vec4(left_factor[weight], left_factor[weight+1u], left_factor[weight+2u], left_factor[weight+3u]);
+    precise float sum = (terms.x + terms.y) + (terms.z + terms.w);
+    sum += subgroupShuffleXor(sum, 4u);
+    sum += subgroupShuffleXor(sum, 2u);
+    sum += subgroupShuffleXor(sum, 1u);
+    if (lane == 0u) compressed[coord] = sum;
+    barrier();
+
+    uint column = gl_LocalInvocationIndex;
+    precise float projected = 0.0;
+    for (uint k = 0u; k < 16u; ++k)
+        projected += compressed[k] * right_factor[k * 128u + column];
+    cubic[pixel * 128u + column] = cubic_table[half_code(projected)];
+}
+

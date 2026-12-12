@@ -1,0 +1,108 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#ifndef FINALIZE
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#pragma use_vulkan_memory_model
+#endif
+
+#ifdef FINALIZE
+layout(local_size_x = 128) in;
+layout(set=0,binding=5,std430) readonly buffer Dots { int dots[]; };
+#else
+layout(local_size_x = 64) in;
+layout(set=0,binding=1,std430) readonly buffer Planes { int8_t planes[]; };
+layout(set=0,binding=2,std430) readonly buffer Weights { int8_t weights[]; };
+#ifdef STAGED_MATRIX
+layout(set=0,binding=5,std430) writeonly buffer Dots { int dots[]; };
+#else
+shared int partial[64*32];
+#endif
+#endif
+
+#ifndef STAGED_MATRIX
+layout(set=0,binding=0,std430) readonly buffer InputAndRaw { uint16_t input_and_raw[]; };
+layout(set=0,binding=3,std430) readonly buffer Correction { int correction[]; };
+layout(set=0,binding=4,std430) writeonly buffer Published { uint16_t codes[]; };
+layout(set=0,binding=6,std430) readonly buffer DequantAndScale { uint dequant_and_scale[]; };
+#endif
+layout(push_constant) uniform Parameters {
+    uint rows, inner, columns, padded_rows;
+    int input_zero, output_zero;
+    float gain;
+} p;
+
+#ifndef STAGED_MATRIX
+#ifdef EXPLICIT_HALF_RNE
+uint half_code(float value) {
+    uint bits = floatBitsToUint(value);
+    uint sign = (bits >> 16) & 32768u;
+    uint magnitude = bits & 0x7fffffffu;
+    uint exponent = magnitude >> 23;
+    if (exponent < 102u) return sign;
+    if (exponent < 113u) {
+        uint shift = 126u-exponent;
+        uint significand = (magnitude & 0x7fffffu) | 0x800000u;
+        uint midpoint = 1u << (shift-1u);
+        return sign | ((significand+midpoint-1u+((significand >> shift)&1u)) >> shift);
+    }
+    if (exponent > 142u) return sign | (magnitude > 0x7f800000u ? 0x7e00u : 0x7c00u);
+    uint rebased = magnitude-0x38000000u;
+    return sign | ((rebased+4095u+((rebased >> 13)&1u)) >> 13);
+}
+#else
+uint half_code(float value) {
+    return packHalf2x16(vec2(value, 0.0)) & 65535u;
+}
+#endif
+
+uint16_t finish(int partial_low, int partial_high, uint index) {
+    uint channel = index%p.columns;
+    int dot = partial_low+256*partial_high+correction[channel];
+    precise float scaled = float(dot)*p.gain;
+    uint code = uint(clamp(int(roundEven(scaled))+p.output_zero, 0, 65535));
+    float value = uintBitsToFloat(dequant_and_scale[code]);
+    uint raw_code = uint(input_and_raw[p.rows*p.columns+index]);
+    float raw = unpackHalf2x16(raw_code).x;
+    float gain = unpackHalf2x16(dequant_and_scale[65536+channel]).x;
+    precise float product = raw*gain;
+    float seed = unpackHalf2x16(half_code(product)).x;
+    precise float ff = value+seed;
+    return uint16_t(half_code(ff));
+}
+#endif
+
+void main() {
+#ifdef FINALIZE
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y*gl_NumWorkGroups.x*128;
+    uint count = p.rows*p.columns;
+    if (i < count)
+        codes[i] = finish(dots[i], dots[count+i], i);
+#else
+    const uint M = 64, N = 32, K = 32, ROWS = 32;
+    uint packed_row = gl_WorkGroupID.y*M;
+    uint column = gl_WorkGroupID.x*N;
+    coopmat<int, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> sum =
+        coopmat<int, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(0);
+    for (uint k = 0; k < p.inner; k += K) {
+        coopmat<int8_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a;
+        coopmat<int8_t, gl_ScopeSubgroup, K, N, gl_MatrixUseB> b;
+        coopMatLoad(a, planes, packed_row*p.inner+k, p.inner, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b, weights, k*p.columns+column, p.columns, gl_CooperativeMatrixLayoutRowMajor);
+        sum = coopMatMulAdd(a, b, sum);
+    }
+#ifdef STAGED_MATRIX
+    coopMatStore(sum, dots, packed_row*p.columns+column, p.columns, gl_CooperativeMatrixLayoutRowMajor);
+#else
+    coopMatStore(sum, partial, 0u, N, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    uint row = gl_WorkGroupID.y*ROWS;
+    for (uint i = gl_LocalInvocationID.x; i < ROWS*N; i += 64) {
+        uint output_index = (row+i/N)*p.columns+column+i%N;
+        codes[output_index] = finish(partial[i], partial[ROWS*N+i], output_index);
+    }
+#endif
+#endif
+}

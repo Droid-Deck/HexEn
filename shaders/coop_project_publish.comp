@@ -1,0 +1,20 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 128) in;
+layout(set=0,binding=3,std430) readonly buffer Correction { int correction[]; };
+layout(set=0,binding=4,std430) writeonly buffer Published { uint16_t codes[]; };
+layout(set=0,binding=5,std430) readonly buffer PartialDots { int dots[]; };
+layout(push_constant) uniform Parameters {
+    uint rows, inner, columns, padded_rows;
+    int input_zero, output_zero;
+    float gain;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.rows*p.columns) return;
+    int sum = dots[i]+256*dots[p.padded_rows*p.columns+i]+correction[i%p.columns];
+    precise float scaled = float(sum)*p.gain;
+    codes[i] = uint16_t(clamp(int(roundEven(scaled))+p.output_zero, 0, 65535));
+}

@@ -1,0 +1,53 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#include "terminal_numeric.glsl"
+
+layout(local_size_x = 64) in;
+layout(set=0,binding=1,std430) readonly buffer Projected { uint16_t projected[]; };
+layout(set=0,binding=2,std430) readonly buffer Controls { float temperature; };
+layout(set=0,binding=4,std430) writeonly buffer Packed { uint16_t packed_codes[]; };
+layout(set=0,binding=6,std430) readonly buffer Numeric { uint tables[]; };
+
+float norm_inverse(uint base) {
+    float r[16];
+    for (uint i = 0; i < 16; ++i) {
+        float a = half_value(uint(projected[base+i]));
+        float b = half_value(uint(projected[base+i+16]));
+        precise float low = a*a;
+        r[i] = h(low+h(b*b));
+    }
+    for (uint stride = 8; stride > 0; stride >>= 1)
+        for (uint i = 0; i < stride; ++i)
+            r[i] = h(r[i]+r[i+stride]);
+    return half_value(tables[NORM_TABLE+half_code(r[0])]);
+}
+
+void main() {
+    uint window = gl_WorkGroupID.x;
+    uint token = gl_LocalInvocationID.x;
+    int y = int(window/WINDOWS_X*8+token/8)-4;
+    int x = int(window%WINDOWS_X*8+token%8)-4;
+    uint physical = (token&32u)|((token&4u)<<2)|((token&24u)>>1)|(token&3u);
+    uint query = (window*64+token)*32;
+    uint key = (TOKENS+window*64+physical)*32;
+    uint value = key+TOKENS*32;
+    if (x < 0 || x >= int(WIDTH) || y < 0 || y >= int(HEIGHT)) {
+        for (uint i = 0; i < 32; ++i) {
+            packed_codes[query+i] = uint16_t(0);
+            packed_codes[key+i] = uint16_t(0);
+            packed_codes[value+i] = uint16_t(0);
+        }
+        return;
+    }
+    uint src = (uint(y)*WIDTH+uint(x))*32;
+    uint src_k = src+PIXELS*32;
+    uint src_v = src_k+PIXELS*32;
+    float qi = norm_inverse(src), ki = norm_inverse(src_k);
+    for (uint i = 0; i < 32; ++i) {
+        float q = half_value(uint(projected[src+i])), k = half_value(uint(projected[src_k+i]));
+        packed_codes[query+i] = uint16_t(tables[half_code(h(q*qi)*temperature)]);
+        packed_codes[key+i] = uint16_t(tables[half_code(k*ki)]);
+        packed_codes[value+i] = uint16_t(tables[uint(projected[src_v+i])]);
+    }
+}

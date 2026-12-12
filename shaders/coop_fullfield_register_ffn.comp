@@ -1,0 +1,124 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_QCOM_cooperative_matrix_conversion : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#pragma use_vulkan_memory_model
+
+layout(local_size_x = 64) in;
+layout(set=0,binding=0,std430) readonly buffer InputAndRaw { uint16_t input_and_raw[]; };
+layout(set=0,binding=2,std430) readonly buffer Weights { int8_t weights[]; };
+layout(set=0,binding=3,std430) readonly buffer Correction { int correction[]; };
+layout(set=0,binding=4,std430) writeonly buffer Published { uint output_words[]; };
+layout(set=0,binding=5,std430) readonly buffer CubicTable { uint16_t cubic[]; };
+layout(set=0,binding=6,std430) readonly buffer DequantAndScale { uint dequant_and_scale[]; };
+layout(push_constant) uniform Parameters {
+    uint rows, inner, columns, padded_rows;
+    int input_zero, expand_zero;
+    float expand_gain;
+    int contract_zero;
+    float contract_gain;
+} p;
+
+const uint M = 64, N = 64, K = 32, ROWS = 32, HIDDEN = 128;
+
+uint pack_bytes(uvec4 v) {
+    return v.x | (v.y << 8) | (v.z << 16) | (v.w << 24);
+}
+
+uint half_code(float value) {
+    uint bits = floatBitsToUint(value);
+    uint sign = (bits >> 16) & 32768u;
+    uint magnitude = bits & 0x7fffffffu;
+    uint exponent = magnitude >> 23;
+    if (exponent < 102u) return sign;
+    if (exponent < 113u) {
+        uint shift = 126u-exponent;
+        uint significand = (magnitude & 0x7fffffu) | 0x800000u;
+        uint midpoint = 1u << (shift-1u);
+        return sign | ((significand+midpoint-1u+((significand >> shift)&1u)) >> shift);
+    }
+    if (exponent > 142u) return sign | (magnitude > 0x7f800000u ? 0x7e00u : 0x7c00u);
+    uint rebased = magnitude-0x38000000u;
+    return sign | ((rebased+4095u+((rebased >> 13)&1u)) >> 13);
+}
+
+uint finish(int dot, uint index, uint channel) {
+    precise float scaled = float(dot)*p.contract_gain;
+    uint code = uint(clamp(int(roundEven(scaled))+p.contract_zero, 0, 65535));
+    float value = uintBitsToFloat(dequant_and_scale[code]);
+    float raw = unpackHalf2x16(uint(input_and_raw[p.rows*K+index])).x;
+    float gain = unpackHalf2x16(dequant_and_scale[65536+channel]).x;
+    precise float product = raw*gain;
+    float seed = unpackHalf2x16(half_code(product)).x;
+    precise float ff = value+seed;
+    return half_code(ff);
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID;
+    uint base = (gl_WorkGroupID.x*ROWS+(lane%ROWS))*K;
+    uint shift = lane < ROWS ? 0 : 8;
+    uint input_row[K/4];
+    for (uint i = 0; i < K; i += 4) {
+        uvec4 codes = uvec4(input_and_raw[base+i], input_and_raw[base+i+1],
+                            input_and_raw[base+i+2], input_and_raw[base+i+3]);
+        input_row[i/4] = pack_bytes(((codes >> shift) & 255u) ^ 128u);
+    }
+    coopmat<int8_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a;
+    vectorToCoopmatQCOM(input_row, a);
+
+    uint hidden[HIDDEN/4];
+    for (uint column_base = 0; column_base < HIDDEN; column_base += N) {
+        coopmat<int8_t, gl_ScopeSubgroup, K, N, gl_MatrixUseB> b;
+        coopmat<int, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> expanded =
+            coopmat<int, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(0);
+        coopMatLoad(b, weights, column_base, HIDDEN, gl_CooperativeMatrixLayoutRowMajor);
+        expanded = coopMatMulAdd(a, b, expanded);
+        int row[N];
+        coopmatToVectorQCOM(expanded, row);
+        for (uint c = 0; c < N; c += 4) {
+            ivec4 high = ivec4(subgroupShuffleXor(row[c], ROWS), subgroupShuffleXor(row[c+1], ROWS),
+                               subgroupShuffleXor(row[c+2], ROWS), subgroupShuffleXor(row[c+3], ROWS));
+            uint low_word = 0, high_word = 0;
+            if (lane < ROWS) {
+                uint column = column_base+c;
+                ivec4 low = ivec4(row[c], row[c+1], row[c+2], row[c+3]);
+                ivec4 offsets = ivec4(correction[column], correction[column+1],
+                                      correction[column+2], correction[column+3]);
+                precise vec4 scaled = vec4(low+256*high+offsets)*p.expand_gain;
+                uvec4 code = uvec4(clamp(ivec4(roundEven(scaled))+p.expand_zero, 0, 65535));
+                uvec4 activated = uvec4(cubic[code.x], cubic[code.y], cubic[code.z], cubic[code.w]);
+                low_word = pack_bytes((activated & 255u) ^ 128u);
+                high_word = pack_bytes((activated >> 8) ^ 128u);
+            }
+            uint paired_high = subgroupShuffleXor(high_word, ROWS);
+            hidden[(column_base+c)/4] = lane < ROWS ? low_word : paired_high;
+        }
+    }
+    coopmat<int, gl_ScopeSubgroup, M, K, gl_MatrixUseAccumulator> sum =
+        coopmat<int, gl_ScopeSubgroup, M, K, gl_MatrixUseAccumulator>(0);
+    for (uint k = 0; k < HIDDEN; k += K) {
+        uint activation_row[K/4];
+        for (uint i = 0; i < K/4; ++i) activation_row[i] = hidden[k/4+i];
+        coopmat<int8_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA> activation;
+        coopmat<int8_t, gl_ScopeSubgroup, K, K, gl_MatrixUseB> b;
+        vectorToCoopmatQCOM(activation_row, activation);
+        coopMatLoad(b, weights, K*HIDDEN+k*K, K, gl_CooperativeMatrixLayoutRowMajor);
+        sum = coopMatMulAdd(activation, b, sum);
+    }
+    int row[K];
+    coopmatToVectorQCOM(sum, row);
+    for (uint c = 0; c < K; c += 2) {
+        int high0 = subgroupShuffleXor(row[c], ROWS);
+        int high1 = subgroupShuffleXor(row[c+1], ROWS);
+        if (lane < ROWS) {
+            uint first = finish(row[c]+256*high0+correction[HIDDEN+c], base+c, c);
+            uint second = finish(row[c+1]+256*high1+correction[HIDDEN+c+1], base+c+1, c+1);
+            output_words[(base+c)/2] = first | (second << 16);
+        }
+    }
+}

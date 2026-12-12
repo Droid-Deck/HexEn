@@ -1,0 +1,265 @@
+# HexEn State of the Art: Optimizing DLSS 5 (`preset-a` & `preset-b`) on Hexagon V81 & Snapdragon X2 Elite Extreme
+
+> **Living SOTA Document** — Keep only proven, silicon-verified state-of-the-art practices here. When a strictly superior technique or newer QAIRT driver supersedes an entry below, replace the old guidance in place rather than appending obsolete approaches.
+>
+> **Verified Environment**: Windows 11 ARM64 · Snapdragon X2 Elite Extreme (18 Oryon 3rd-gen CPU cores + 2 shared SME units + Hexagon V81 NPU, `8.0 MB` physical VTCM, 8 HVX threads) · Qualcomm QAIRT `2.53.0.261127` (Windows OS NPU Driver V81 skel + FastRPC `libcdsprpc.dll` ION shared memory) · Real DLSS 5 `preset-b` (`114.14M` params, 31 blocks) & `preset-a` (`145.76M` params, 71 blocks, `WEIGHTS_HT`).
+
+---
+
+## 1. Hexagon V81 NPU — Standalone SOTA Playbook
+
+### 1.1 Memory Hierarchy, VTCM (`8.0 MB`), & Bandwidth Discipline
+- **Physical VTCM is `8.0 MB` (`8,388,608` bytes)** — confirmed via `QNN_HTP_GRAPH_CONFIG_OPTION_VTCM_SIZE_IN_MB = 0` (`MAX`). Always compile with `vtcm_mb = 8` and `opt_level = 3`.
+- **Keep all 8 HVX hardware threads active (default)**: Do not reduce `NUM_HVX_THREADS`. Silicon scaling on identical `320×192` (`0.00 MB` spill): `hvx=8` = `6.21 ms` (1.00×), `hvx=6` = `7.10 ms` (+14.3%), `hvx=4` = `9.30 ms` (+49.7%).
+- **Tight spatial fields beat padded fields**: Avoid arbitrary bottom/right padding when a tighter multiple-of-32 field reaches the same bottleneck pyramid.
+  - `320×192` tight field hits **`0.000 MB` VTCM spill** on Preset B (`6.11 ms` / `163.6 Hz`) and `4.06 MB` spill on `ALL-71 U16` Preset A (`19.80 ms` / `50.5 Hz`).
+  - `384×224` tight field shares the exact same `(16,24) → (8,12) → (4,8)` bottleneck as `384×256` while cutting `-12.5%` high-res pixels and slashing spill **2×** (`10.4 → 5.06 MB`, `8.31 ms` on Preset B; `6.19 MB` spill, `27.25 ms` on flicker-free `ALL-71 U16` Preset A).
+  - `512×288` (`-10%` px vs `512×320`) and `640×360` (`-6.2%` px vs `640×384`, `22.22 ms`) eliminate wasted padding rows on heavy `C=32` stages.
+- **HMX `32×32` crouton alignment**: Keep channel widths multiples of 32/64 (`32/64/128/256/512/1024`) and attention `head_dim` in `{32, 64}`. At `C=1024` (`b11..b18` / `b31..b38`), HMX saturates deeply: `100.7M` params execute in only **`0.76 ms`** (`W4`) at `384×224` and **`0.95 ms`** at `640×360`.
+
+### 1.2 Quantization & Numerical Fidelity (Zero-Op Algebraic Shaping)
+- **Native Hexagon V81 `W4` weights via `BW_AXIS_SCALE_OFFSET`**:
+  - `QNN_DATATYPE_SFIXED_POINT_4` (`0x304`) is rejected (`QNN=7004`).
+  - **SOTA encoding**: Store `int8` codes in `[-7, +7]` inside `QNN_DATATYPE_SFIXED_POINT_8` and attach `QNN_QUANTIZATION_ENCODING_BW_AXIS_SCALE_OFFSET` with `bitwidth = 4`, `axis = 3`, plus **per-output-channel MSE-optimal clipping** (17-step grid search over `alpha ∈ [0.60, 1.00]`).
+  - Impact on 100.7M-param `C=1024` ViT: **`1.86×` faster** (`1.41 → 0.76 ms` @ 384; `1.60 → 0.95 ms` @ 640 with `0.00 MB` spill) and **`-50.6 MB`** smaller `context.bin`.
+- **100%-Exact Split-Alpha Per-Tensor SmoothQuant (`D_k`, zero runtime ops)**:
+  - DLSS 5 exhibits severe per-channel residual outliers (`30.15×` in `b01_fadd`, `25.51×` in `b01_end/b02_in`, `12.78×` in `b02_fadd`, `8.11×` in `b02_end`, `5.80×` in `b00_end`).
+  - Absorb per-stage diagonal channel scalings `D_k` algebraically into `W_lift`, `ffn_scale`, `attn_scale`, `W1/W2/Wq/Wk/Wv/Wproj`, `down/up/merge`, and `head` (`>143 dB` FP32-exact, zero added ops).
+  - **Split-alpha rule**: Use `alpha_w8 = 0.65` on `W8` blocks and `alpha_vit = 0.0` (for `W4` ViT) or `0.25` (for `W8` ViT) so 4-bit ViT weights are never distorted by large channel ratios.
+- **Full-Resolution Merge-Scale Folding (`m30` / `m70` `sc_in`) & Asymmetry Rule**:
+  - Fold the full-resolution upsampled decoder branch scale `sc_in` (`32ch`) backward into the final half-resolution decoder block (`b29` on Preset B / `b69` on Preset A: `wproj`, `attn_scale`, `w2`/`w23`, `ffn_scale`, and incoming `m29`/`m66` scales). This eliminates the full-resolution `[1, fh, fw, 32]` `m_umul` node (`-0.17 to -0.72 ms` across resolutions) while tightening `b29`/`b69` `U8` ranges with **`0.00 dB` FP32 error** (`>143 dB`).
+  - **Asymmetry invariant — NEVER fold `sc_ad_eq` backwards into `b00`**: After SmoothQuant, `sc_ad_eq = sc_ad_raw * (D["m70_madd"] / D["b00_end"])` carries up to a `6.58×` channel ratio. Folding `sc_ad_eq` backwards into `b00` undoes SmoothQuant on `U8` `b00_proj_c` (`scale 0.0145 → 0.0954`) and `m70_skc`, costing `-3.75 dB` on dark scenes and `+0.63 MB` spill. Always fold **`sc_in` only** and keep `m30_smul`/`m70_smul` explicit.
+- **Zero-Op Per-Head `Q_h / K_h` Dynamic-Range Equilibration**:
+  - Because `q_all = x @ W_q` and `k_all = x @ W_k` share a single per-tensor `U8` activation encoding across all `H` attention heads before `StridedSlice → L2Norm`, quiet heads suffer up to `4×` coarse `U8` step error while `L2Norm` is strictly scale-invariant (`(c_h · q_h) / ||c_h · q_h||_2 = q_h / ||q_h||_2` for `c_h > 0`).
+  - Scaling each `32`-column head slice of `W_q` and `W_k` so every head peaks at the block's maximum head amplitude (`clip(max_all / max_h, 0.25, 4.0)`) gives every head full `[0..255]` `U8` dynamic range before `L2Norm` at **zero runtime cost** (`>143 dB` FP32-exact).
+- **Depth vs Activation Bitwidth Law (`31`-Block Preset B `U8` vs `71`-Block Preset A `ALL-71 U16`)**:
+  - **31-block Preset B**: With SmoothQuant active, run `b03..b30` entirely in `U8` activations AND `U8` residual skips (`zero` `U8↔U16` `Convert` ops!), plus `b00` FFN & Attention in `U8`. Keep only 1/4-area `b01..b02` FFN in `U16` and `b00` skip wire in `U16` (`4%` range margin -> `40.4 dB` avg, `±1/255` single-LSB dither `p99 = 2.31 / 255`).
+  - **71-block Preset A (`WEIGHTS_HT`)**: Because 71 blocks (`142` cascaded residual FFN + Swin/ViT stages + 10 high-beta `C=32` 1-head Swin softmaxes) amplify `U8` quantization steps `28.7×` (`±1/255` dither `p99 = 8.53 / 255`, `max = 27.48 / 255`, `31.56 dB` collapse on `g_384`), **all 71 blocks must run in `U16` activations (`W8A16` on `C=512..32` + `W4A16-MSE` on `C=1024` ViT, `10%` range margin)** — cutting `±1/255` flicker **`16.4×`** (`p99 = 0.31–0.52 / 255`, `max = 1.25–2.13 / 255` — **`4.4×` cleaner than Preset B** and matching exact FP32!) with zero extra weight bytes (`356.6 MB` 3-graph `context.bin`). Even leaving just `b00` & `b70` in `U8` drops dark-scene PSNR `-4.9 dB` and raises dither `p99` `6.6×`.
+- **Keep input `x0` as `U16` (not `U8` on-chip lift) when maximum PSNR matters**:
+  - Quantizing Gaussian PCG `noise3` (`[-4, +4]`) to `U8` before `W_lift` loses `-1.9 dB` across all scenes and doubles first-stage spill (`12.5` vs `5.06 MB`), while Oryon NEON FP16 `W_lift → U16` into zero-copy ION memory costs only `~0.26–0.41 ms`.
+- **Dedicated pre-cancellation `W16A16` head calibration**:
+  - Distribute `W_head` (`32×4`) across final block skip (`skhd`) and projection (`prhd`) in `W16A16` (with explicit `Convert(U8 → U16)` before `Conv2d`). Calibrate `skhd` and `prhd` ranges *separately* from post-cancellation `head_c` (pre-cancellation magnitudes are up to `10×` larger).
+
+### 1.3 Operator & Graph Shaping for HTP `O=3`
+
+The [Swin strip autotuner](NPU_STRIP_TUNING.md) compares independent
+encoder and decoder schedules against the installed ladder and an
+isolated control on Preset B 384 and Preset A 512.
+Its [FFN mode](NPU_FFN_TUNING.md) tests residual bands and skip lifetimes
+and reports logical activation peaks separately from compiler spill allocations.
+
+See [Preset B attention scheduling](PRESET_B_NPU_KERNELS.md) for the default
+320 two-row schedule, the 800 µs polling exception for that graph in 2× mode,
+exact input reuse, and the impact of compilation order on timings.
+- **Single-op native `Gelu(0.61400 · x) · 2.91784` on `U8` FFN blocks ONLY (Always Use `Sigmoid+Mul` on `U16` FFN blocks)**:
+  - On `U8` FFN blocks (31-block Preset B), native `Gelu` matches DLSS 5 `cubic_silu` **+4.05 dB closer** (`52.40` vs `48.35 dB` FP32 mean) than 2-op `Sigmoid+Mul` while cutting `b00` latency `-24.2%` vs `U16`.
+  - **QNN HTP `U16 Gelu` silicon pitfall**: Never use native `Gelu` on `UFIXED_POINT_16` tensors — on live Hexagon V81, QNN HTP's `U16 Gelu` loses `-1.69 to -4.05 dB` on real scenes (`30.59 vs 34.64 dB` on `gears`) with zero speedup (`27.29 vs 27.33 ms`). Always use 2-op `Sigmoid+Mul` on all `U16` FFN blocks (`b01..b02` on Preset B; all 71 blocks on Preset A).
+- **Exact `Softmax(beta = temperature)` + `L2Norm(axis=3, eps=1e-6)`**:
+  - Fold `temperature` directly into QNN `Softmax.beta` and pre-divide `prior / temperature` statically. Use native `L2Norm` for cosine Q/K normalization.
+- **Batch-1 Window Attention, Exact-Divisor Strips, & Hybrid `M4_bprep_win1` (`C>=256`)**:
+  - Never reshape/transpose attention tensors with `batch > 1` and `dim1 = 64` (e.g., `[n_win, 64, heads, 32]`) — triggers HTP `optim_extfunc.cc` `bad concat` errors (`60 != 64`). Always keep `MatMul` strictly `batch = 1` (`[1, cur_nwin, 64, 32]`).
+  - **Crouton-Native Per-Head (`C <= 128`) vs `M4_bprep_win1` (`C >= 256`)**:
+    - On **`C = 32 / 64 / 128`** (larger spatial maps), keep per-head crouton-native `[1, h, w, 32]` layout — flat `[1, h*w, heads, 32]` destroys 2D `8×8×32` crouton tiling (`1.78×–2.98×` slower).
+    - On **`C = 256 / 512`** (`8–16` heads at `16×24` / `8×12`), **`M4_bprep_win1`** (1 batched `L2Norm` + 1 `Pad` + 1 channel-wide window-pack transpose `[nh, 8, nw, 8*C] → [1, n_win, 64, C]` + exact per-head batch-1 `MatMul/Softmax(beta=temp_h)/MatMul` + 1 unpack transpose + 1 unpad) matches per-head speed (`107 vs 106 µs`), preserves exact per-head `Softmax` temperatures, and slashes 71-block `preset-a` from **`12,844 → 6,747` QNN nodes** — keeping VTCM spill identical to 31-block `preset-b` (`0.00 MB` @ 320, `5.06 MB` @ 384, `13.75 MB` @ 512).
+  - On high-res `C=32` blocks (`nh * nw > 256`), chunk window rows cleanly to avoid both HTP `O=3` VTCM spills and strip-concat fragmentation:
+    - **Preset B (`U8`)**: exact divisors with `nh_chunk <= 192 // nw`.
+    - **Preset A (`ALL-71 U16`, 71 blocks)**: use **`c32_strip_max_win = 384` + `balanced_strips = True`** (`coarse384`, keeping `C=64` at `320`). Matched 4-section `384×224 → 512×288` profiling proved `s3_mid_enc_128_256` (`1.57×`, `0.00 MB`) and `s4_deep_512_vit` (`1.63×`, `0.00 MB`) scale sub-linearly while `s1_enc_hi` (`1.87×`, `48.62 MB`) and `s2_dec_hi` (`1.78×`, `49.56 MB`) owned 100% of the spill cliff. Switching `192 → 384` with balanced prime-row strips (`b00`: `12→6` strips, shifted prime `nh=37` `b70`: `19→8` strips) cut `s1_enc_hi` `15.55 → 14.05 ms` (`48.62 → 1.81 MB`), `s2_dec_hi` `15.48 → 15.11 ms` (`49.56 → 17.25 MB`), and full 71-block `g_512` from `7,345 → 6,680` nodes, **`48.88 → 17.25 MiB` spill (`-64.7%`)**, and **`53.85 → 51.63 ms` standalone (`52.33 ms` in 3-graph ladder; `2x_512`: `108.19 → 105.62 ms`)** with **100% bit-exact SHA-256 (`7e84a0fe...`)**.
+- **Per-Head Convex-Hull `V_h` Attention Bound (Use on 71-Block Preset A; Omit on 31-Block Preset B)**:
+  - Because `at_h = Softmax(lg_h) @ V_h` is a convex combination of `V_h`, deep 71-block `preset-a` otherwise suffers unseen-scene `at_h` clipping (`+162%` overflow). Setting `range(at_h) = union(range(at_h), range(V_h))` per head (`b{bi}_vh{hi}`) eliminates overflows while tightening quiet heads `3.0×–4.5×` vs whole-block `range(v_all)` (`+3.8–5.3 dB` on Preset A, `0` ops).
+  - Conversely, shallower 31-block `preset-b` experiences negligible unseen-scene overflow and achieves **`+2.4 to +3.0 dB` higher dark-shadow PSNR** *without* `V`-bound expansion (keeping `U8` `at_h` scales maximally tight).
+- **Keep `C=512` Weights at `W8` (Reserve `W4-MSE` for `C=1024` ViT)**:
+  - Full 71-block silicon verification proved `W4` on `C=512` dense convs gives zero end-to-end speedup (`15.14 vs 15.03 ms`) while costing `-1.42 dB` (`W4` on `group=8` convs is actively slower than `W8`; `W4` on `C=256` costs `-4.0 dB`). Keep `W4-MSE` exclusively on the `100.7M` `C=1024` ViT (`--wbits-512 4` opt-in only for disk savings).
+- **Lossless FFN Expert & CLE Fusions**:
+  - Fuse multi-expert `C=64/128/256` FFNs into single `W1_cat` and `W23 = blkdiag(w2_e) @ w3` `1×1` convs; fold `1.05`/`0.614` gain scales into `W1`/`W2`; apply Cross-Layer Equalization (CLE) on `Wv ↔ Wproj` and `C=512` split-FFN pairs.
+- **High-Res QNN HTP Compile & VTCM Strip-Cap Law (`O=2` vs. `O=3` / `O=1`)**:
+  - **`O=3` (`FINALIZE_OPTIMIZATION_FLAG = 3.0`) Super-Quadratic Cliff**: On 31-block Preset B, `O=3` finalize jumps `2.74×` from `512` (`165 s`) → `640` (`452 s`) and exceeds `1200 s` at `>= 960`. On 71-block Preset A (`~155–200 s` host `graphAddNode` alone), `O=3` hits `589–599 s` at `512` and exceeds `1200 s` at `640`.
+  - **`O=1` Skips VTCM Spill Scheduling**: Compiling Preset A `g_640` at `O=1` dumps `549.3 MB` DDR spill traffic (`71.62 MiB` spill buffer) and crawls at **`284.99 ms`**.
+  - **SOTA Rule — Per-Graph `O=2` + VTCM-Resident Swin Strips (`cur_nwin <= 360..384`, `< 2.9 MB < 8 MB` VTCM)**: Keeping `O=3` on standard real-time graphs (`320..640` Preset B, `320..512` Preset A) and switching strictly to **`opt_level = 2` on ultra-high-res graphs (`>640` Preset B, `>=640` Preset A)** cuts Preset A `g_640` DDR spill traffic **`15.4×`** (`549.3 → 35.55 MB`), spill buffer **`2.9×`** (`71.62 → 24.88 MiB`), and runtime **`2.37×`** (`284.99 → 120.45 ms` standalone / `122.80 ms` in 5-graph ladder), and unlocks monolithic **Preset B `960×540 W8-HQ`** (`5,942` nodes, `44.94 MiB` spill, **`91.73 ms`**, **`45.01 dB`** live Returnal).
+- **Graph Size Limit (`>8,000` nodes) — Multi-Graph Chaining Beats Super-Graphs**:
+  - Concatenating two 31-block passes (`~8,200–8,950` nodes) inside one QNN graph degrades HTP's `O=3` greedy sequencer (`+2.2 to +12.4 ms` extra VTCM spill/fill). Compile crisp `1×` graphs into **one multi-graph `context.bin`** and chain `Pass 1 → NEON delta bridge → Pass 2` over zero-copy ION buffers (`rpc_polling_us = 9999`, `<60 µs` dispatch).
+- **Fast Pre-Finalize Graph Construction (`7.9×–28.3×` Faster Build)**:
+  - Pre-build `Qnn_Tensor_t` structs once in a flat `std::vector` (indexed by `id - 1` instead of `std::unordered_map<std::string, ...>` string lookups per node) and stream `weights.bin` smoothly; cuts `qnnGraph_create` pre-finalize host overhead by **`7.9×–28.3×`** and halves end-to-end 5-graph ladder compile time (`~38+ min → 17.7 min`).
+
+### 1.4 QAIRT `2.53.0.261127` (Windows ARM64) Verified Flag, ION, & Skel Matrix
+- **Keep `ADSP_LIBRARY_PATH` unset (use Windows OS NPU Driver V81 skel, NOT SDK `unsigned/libQnnHtpV81Skel.so`)**: The unsigned SDK skel executes **`+0.32 to +1.35 ms` slower per pass** across every resolution (`6.47 vs 6.00 ms` @ 320, `8.65 vs 8.31 ms` @ 384, `24.16 vs 22.22 ms` @ 640), and its weight-shared binaries are rejected by the faster OS driver skel (`QNN=1002`).
+- **Zero-Copy FastRPC Cached ION Shared Memory (`libcdsprpc.dll` + `QNN_MEM_TYPE_ION`)**:
+  - Dynamically load `rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM = 25, RPCMEM_DEFAULT_FLAGS = 1, bytes)` + `rpcmem_to_fd` from `C:\Windows\System32\libcdsprpc.dll` and register every graph input/output buffer via `QnnMem_register` (`QNN_MEM_TYPE_ION`).
+  - Eliminates per-execute FastRPC copy-in / copy-out marshaling of `x0_u16` (`up to 14.7 MB` @ `640×360`) and `out_u16` across both `1×` and `2×` passes while keeping CPU NEON reads/writes L1/L2-cached (`flags = 1`).
+
+| Option / Feature | Status on Windows ARM64 QAIRT `2.53.0.261127` | Action |
+| :--- | :--- | :--- |
+| `VTCM_SIZE_IN_MB = 8`, `FINALIZE_OPTIMIZATION_FLAG = 3.0` (`2.0` on ultra-high-res `PB > 640` / `PA >= 640`) | **Essential** (`O=3` peak speed up to `640`/`512`; `O=2` avoids `>1200 s` finalize cliff & cuts `O=1` DDR spill `15.4×`) | Always enable |
+| `DCVS_V3` MAX BURST (`sleep_latency_us = 10`) + `RPC_POLLING_TIME = 1000` (+ NPU coordinator wakeup QoS) | **Essential SOTA** (`-82.5%` QNN spin CPU & `-3.45 to -4.54 W` SoC vs `9999 µs`; keep `>= 200 µs` to avoid the `< 200 µs` `+0.77–0.95 ms` FastRPC fast-poll cliff; must be set *after* `contextCreateFromBinary`) | Always enable (`--rpc-polling-us 9999` for legacy) |
+| `HMX_TIMEOUT_INTERVAL_US = 30000` (`POWER_CONFIGOPTION_HMX_TIMEOUT_INTERVAL_US`) | **Works (`2.53.0`; keeps HMX power rails warm across 60 FPS `16.6 ms` game frames)** | Always enable |
+| Zero-Copy FastRPC Cached ION (`rpcmem_alloc(25, 1)` + `QNN_MEM_TYPE_ION`) | **Works (`0` FastRPC copy marshaling; cached ARM64 NEON writes/reads)** | Always enable |
+| `ENABLE_DLBC` (`option 4`, lossless activation bandwidth compression) | **Works 100% bit-exact PSNR (`-0.10 to -0.70 ms` faster on heavy spill graphs `384..640`; on light-spill Preset A `g_320` (`4.06 MiB` buffer / `4.69 MiB` spill traffic vs `110 MB` weight reads), 120-run A/B proved bit-exact SHA-256 `3129d5d2...` but `+0.39 to +0.55 ms` slower: `20.10–20.14` vs `20.53–20.65 ms`)** | Enable on `rk != "320"` (`dlbc = false` on both Preset B & Preset A `g_320`) |
+| `BW_AXIS_SCALE_OFFSET` (`bitwidth=4` in `SFIXED_POINT_8`) | **Works (`1.86×` ViT speedup, `-51 MB`)** | Use for W4 ViT |
+| Multi-graph `context.bin` (`weight_sharing = false`, OS driver skel) | **Works (`0.0 ms` live switch, `1.04–1.21 s` load, fastest execution)** | Use for unified 1×+2× ladders |
+| **`ADAPTIVE_POLLING_TIME` (`option 13`)** | **SEVERE REGRESSION (`+10.2 ms` / `2.23×` slower: `8.3 → 18.5 ms`!)** | **NEVER enable** |
+| `ENABLE_PREDICATION`, `ASSUME_SAME_QUANT`, `SHARE_IO_BUFFER`, `VTCM_RETENTION`, `CACHED_WEIGHTS`, `NUM_CORES = 2` | **No-op / noise (`±0.03 ms`)** | Omit for simplicity |
+| `WEIGHT_SHARING_ENABLED = true` / `INIT_ACCELERATION = true` | **OS driver skel: rejected (`QNN=5007` / API fallback); SDK `unsigned` skel: `+0.3–1.35 ms` slower** | Wait for Windows OS NPU driver skel update |
+| `QnnTensor_createContextTensor`, `ENABLE_DLBC_WEIGHTS` (`opt 5`), `ENABLE_SPARSE_WEIGHTS_COMPRESSION` (`opt 6`), `ENABLE_SLC_ALLOCATOR` (`opt 7`), `GRAPH_SPLITTING_CONFIGS`, `REFERENCE_WEIGHT_SHARING` | **Rejected (`QNN=6000` / `1000`, both online and `offline_v81_device`)** | Do not enable |
+| `QNN_PROFILE_LEVEL_DETAILED` | **Fails (`err 6006`)** | Use host QPC wall timing + `compile.json` DDR summary |
+
+---
+
+## 2. Snapdragon X2 Elite Extreme Platform — Standalone SOTA Playbook
+
+### 2.1 Oryon ARM64 CPU & Zero-Contention Game Coexistence
+- **0% Adreno GPU Compute Contention**: Running neural inference 100% on Hexagon V81 + ARM64 NEON keeps Adreno GPU utilization at 0% overhead for games pinned at 98–100% GPU load.
+- **Game-Friendly CPU Scheduling**: Run overlay capture/worker/NPU-bridge threads at **`THREAD_PRIORITY_BELOW_NORMAL`** using **`4–8` Oryon cores** (leaving `10–14` of the 18 Oryon cores completely free for game simulation/render threads; `<3–5%` total CPU).
+- **x64-Emulated Python OpenBLAS Thread Guard**: When running calibration / weight export under x64 Python on Windows ARM64, cap `OPENBLAS_NUM_THREADS=4` (`OMP_NUM_THREADS=4`, `MKL_NUM_THREADS=4`) — default 18-thread OpenBLAS causes severe user-space spinlock thrashing on small `[H*W, 32..512]` GEMMs.
+- **Compiler Flags**: Build native ARM64 binaries with `aarch64-w64-mingw32-clang++ -std=c++17 -O3 -ffp-contract=off -static -march=armv8.6-a+fp16+dotprod+i8mm`.
+- **ARM64 NEON FP16 Vectorized Hot Paths (Proven `1.9×–9.0×` Faster Than FP32, SVE2, & SME)**:
+  - **FP16 `4×32` register-tiled GEMM** (`vfmaq_laneq_f16`) for `W_lift` (`16→32`) writing directly into zero-copy ION `x0_u16` — lifts `384×224` in **`0.26 ms`** (`640×360` in **`0.53 ms`**, 8T).
+  - **Vectorized `vld4q_u16` + Degree-3 Minimax Polynomial Sigmoid Decoder**: Dequantizes 4-channel `out_u16` from ION memory, evaluates gate `σ(g)` in SIMD without scalar `std::exp`, and applies static-pixel EMA stabilization in **`0.14–0.21 ms`** (`2×` faster than scalar decode).
+  - **8-Wide FP16 Rolling-2-Row NEON Surface-Match Bilinear Compositor** (`float16x8_t`, precomputed `(idx, f)` row/col tables): Processes 8 RGB pixels per SIMD instruction (half the registers/ops of 4-wide FP32) into cached BGRA memory in **`1.23–1.41 ms` @ `2880×1800`** (down from `1.92–2.47 ms`).
+  - **8-Wide FP16 Rolling-2-Row NEON 4-Tap 3-Channel RGB Joint Bilateral Upsample (RGB-JBU)**: Preserves razor-sharp isoluminant edges with zero color halos in **`1.80–1.88 ms` @ `2880×1800`** (down from `3.48–3.72 ms` — **faster than the previous Fast bilinear mode!**).
+  - **Cached-Axis + 0-ULP Bit-Exact FP32 NEON Mixed-Res `2×` Delta Bridge (`apply_delta_and_lift_pass2`)**: Caches `(x0*3, x1*3, wx, wx0)` and `(y0, y1, wy, wy0)` once per preset switch (`BridgeAxisCache`) and runs strict IEEE-754 `-ffp-contract=off` 4-pixel NEON bilinear interpolation + `[0, 1]` clamp, cutting `2x_320_384` `bridge_interp_ms` at `2880×1800` moving frames **`0.157 → 0.080 ms` (`1.97×`)**, `p95` **`0.265 → 0.113 ms` (`2.35×`)**, and `bridge_total_ms` **`0.595 → 0.485 ms`** with `0`-bit FNV-1a delta vs scalar.
+  - **1D Row/Col High-Pass Luma-Gradient Pan Alignment + 2D Sparse SAD Verification**: Tracks global camera pan between async NPU updates in **`~0.06 ms`**.
+- **Oryon ARM SVE2 & SME Silicon Ground Truth (Keep Overlay CPU Paths on Per-Core FP16 NEON!)**:
+  - **Hardware ISA (`IsProcessorFeaturePresent` + `RDVL`/`RDSVL`)**: `SVE2 = YES`, `SVE_I8MM = YES`, `SVE_F64MM = YES`, **`SVE VL = 128-bit (16 B)`**; `SME = YES`, **`SME SVL = 512-bit (64 B)`**, `SME2 = NO`, `SME_FA64 = NO`, `SME_F16F16 = NO`, `SME_F32F32 = NO`.
+  - **Shared SME Coprocessor Topology**: Dense FP32 `[245760×32×128]` SME `FMOPA` scales `1T: 0.73 TFLOPS` → **`18T: 1.46 TFLOPS` = exact `2.0×` of `1T`** (`INT8` `SMOPA`: `1.42 → 1.83 TOPS`). The 18 Oryon cores share **2 SME coprocessor units** (`~0.73 TFLOPS` FP32 each).
+  - **Live Overlay CPU Hot-Path Comparison (`max_diff <= 1`)**:
+
+    | Overlay CPU Kernel (`2880×1800`, 8 Oryon Threads) | SOTA 8-Wide FP16 NEON (`128b` per-core) | 4-Wide FP32 NEON (`128b` per-core) | Non-Streaming SVE2 (`128b` gather) | Streaming SVE / SME (`512b`, 2 shared units) | Verdict |
+    | :--- | :---: | :---: | :---: | :---: | :--- |
+    | `compose_fast` (`2880×1800`) | **`1.18–1.38 ms`** | `1.92 ms` | `2.83 ms` | `7.90 ms` | **8-Wide FP16 NEON** |
+    | `compose_jbu` (`2880×1800`) | **`1.82–1.96 ms`** | `3.48 ms` | `5.24 ms` | `12.53 ms` | **8-Wide FP16 NEON** |
+    | `W_lift + U16` (`384×224`) | **`0.263 ms`** (FP16 FMA) | — | — | `1.804 ms` (FP32 `FMOPA`) | **FP16 NEON** |
+
+### 2.2 FastRPC, Power & Thermal Stability
+- **Perf Config Ordering & Individual Submission Invariant (Never `#ifdef` Enum Values!)**:
+  - Always call `deviceGetInfrastructure → createPowerConfigId → setPowerConfig` **AFTER** `contextCreateFromBinary` opens the DSP session. Setting it beforehand silently fails to stick.
+  - **`QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_HMX_TIMEOUT_INTERVAL_US` (`= 4`) is a C `enum` constant, NOT a `#define` macro** — guarding it with `#ifdef` silently compiled it out. Submit `RPC_POLLING_TIME (9999us)`, `DCVS_V3 (BURST/MAX/sleepDisable=1)`, and `HMX_TIMEOUT_INTERVAL_US (30000us)` **individually** and check/log each `Qnn_ErrorHandle_t` (`--audit-power`): on Snapdragon X2 EE (`QAIRT 2.53.0.261127`, driver `30.0.230.10000`), all three are **compiled, submitted, and accepted (`rc = 0`)**.
+- **Zero-Copy Energy-Aware Host & Async Stack (All ON by Default, 0-Byte BGRA Equivalent)**:
+  - **Tuned FastRPC Polling (`RPC_POLLING_TIME = 1000 µs`) + NPU Coordinator Wakeup Priority/QoS (`--npu-wakeup-prio`)**: Replaces `9999 µs` spin-wait (`13.20 → 2.31 ms/eff` QNN spin CPU, `-82.5%`) while staying safely above the `< 200 µs` FastRPC interrupt cliff (`+0.77–0.95 ms`) and avoiding deeper C-state exit jitter (`200 µs`). Raising only the sleeping NPU coordinator thread (`THREAD_PRIORITY_HIGHEST` + `PROCESS_POWER_THROTTLING_EXECUTION_SPEED` + `1 ms` timer resolution) eliminates wakeup lag under 14-worker CPU contention (`+0.43 fps`, `-1.21 ms` `age p95`, `-2.25 W` SoC).
+  - **Bit-Exact NEON Temporal Sigmoid Fast Path (`--temporal-sigmoid-skip`)**: Skips `fast_sigmoid_f32` for 4-lane groups where every lane is forced by `gate == 0` or `a_still >= 0.50` (`0` differing bytes across 32 Returnal frames).
+  - **Immutable `PublishedEffect` Ownership & Temporal History Reuse (`--reuse-published-history`)**: Eliminates both `1.97 MiB` producer/display pair copies and the `1.97 MiB` temporal history copy per fresh `384×224` effect (`0` writable-buffer waits, `0` differing bytes).
+  - **Zero-Alloc / Zero-Copy Host Display Pipeline (`--fast-host-pipeline`)**: Persistent 64B-aligned per-band `ComposeBandScratch`, zero-copy 2-slot `(s_lo, s_hi)` row-cache indexing (eliminates `929 MB/s` Fast / `1.86 GB/s` Native JBU `memcpy`s), non-FMA 4-wide NEON horizontal row expand with cell-broadcast fast path, register-only `vuzp` NEON de-interleave + fused single-dispatch `downsample_proxy_pair`, stack-allocated `estimate_global_shift`, single-pass `cur_src_sig` quiescence gate, and zero-copy `cur_proxy` handoff (`-17.4%` host CPU, `-18% to -20%` `2880×1800` compose time `1.22 → 1.00 ms`, `-0.95 W` SoC standalone, `+0.43` Adreno GPU FPS under `62 W` soak; `0` differing BGRA bytes across Fast & Native JBU).
+  - **Zero-Copy Pass-1 Proxy + Register-Direct 4×8 NEON `16→32` Lift (`--fast-npu-lift`)**: Reads `local_p1` directly without copying into `S1.proxy` and runs register-direct `vfmaq_lane_f16` lift + U16 quantizer (`<= 16` NEON registers, skips exact `0.0` lanes `k=10,15`, `0` differing U16 codes, `-11.4%` producer CPU, `+0.43 fps`).
+  - **Parked Bypass + HTP Idle Power Relaxation (`--park-bypass` + `--relax-idle-power`)**: Parks the worker thread on a condition variable, stops the hidden control-panel timer (`0` ticks/s), and releases the `DCVS_V3` `bus=MAX/core=MAX/sleepDisable=1` vote (`ADJUST_UP_DOWN / sleepDisable=0`, `RPC_POLLING_TIME=0`) after `>= 500 ms` of Bypass or still-frame quiescence — cutting Bypass SoC power by **`-0.59 W` (`5.33 → 4.74 W`, `-11.1%`)** and laptop wall power by **`-0.70 W`** with `0` differing post-resume BGRA bytes (`28.6 ms` first enhanced frame).
+  - **Measured Cumulative Gain (`2x_320_384` Fast `1.75×`, `2880×1800 @ 120 Hz` headless silicon, vs legacy `B0`)**: **`-54.0%` total host CPU** (`30.06 → 13.82 ms/eff`), **`-83.9%` producer CPU** (`15.45 → 2.48 ms/eff`), **`-22.8%` compose latency** (`1.33 → 1.03 ms`), **`-0.36 ms` fresher `age p95`**, and **`-3.45 W` SoC (`-15.7%` J/effect)** with **`0` differing BGRA bytes** across all 32 Returnal frames. Every default remains individually A/B-switchable via `--rpc-polling-us 9999` and `--no-*` CLI flags.
+- **Snapdragon X2 EE Hardware Power Rails (`Win32_PerfFormattedData_PowerMeterCounter_EnergyMeter`)**:
+  - Under 60 s sustained `2880×1800` `2x_320_384` Fast (`1.75×` boost) with concurrent 60 Hz D3D11 replay, legacy `async_uncapped` drew `4.36 W` NPU / `20.45 W` SoC; with the promoted energy stack above, standalone `120 Hz` replay draws `~18.15 W` SoC (`-3.45 W` vs legacy `21.60 W`). Opt-in `--max-npu-hz 45` trades cadence for `-1.90 W` NPU / `-5.41 W` SoC, **but** on a `60 Hz` (`16.67 ms`) source `22.22 ms` beats against `16.67 ms` (`p95` age `+24.4 ms`); keep `--max-npu-hz` opt-in for 38–45 FPS gameplay soaks, never default.
+- **Zero-NPU Idle/Bypass Discipline**: Immediately pause NPU execution and hide the overlay window when bypassed (`Ctrl+Alt+F8`), minimized, or unfocused -> verified **`0` NPU calls** during bypass.
+
+### 2.3 Windows 11 Capture & Flicker-Free Zero-Lag Presentation Stack
+- **Click-Through DirectComposition Overlay (`w × (h + 2)` MPO-Disqualified Swapchain)**:
+  - Create a `WS_POPUP` with `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, bound to `IDXGISwapChain1` (`DXGI_SWAP_EFFECT_FLIP_DISCARD`, `DXGI_ALPHA_MODE_PREMULTIPLIED`, `SetMaximumFrameLatency(1)`) via `IDCompositionDevice`.
+  - **Disqualify Full-Screen Hardware MPO / Independent Flip Conflicts**: Allocate the composition swapchain `2` rows taller than the target window (`Width = w`, `Height = h + 2`, with `2` zeroed transparent rows in `dst_bgra`). DirectComposition composites `SetContent(swapchain)` at 1:1 physical pixels clipped to `ov_hwnd` (`w × h`), while `Height = h + 2 != monitor_height` permanently prevents Windows 11 DWM / Adreno MDSS from promoting `ov_hwnd` into an Independent Flip / MPO plane that conflicts with `WDA_EXCLUDEFROMCAPTURE`.
+- **Driver-Fenced Full-Subresource `UpdateSubresource` + VBlank-Locked `Present1(1, 0)` (Do NOT Use `D3D11_USAGE_DYNAMIC` `MAP_WRITE_DISCARD` on Adreno WDDM)**:
+  - Writing to a `20.7 MB` `D3D11_USAGE_DYNAMIC` texture with `D3D11_MAP_WRITE_DISCARD` + async `CopyResource` + un-VSynced `Present1(0, 0)` aliases Adreno X2-90 WDDM's dynamic rename pool while DWM composition copies are still in flight, flashing uninitialized/transparent bands even on still images.
+  - **SOTA path**: Compose into cached RAM (`dst_bgra` sized `w × (h + 2) × 4`), upload via driver-fenced full-subresource `ctx->UpdateSubresource(backBuffer, 0, nullptr, dst_bgra.data(), UINT(dst_pitch), 0)` (`~0.66–0.70 ms` @ `2880×1800`, zero partial-tile Adreno UBWC read-modify-write), and flip with VBlank-aligned `swapchain->Present1(1, 0, &present_params)`.
+- **Post-DirectComposition UI-Thread `WDA_EXCLUDEFROMCAPTURE` & Owned-HUD Z-Order Discipline**:
+  - Keep `ov_hwnd` hidden during `context.bin` cold load until `CreateTargetForHwnd` + `dcomp_dev->Commit()` completes, then apply `SetWindowDisplayAffinity(ov_hwnd, WDA_EXCLUDEFROMCAPTURE)` on the UI thread before `SWP_SHOWWINDOW`, immediately after `SWP_SHOWWINDOW`, and again after the first presented `Commit()`.
+  - Create the interactive `Insert` control panel (`OverlayControlPanel`) as an **owned** topmost popup (`owner_hwnd = ov_hwnd`, also with `WDA_EXCLUDEFROMCAPTURE`), suppress the Win11 yellow capture border via `IGraphicsCaptureSession3::put_IsBorderRequired(false)` and cursor capture via `put_IsCursorCaptureEnabled(false)`, and skip `InvalidateRect` in the panel's `250 ms` timer whenever formatted telemetry is unchanged (`0` idle DWM wakeups).
+- **8×8-Strided Still-Frame Quiescence Gate + Ultra-Static Pixel (`md < 2/255`) Ripple Lock**:
+  - Sample an `8×8`-strided RGB grid (`< 0.04 ms` @ `2880×1800`) against the last rendered reference frame with a `±3/255` threshold (absorbing Windows 11 ACM 10-bit→8-bit DWM dithering). After 1 settling frame, freeze both Hexagon V81 execution and `Present1` (`0` flips/sec, `0%` NPU, `IDLE (Static Hold)`), breaking the self-sustaining `Present1 → DWM → WGC FrameArrived` loop on static screens.
+  - Inside `UniversalTeacherEngine`'s NEON head decoder, apply an ultra-static pixel EMA lock (`gate_still = clamp(1 - md * 90, 0, 1)`, `a = max(a_base, 0.85 * gate_still^2)` for `md < 2.8/255`, `0.0` for moving pixels `md >= 7/255`) so distant UI carets or subtle `±1 LSB` grain cannot ripple static regions of the image (zero motion ghosting).
+- **Self-Healing Capture (Do NOT Auto-Fallback From Monitor-WGC to DXGI Desktop Duplication)**:
+  1. Whole-screen default **`Monitor-WGC` (`CreateForMonitor`)** or per-window **`Window-WGC` (`CreateForWindow`)** with exact client-area crop relative to `DWMWA_EXTENDED_FRAME_BOUNDS`.
+  2. Auto-fallback only on initial `Window-WGC` attach failure / >1.5 s first-frame stall → `Monitor-WGC` cropped to target client rect. Never silently switch `Monitor-WGC` to `IDXGIOutputDuplication` on static-screen `WAIT_TIMEOUT` (keep explicit `--capture dxgi` opt-in).
+  - Keep `HexagonSession` *outside* the D3D11/Capture recovery loop so fullscreen/resolution switches recover cleanly without reloading `context.bin` (and support live `Preset B ↔ Preset A ↔ User Bundles` hot-swapping on the worker thread without losing window capture).
+- **Operating Modes (`SYNC` vs `ASYNC`)**:
+  - **`--sync` (0-Frame-Lag Lockstep)**: Captures, runs Hexagon V81, composes into cached `dst_bgra`, uploads via `UpdateSubresource`, and flips on VBlank -> **zero motion separation/silhouettes even during fast whip-pans** (`11.29–12.04 ms` / `83–89 FPS` Fast, `11.79–12.44 ms` / `80–85 FPS` RGB-JBU @ full `2880×1800` on Preset B `1x_384`; `30.0–30.1 FPS` @ `2880×1800` on flicker-free `ALL-71 U16` Preset A `1x_384`, or `48.0 FPS` @ `1280×720` on Preset A `1x_320`).
+  - **Async Decoupled (`Ctrl+Alt+S`)**: Display thread presents at native panel refresh while Hexagon V81 updates asynchronously (`60–164 Hz`) with global pan alignment + RGB surface-match confidence gating + matching still-frame quiescence. **Same-Resolution `2×` Baseline Invariant**: In `AsyncTeacherRunner::start_unified`, when `pass2_idx == pass1_idx` (`2x_320`, `2x_384`, `2x_512`), `&S2 == &S1` so `apply_delta_and_lift_pass2` overwrites `S1.proxy` with Pass-1 output $x_1$; bind `p0_hi` to the untouched worker buffer `local_p1` (never `S1.proxy`) so `decode_pass2_total_edit` computes $x_2 - x_0$ and restores `S2.proxy = x_0` — verified `0.0` max edit diff & `0`-byte BGRA diff (`SYNC == ASYNC`) across all 12 Preset B and 8 Preset A presets (`--verify-sync-async` & `--self-test`).
+  - **Mixed-Resolution `2×` Active-Rectangle Bridge Invariant (`apply_delta_and_lift_pass2`)**: Because `configure(w, h)` fits each aspect-preserved grid independently (e.g., at `2880×1800`, `g_320` has `fit_w=307, off_x=6` while `g_384` has `fit_w=358, off_x=13`), resizing across the full padded grids shifts Pass-1 edits by up to `43–47 px` near screen edges (`16:10` horizontal, `16:9` / `21:9` vertical). Always map Pass-2 pixel centers through the active rectangles with edge-extension border clamping consistent with `downsample_proxy()`: `xc = clamp(c, off2, off2 + fit2 - 1)`, `x1 = clamp(off1 + ((xc + 0.5 - off2) / fit2) * fit1 - 0.5, 0, w1 - 1)` (and identically vertically), keying `BridgeAxisCache` on full active-rect parameters while preserving the exact same-resolution fast path (`0`-byte diff on `2x_320/384/512`). Verified via `--verify-geometry` (`46.62 → 0.90 px` worst-case centroid error across 30 landmark tests at `16:10`, `16:9`, and `21:9`) and genuine `2880×1800` Returnal footage (`-43.3%` RMSE / `-54.8%` chroma error at left-edge silhouette, `-29.5%` RMSE on moving sleeve vs. FP32 Two-Pass Reconstruction at `0.095 ms` bridge median).
+- **Platform Hard Limits (Windows DWM/Security)**:
+  - **Exclusive Fullscreen**: Windows DWM cannot composite overlays over true Exclusive Fullscreen -> games must run in **Borderless Windowed** mode (or `--force-borderless`).
+  - **UIPI Elevation**: Overlays & global hotkeys cannot sit above Administrator-elevated games unless the overlay is also launched elevated.
+
+---
+
+## 3. Combined End-to-End DLSS 5 (`preset-b` & `preset-a`) Architecture & Live Silicon Ledger
+
+### 3.1 Clean Reset-Lane Input Invariant (Zero Blue/Cyan Halos)
+Without native game-engine motion vectors, DLSS 5's history lanes `[7:10]` **must match current RGB lanes `[4:7]`** (reset mode, `lanes[11:13] = +1.0`, `lanes[13:15] = -1.0`), and temporal EMA smoothing (`temporal = 0.30`) must smooth **only `edit_grid`** under a strict static-pixel gate (`md < 0.03`). Feeding unwarped previous frames into DLSS 5's history lanes causes blue/cyan disocclusion halos on moving silhouettes.
+
+### 3.2 Unified Multi-Graph 1× + 2× DLSS 5 `preset-b` Ladder (`v35_unified_ladder`, 31 Blocks / `114.14M`)
+Built with V3.6 + `QAIRT 2.53.0.261127` (`364.1 MB` 5-graph `context.bin`, `1.21 s` cold load, **`0.0 ms` live preset switching**, zero-copy ION, `DLBC=1` on `g_384..g_640`, `m30` `sc_in` fold, per-head `Q/K` equilibration, `W4-MSE` ViT, 100% synthetic calibration):
+
+| Live Preset (`Insert` UI) | Pass 1 → Pass 2 | Raw Hexagon V81 Med / p95 | NPU Hz | VTCM Spill | `--sync` End-to-End @ `1280×720` | Synthetic-Cal Live PSNR (`blue9` / `stone` / `gears`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`1x_320`** *(Ultra-Fast)* | `320×192` | **`6.11 / 6.15 ms`** | **`163.6 Hz`** | **`0.00 MB`** | **`6.94–7.13 ms` (`140–144 FPS`)** | **`43.75 / 38.23 / 40.23 dB`** (`40.74 dB` avg) |
+| **`1x_384`** *(Default Sync)* | `384×224` | **`8.31 / 8.36 ms`** | **`120.3 Hz`** | `5.06 MB` | **`9.18–9.45 ms` (`106–109 FPS`)** | **`41.28 / 39.97 / 39.87 dB`** (`40.37 dB` avg) |
+| **`1x_448`** *(Balanced)* | `448×256` | `11.19 / 11.34 ms` | `89.3 Hz` | `16.94 MB` | `12.39–12.61 ms` (`79–81 FPS`) | `33.07 / 35.79 / 34.76 dB` (`34.54 dB` avg) |
+| **`1x_512`** *(Sharp)* | `512×288` | **`14.44 / 14.55 ms`** | **`69.2 Hz`** | `13.75 MB` | **`15.75–15.95 ms` (`63 FPS`)** | **`45.95 / 44.34 / 37.32 dB`** (`42.54 dB` avg) |
+| **`1x_640`** *(Native DLSS 5)* | `640×360` | **`22.22 / 22.61 ms`** | **`45.0 Hz`** | `15.63 MB` | `23.97–24.34 ms` (`41–42 FPS`) | **`46.96 / 44.93 / 39.01 dB`** (`43.63 dB` avg) |
+| **`2x_320`** *(Ultra-Fast 2×)* | `320→320` | **`12.22 / 12.26 ms`** | **`81.8 Hz`** | `0.00 MB` | **`13.51–14.00 ms` (`71–74 FPS`)** | Chained 2× (`delta=2.97`) |
+| **`2x_320_384`** *(60+ FPS 2×!)* | `320→384` | **`14.56 / 14.63 ms`** | **`68.7 Hz`** | `5.06 MB` | **`16.29–16.30 ms` (`61.4 FPS`)** | Chained 2× (`delta=3.63`) |
+| **`2x_384`** *(Balanced 2×)* | `384→384` | **`16.59 / 16.62 ms`** | **`60.3 Hz`** | `5.06 MB` | **`18.42–18.60 ms` (`54 FPS`)** | `-3.49 ms` vs single-graph 2× (`delta=4.72`) |
+| **`2x_384_512`** *(Sharp 2×)* | `384→512` | **`22.92 / 23.07 ms`** | **`43.6 Hz`** | `13.75 MB` | `24.75–25.49 ms` (`39–40 FPS`) | `-6.69 ms` vs single-graph 2× (`delta=4.75`) |
+| **`2x_512`** *(Full 512 2×)* | `512→512` | **`28.90 / 29.06 ms`** | **`34.6 Hz`** | `13.75 MB` | `31.14–31.62 ms` (`32 FPS`) | Both passes `512×288` (`delta=4.81`) |
+| **`2x_384_640`** *(Native 640 2×)* | `384→640` | **`30.67 / 30.86 ms`** | **`32.6 Hz`** | `15.63 MB` | `33.14–34.00 ms` (`30 FPS`) | `-13.10 ms` vs single-graph 2× (`delta=3.27`) |
+| **`2x_512_640`** *(Ultra 640 2×)* | `512→640` | **`36.93 / 37.18 ms`** | **`27.1 Hz`** | `15.63 MB` | `39.39–40.56 ms` (`25 FPS`) | `4.7×` faster than GPU 2× (`174 ms`, 0% GPU) |
+
+**Full-Panel `2880×1800` `--sync` Lockstep (`1x_384`, 8 Oryon threads, driver-fenced `UpdateSubresource` + `h+2` swapchain)**:
+- **Fast Surface-Match FP16 NEON**: **`11.29 ms` (`88.6 FPS`)** (`pack=0.42`, `qnn=8.50`, `dec=0.21`, `comp=1.41`, `pres=0.70 ms`)
+- **Native 4-Tap 3-Channel FP16 RGB-JBU**: **`11.79 ms` (`84.8 FPS`)** (`comp=1.88`, `pres=0.66 ms`)
+
+*(Standalone `W8` ViT HQ singles or `convert_dlss5_weights.py --profile hq` remain available when peak `+2–3 dB` PSNR is preferred over minimum latency.)*
+
+### 3.3 Unified Multi-Graph DLSS 5 `preset-a` (`WEIGHTS_HT`, 71 Blocks / `145.76M`) — Full 5-Res Parity Ledger
+Built with V3.6 + `QAIRT 2.53.0.261127` (`606.2 MB` 5-graph `context.bin`, `1.94 s` cold load, **`0.0 ms` live preset switching across all 12 `1× + 2×` presets matching Preset B 1-for-1**, zero-copy ION, `DLBC=0` on `g_320` and `DLBC=1` on `g_384..g_640`, `O=3` on `g_320..g_512` and `O=2` + VTCM-resident strips on `g_640`, `coarse384` balanced high-res `C=32` attention strips on `g_512`/`g_640`, `M4_bprep_win1` on `C>=256`, 71-block SmoothQuant `D_k` `143.69 dB` FP32-exact, `m70` `sc_in` fold, per-head `Q/K` equilibration, **flicker-free `ALL-71 U16` (`Sigmoid+Mul`, `W8A16` `C=512..32` + `W4A16-MSE` `C=1024` ViT)**, 16-frame 3D-lit zero-copyright synthetic calibration + `10%` margin + per-head `V_h` convex-hull bounds):
+
+| Live Preset (`Insert` UI) | Pass 1 → Pass 2 | Raw Hexagon V81 Med / p95 | NPU Hz | VTCM Spill | `--sync` End-to-End @ `1280×720` | Synthetic-Cal Live PSNR & `±1 LSB` Dither `p99` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`1x_320`** *(Fastest Flicker-Free)* | `320×192` | **`20.48 / 20.58 ms`** *(19.80 in 3-graph)* | **`48.8 Hz`** | **`4.06 MiB`** | **`21.47 ms` (`46.6 FPS`)** | `37.54 / 37.71 / 32.03 dB` (`35.76` avg) · **`p99 = 0.31/255`** |
+| **`1x_384`** *(Default Sync)* | `384×224` | **`28.34 / 28.47 ms`** *(27.25 in 3-graph)* | **`35.3 Hz`** | **`5.44 MiB`** | **`29.39 ms` (`34.0 FPS`)** | **`39.94 / 37.60 / 34.64 dB`** (`37.39` avg) · **`p99 = 0.52/255`** |
+| **`1x_448`** *(Balanced)* | `448×256` | **`34.58 / 34.65 ms`** | **`28.9 Hz`** | **`8.00 MiB`** | **`35.99 ms` (`27.8 FPS`)** | **`46.06 dB` avg** (`44.63 dB` live Returnal) |
+| **`1x_512`** *(Sharp, `coarse384`)* | `512×288` | **`52.40 / 52.54 ms`** *(51.63 standalone)* | **`19.1 Hz`** | **`17.25 MiB`** | **`53.56 ms` (`18.7 FPS`)** | **`41.12 / 34.18 / 34.79 dB`** (`36.70` avg) · **`p99 = 0.34/255`** |
+| **`1x_640`** *(Native DLSS 5, `O=2`)* | `640×360` | **`122.80 / 123.75 ms`** | **`8.1 Hz`** | **`24.88 MiB`** | **`124.91 ms` (`8.0 FPS`)** | **`42.17 dB` avg** (`40.33 dB` live Returnal; `O=2` `15.4×` less spill) |
+| **`2x_320`** *(Fast 2×)* | `320→320` | **`40.95 / 41.44 ms`** | **`24.4 Hz`** | `4.06 MiB` | **`42.35 ms` (`23.6 FPS`)** | Chained 2× (`delta=7.76`) |
+| **`2x_320_384`** *(Balanced 2×)* | `320→384` | **`48.84 / 49.10 ms`** | **`20.5 Hz`** | `5.44 MiB` | `50.50 ms` (`19.8 FPS`) | Chained 2× (`delta=7.49`) |
+| **`2x_384`** *(Full 384 2×)* | `384→384` | **`57.04 / 57.42 ms`** | **`17.5 Hz`** | `5.44 MiB` | `58.45 ms` (`17.1 FPS`) | Chained 2× (`delta=6.51`) |
+| **`2x_384_512`** *(Sharp 2×)* | `384→512` | **`81.13 / 81.41 ms`** | **`12.3 Hz`** | `17.25 MiB` | `83.28 ms` (`12.0 FPS`) | Chained 2× (`delta=5.71`) |
+| **`2x_512`** *(Full 512 2×)* | `512→512` | **`104.48 / 104.80 ms`** | **`9.6 Hz`** | `17.25 MiB` | `106.98 ms` (`9.3 FPS`) | Both passes `512×288` (`delta=5.62`) |
+| **`2x_384_640`** *(Native 640 2×)* | `384→640` | **`151.25 / 152.10 ms`** | **`6.6 Hz`** | `24.88 MiB` | `154.04 ms` (`6.5 FPS`) | Chained 2× (`delta=5.36`) |
+| **`2x_512_640`** *(Ultra 640 2×)* | `512→640` | **`175.39 / 175.95 ms`** | **`5.7 Hz`** | `24.88 MiB` | `177.75 ms` (`5.6 FPS`) | Peak real-time 2× (`delta=4.67`) |
+
+- **Flicker Elimination Proof**: Upgrading Preset A from 67 `U8` blocks to `ALL-71 U16` reduced live `±1/255` single-LSB dither jumps **`16.4×`** (`p99: 8.53 → 0.52 / 255`, `max: 27.48 → 2.13 / 255` — **`4.4×` cleaner than Preset B's `2.31 / 10.90`**) and cut distant corner-UI untouched-screen shift **`7.1×`** (`p99: 8.28 → 1.16 / 255`, `max: 20.69 → 6.05 / 255`, matching exact FP32).
+- **Full-Panel `2880×1800` `--sync` Lockstep (`1x_384`, 8 Oryon threads)**: **`33.69 ms` (`29.7 FPS`)** Fast FP16 NEON / **`34.53 ms` (`29.0 FPS`)** Native 4-Tap 3-Channel FP16 RGB-JBU (`1x_320` recommended for highest `--sync` fluidity; `ASYNC` mode (`Ctrl+Alt+S`) maintains native `60–120+ FPS` panel refresh!).
+
+### 3.4 Studio `4K` (`3840×2160`) Reference Synthesis (`Preset B 4K` & `Preset A 4K`, `--profile ref4k`)
+For maximum still-image & screenshot relighting fidelity at full **`3840×2160` (`4K` UHD, `8.29 MP`, 1:1 pixel pitch)** on Hexagon V81:
+- **Global-Anchored Overlapped-Tile Synthesis (`tile_ref`)**: Running a single `3840×2160` monolithic graph is both memory-prohibitive and out-of-distribution for DLSS 5's `1/64` global ViT (`60×34 = 2,040` tokens vs trained `~60–120`). Instead, HexEn runs one **global anchor pass** (`g_640` over the full frame) so scene-wide lighting, exposure, and shadows stay 100% globally coherent, then runs overlapped native-pitch **high-res tiles** (`5×5` `g_960` tiles with `25%` overlap / `hf_radius=48` on Preset B; `7×7` `g_640` tiles with `20%` overlap / `hf_radius=32` on Preset A), fuses `E_fused = Smooth_R(E_global) + (E_tile - Smooth_R(E_tile))`, and blends overlapping tiles with a $C^1$-smooth 2D raised-cosine (`Hann`) window.
+- **`[✓] Sync` Still-Image Workflow**: Enable the drawn **`[✓] Sync`** checkbox in the `Insert` control panel, select **`Preset B 4K`** or **`Preset A 4K`** from the `2×2` Model Family bar, and click **`1x 4K`** or **`2x 4K`**. HexEn computes the full `3840×2160` pass once synchronously on Hexagon V81 (showing progress/ready toast), drops back to **`0%` NPU static hold**, and lets you sweep Split-Screen, Cursor Wipe, `360×360` Neural Loupe, X-Ray, HUD Guard, Strength/Boost, and `[Snap PNG]` at 120 Hz with **`0` extra NPU calls**.
+
+| Studio `4K` Bundle (`--profile ref4k`) | Graph / Preset | Weights & Precision | Hexagon V81 Med / p95 | VTCM Spill | Live Fidelity & `3840×2160` Seam Continuity |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| **Preset B 4K** (`v35_4k_ref_ladder`) | **`g_512`** (`512×288`) | `W8-HQ` (`alpha_vit=0.25`) | **`13.88 / 14.56 ms`** | `13.75 MiB` | `397.9 MB` `context.bin`, `1.32 s` load, `9` presets |
+| *3 graphs (`512/640/960`)* | **`g_640`** (`640×360`, global) | `W8-HQ` | **`23.42 / 23.58 ms`** | `28.38 MiB` | Global scene-light anchor (`2x_640`: `47.09 ms`) |
+| | **`g_960`** (`960×540` mono, `O=2`) | `W8-HQ` | **`91.73 / 93.44 ms`** | `44.94 MiB` | **`45.01 dB`** live Returnal (`2x_640_960`: `115.13 ms`) |
+| | **`1x_4k_ref`** (`3840×2160` `1×`) | `g_640` + `5×5` `g_960` | **`2.31 s`** (`+7.2 ms` comp) | — | Seam ratio **`0.998× / 1.001×`**; grad max excess **`0.012 / 255`** |
+| | **`2x_4k_ref`** (`3840×2160` `2×`) | 2-Pass `3840×2160` | **`4.63 s`** | — | Seam ratio **`0.997× / 1.006×`**; grad max excess **`0.026 / 255`** |
+| **Preset A 4K** (`v35_preseta_4k_ref_ladder`) | **`g_384`** (`384×224`) | `ALL-71 U16 + W8A16` | **`28.68 / 28.70 ms`** | `5.44 MiB` | `517.9 MB` `context.bin`, `1.57 s` load, `10` presets |
+| *3 graphs (`384/512/640`)* | **`g_512`** (`512×288`, `coarse384`) | `ALL-71 U16 + W8A16` | **`52.96 / 53.14 ms`** | `17.25 MiB` | `2x_512`: `106.45 ms` |
+| | **`g_640`** (`640×360` mono, `O=2`) | `ALL-71 U16 + W8A16` | **`123.58 / 123.93 ms`** | `24.88 MiB` | **`45.62 dB` avg** (`+3.45 dB` vs `W4` for only `+0.78 ms`!) |
+| | **`1x_4k_ref`** (`3840×2160` `1×`) | `g_640` + `7×7` `g_640` | **`7.07–8.05 s`** | — | Seam ratio **`1.004× / 0.989×`**; grad max excess **`0.0085 / 255`** |
+| | **`2x_4k_ref`** (`3840×2160` `2×`) | 2-Pass `3840×2160` | **`16.12 s`** | — | Full 71-block `ALL-71 U16 + W8A16` 2-pass `4K` reference |
+
+### 3.5 Public BYO DLSS 5 Weight Conversion Pipeline (Preset A, Preset B, & Studio `4K`)
+No proprietary NVIDIA weights or game assets are required in the public repo:
+- **Static PE Extractor**: `nrprobe/dlss5_extractor.py` parses `nvngx_dlssnr.dll` (or `.zip` or extracted folder) strictly as data, auto-detecting and validating both **`WEIGHTS_HT`** (71-block `preset-a`, 153 tensors) and **`WEIGHTS_CC_SMALL_FP8`** (31-block `preset-b`, 77 tensors) without ever executing the DLL. Note that `310.9.16.0+` DLLs contain **both** presets inside the same file.
+- **Zero-Copyright Calibration**: Built-in 16-frame procedural HDR/fractal/3D-lit calibration suite (plus exact per-head `V_h` convex-hull bounds on `preset-a`; optional `--calib-dir` accepts user screenshots).
+- **One-Command Build & Launch**:
+  ```powershell
+  # Preset B (31 blocks, 114.14M — fastest 120-164 Hz NPU, 5-res 12-preset unified ladder):
+  python -m scripts.convert_dlss5_weights --weights "C:\path\to\nvngx_dlssnr.dll" --preset preset-b --profile unified --output models\dlss5_presetb_unified
+
+  # Preset A (71 blocks, 145.76M — full 5-res 12-preset parity flicker-free ALL-71 U16 ladder):
+  python -m scripts.convert_dlss5_weights --weights "C:\path\to\nvngx_dlssnr.dll" --preset preset-a --profile unified --output models\dlss5_preseta_unified
+
+  # Studio 4K (3840x2160) Still-Image Reference bundles (W8-HQ Preset B + ALL-71 U16 W8A16 Preset A):
+  python -m scripts.convert_dlss5_weights --weights "C:\path\to\nvngx_dlssnr.dll" --preset both --profile ref4k
+  python -m scripts.run_universal_overlay --sync --threads 8
+  ```
+
+---
+
+## 4. Maintenance Protocol
+When updating this file:
+1. **Replace superseded practices** rather than keeping historical dead ends.
+2. **Require live Hexagon V81 silicon measurements** (`med`, `p95`, spill, live PSNR) before promoting any new optimization into Sections 1–3.
+3. **Retest driver-rejected QAIRT flags** whenever a **Windows Qualcomm NPU / CDSP driver update** arrives (specifically `WEIGHT_SHARING_ENABLED` and `INIT_ACCELERATION` on the OS driver skel, plus `ENABLE_DLBC_WEIGHTS`, `ENABLE_SLC_ALLOCATOR`, and `ENABLE_SPARSE_WEIGHTS_COMPRESSION`).

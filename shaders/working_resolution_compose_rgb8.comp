@@ -1,0 +1,34 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+layout(local_size_x = 128) in;
+layout(set=0,binding=0,std430) readonly buffer Input { float input_values[]; };
+#ifdef HORIZONTAL
+layout(set=0,binding=4,std430) writeonly buffer Output { float horizontal[]; };
+#else
+layout(set=0,binding=1,std430) readonly buffer Original { uint8_t original[]; };
+layout(set=0,binding=3,std430) readonly buffer Strength { float strength_scale; };
+layout(set=0,binding=4,std430) writeonly buffer Output { uint8_t output_rgb[]; };
+#endif
+layout(push_constant) uniform Shape { uint width, height; } p;
+
+#include "working_resolution_bilinear3.glsl"
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.width*p.height*3u) return;
+    uint row_stride = p.width*3u;
+    uint row = i/row_stride, offset = i%row_stride;
+#ifdef HORIZONTAL
+    horizontal[i] = upsample_axis(offset/3u,p.width,row*p.width+offset%3u,3u);
+#else
+    float delta = upsample_axis(row,p.height,offset,row_stride);
+    precise float scaled = delta*strength_scale;
+    precise float added = float(uint(original[i]))+scaled;
+    precise float rounded = added+0.5;
+    output_rgb[i] = uint8_t(uint(clamp(rounded,0.0,255.0)));
+#endif
+}

@@ -1,0 +1,36 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "terminal_numeric.glsl"
+
+layout(local_size_x = 128) in;
+layout(set=0,binding=0,std430) readonly buffer Proxy { float proxy[]; };
+layout(set=0,binding=2,std430) readonly buffer Noise { float noise[]; };
+layout(set=0,binding=4,std430) writeonly buffer Features { vec4 features[]; };
+layout(push_constant) uniform Shape { int width, height, valid_width, valid_height; } p;
+
+int reflect_coordinate(int value, int valid) {
+    int reflected = value < valid ? value : 2*valid-value-2;
+    int period = 2*valid;
+    int repeated = ((reflected%period)+period)%period;
+    return repeated < valid ? repeated : period-1-repeated;
+}
+
+float reset_colour(float value) {
+    return h(h(h(value)-0.5)*0.125);
+}
+
+void main() {
+    uint pixel = gl_GlobalInvocationID.x;
+    if (pixel >= uint(p.width*p.height)) return;
+    int x = reflect_coordinate(int(pixel)%p.width,p.valid_width);
+    int y = reflect_coordinate(int(pixel)/p.width,p.valid_height);
+    int offset = (y*p.valid_width+x)*3;
+    float r = reset_colour(proxy[offset]);
+    float g = reset_colour(proxy[offset+1]);
+    float b = reset_colour(proxy[offset+2]);
+    uint n = pixel*3;
+    features[pixel*4] = vec4(noise[n],noise[n+1],noise[n+2],1.0);
+    features[pixel*4+1] = vec4(r,g,b,r);
+    features[pixel*4+2] = vec4(g,b,0.0,1.0);
+    features[pixel*4+3] = vec4(1.0,-1.0,-1.0,0.0);
+}

@@ -1,0 +1,25 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "terminal_numeric.glsl"
+
+layout(local_size_x = 256) in;
+layout(set=0,binding=0,std430) readonly buffer Source { float raw[]; };
+layout(set=0,binding=4,std430) writeonly buffer Destination { float pooled[]; };
+layout(set=0,binding=6,std430) readonly buffer Publication { float publication[]; };
+layout(push_constant) uniform Shape { uint width, height, out_width, out_height, channels; } p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.out_width*p.out_height*p.channels) return;
+    uint pixel = i/p.channels;
+    uint x = 2*(pixel%p.out_width), y = 2*(pixel/p.out_width);
+    float value = 0.0;
+    if (x+1 < p.width && y+1 < p.height) {
+        uint start = (y*p.width+x)*p.channels+i%p.channels;
+        uint next_row = start+p.width*p.channels;
+        float top = h(raw[start]+raw[start+p.channels]);
+        float bottom = h(raw[next_row]+raw[next_row+p.channels]);
+        value = h(h(top+bottom)*0.25);
+    }
+    pooled[i] = publication[half_code(value)];
+}

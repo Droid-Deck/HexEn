@@ -1,0 +1,49 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#include "terminal_numeric.glsl"
+
+layout(local_size_x = 256) in;
+layout(set=0,binding=1,std430) readonly buffer Projected { uint16_t projected[]; };
+layout(set=0,binding=2,std430) readonly buffer Controls { float temperature; };
+layout(set=0,binding=4,std430) writeonly buffer Packed { uint16_t packed_codes[]; };
+layout(set=0,binding=6,std430) readonly buffer Numeric { uint tables[]; };
+
+float inverse_norm(float value, uint channel, uint token_lane) {
+    float partner = subgroupShuffleXor(value, 16);
+    float low = channel < 16 ? value : partner;
+    float high = channel < 16 ? partner : value;
+    precise float low_square = low*low;
+    float sum = h(low_square+h(high*high));
+    // Lane zero consumes the same binary16 tree as the serial norm.
+    for (uint stride = 8; stride > 0; stride >>= 1)
+        sum = h(sum+subgroupShuffleXor(sum, stride));
+    return half_value(tables[NORM_TABLE+half_code(subgroupShuffle(sum, token_lane))]);
+}
+
+void main() {
+    uint window = gl_WorkGroupID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint channel = lane%32;
+    uint token = gl_WorkGroupID.y*8+gl_SubgroupID*2+lane/32;
+    int y = int(window/WINDOWS_X*8+token/8)-4;
+    int x = int(window%WINDOWS_X*8+token%8)-4;
+    uint physical = (token&32u)|((token&4u)<<2)|((token&24u)>>1)|(token&3u);
+    uint query = (window*64+token)*32+channel;
+    uint key = (TOKENS+window*64+physical)*32+channel;
+    uint value = key+TOKENS*32;
+    bool valid = x >= 0 && x < int(WIDTH) && y >= 0 && y < int(HEIGHT);
+    uint src = valid ? (uint(y)*WIDTH+uint(x))*32+channel : 0;
+    float q = valid ? half_value(uint(projected[src])) : 0.0;
+    float k = valid ? half_value(uint(projected[src+PIXELS*32])) : 0.0;
+    uint v = valid ? uint(projected[src+PIXELS*64]) : 0;
+    uint token_lane = lane-channel;
+    float qi = inverse_norm(q, channel, token_lane);
+    float ki = inverse_norm(k, channel, token_lane);
+    packed_codes[query] = uint16_t(tables[half_code(h(q*qi)*temperature)]);
+    packed_codes[key] = uint16_t(tables[half_code(k*ki)]);
+    packed_codes[value] = uint16_t(tables[v]);
+}

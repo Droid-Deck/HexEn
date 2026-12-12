@@ -1,0 +1,263 @@
+#pragma once
+
+// Lightweight, Windows-header-free ARM64 NEON L1-Hot Post-Compose Visual Effects for HexEn:
+//   - Highlight / HUD White Text Protection Roll-Off (hud_guard)
+//   - Live Neural Relighting X-Ray Views (xray_mode: 1 = 4x Signed Delta, 2 = AO Cyan / Bounce Amber Heatmap)
+//   - Cursor-Tracking Split Wipe (split_mode = 4) & 360x360 Cursor Neural Loupe (split_mode = 5)
+// When all visual toggles are at their defaults (0 / false), has_post_pass() is false -> 0 extra instructions!
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+namespace overlay_extras {
+
+struct OverlayPostView {
+    int split_mode = 0;   // 0=Off, 1=50%, 2=25%, 3=75%, 4=Cursor Wipe, 5=Cursor Loupe
+    int split_x = 0;      // resolved vertical divider x for split_mode 1..4
+    int cursor_x = 0;     // client-space cursor X for split_mode 4, 5
+    int cursor_y = 0;     // client-space cursor Y for split_mode 5
+    int loupe_half = 180; // half-size of square Neural Loupe (360x360 default)
+    int xray_mode = 0;    // 0=Off, 1=Signed Relighting Delta (4x), 2=AO Cyan / Bounce Amber Heatmap
+    bool hud_guard = false;
+
+    bool needs_full_row_enhance() const {
+        return hud_guard || (xray_mode != 0) || (split_mode == 5);
+    }
+
+    bool has_post_pass() const {
+        return hud_guard || (xray_mode != 0) || (split_mode == 5);
+    }
+
+    static inline uint8_t clamp_u8_i(int v) {
+        return uint8_t(v < 0 ? 0 : (v > 255 ? 255 : v));
+    }
+
+    static inline uint8_t clamp_u8_f(float v) {
+        int iv = int(std::lrintf(v));
+        return clamp_u8_i(iv);
+    }
+
+    static inline void copy_raw_opaque_span(const uint8_t* sp, uint8_t* dp, int x0, int x1) {
+        if (x0 >= x1) return;
+        const uint32_t* s32 = reinterpret_cast<const uint32_t*>(sp);
+        uint32_t* d32 = reinterpret_cast<uint32_t*>(dp);
+        int x = x0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        const uint32x4_t v_a = vdupq_n_u32(0xFF000000u);
+        for (; x + 4 <= x1; x += 4) {
+            vst1q_u32(d32 + x, vorrq_u32(vld1q_u32(s32 + x), v_a));
+        }
+#endif
+        for (; x < x1; ++x) d32[x] = s32[x] | 0xFF000000u;
+    }
+
+    static inline void apply_hud_guard_row(int w, const uint8_t* sp, uint8_t* dp) {
+        int x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        const uint8x8_t v_alpha = vdup_n_u8(255);
+        const float16x8_t v_zero = vdupq_n_f16((__fp16)0.0f);
+        const float16x8_t v_one = vdupq_n_f16((__fp16)1.0f);
+        const float16x8_t v_255 = vdupq_n_f16((__fp16)255.0f);
+        const float16x8_t v_205 = vdupq_n_f16((__fp16)205.0f);
+        const float16x8_t v_inv42 = vdupq_n_f16((__fp16)(1.0f / 42.0f));
+        const float16x8_t v_48 = vdupq_n_f16((__fp16)48.0f);
+        const float16x8_t v_inv36 = vdupq_n_f16((__fp16)(1.0f / 36.0f));
+        const float16x8_t v_238 = vdupq_n_f16((__fp16)238.0f);
+        const float16x8_t v_inv17 = vdupq_n_f16((__fp16)(1.0f / 17.0f));
+        const float16x8_t v_088 = vdupq_n_f16((__fp16)0.88f);
+        for (; x + 8 <= w; x += 8) {
+            uint8x8x4_t s = vld4_u8(sp + x * 4);
+            const uint8x8_t mx8 = vmax_u8(vmax_u8(s.val[0], s.val[1]), s.val[2]);
+            // Fast skip: if all 8 pixels have max(R,G,B) <= 205, leave enhanced 3D pixels 100% bit-exact untouched!
+            if (vmaxv_u8(mx8) <= 205u) continue;
+            const uint8x8_t mn8 = vmin_u8(vmin_u8(s.val[0], s.val[1]), s.val[2]);
+            const uint8x8_t sat8 = vsub_u8(mx8, mn8);
+
+            const float16x8_t mx = vcvtq_f16_u16(vmovl_u8(mx8));
+            const float16x8_t sat = vcvtq_f16_u16(vmovl_u8(sat8));
+            const float16x8_t wb = vminq_f16(vmaxq_f16(vmulq_f16(vsubq_f16(mx, v_205), v_inv42), v_zero), v_one);
+            const float16x8_t wn = vminq_f16(vmaxq_f16(vmulq_f16(vsubq_f16(v_48, sat), v_inv36), v_zero), v_one);
+            const float16x8_t wp = vminq_f16(vmaxq_f16(vmulq_f16(vsubq_f16(mx, v_238), v_inv17), v_zero), v_one);
+            const float16x8_t prot = vmaxq_f16(vmulq_f16(wb, wn), wp);
+            const float16x8_t keep = vfmsq_f16(v_one, prot, v_088);
+
+            uint8x8x4_t d = vld4_u8(dp + x * 4);
+            for (int c = 0; c < 3; ++c) {
+                const float16x8_t sc = vcvtq_f16_u16(vmovl_u8(s.val[c]));
+                const float16x8_t dc = vcvtq_f16_u16(vmovl_u8(d.val[c]));
+                const float16x8_t out_c = vfmaq_f16(sc, vsubq_f16(dc, sc), keep);
+                d.val[c] = vqmovn_u16(vcvtq_u16_f16(vminq_f16(vmaxq_f16(vrndnq_f16(out_c), v_zero), v_255)));
+            }
+            d.val[3] = v_alpha;
+            vst4_u8(dp + x * 4, d);
+        }
+#endif
+        for (; x < w; ++x) {
+            const int o = x * 4;
+            const int sb = sp[o + 0], sg = sp[o + 1], sr = sp[o + 2];
+            const int mx = std::max({sb, sg, sr});
+            if (mx <= 205) continue;
+            const int mn = std::min({sb, sg, sr});
+            const int sat = mx - mn;
+            const float wb = std::clamp((float(mx) - 205.0f) * (1.0f / 42.0f), 0.0f, 1.0f);
+            const float wn = std::clamp((48.0f - float(sat)) * (1.0f / 36.0f), 0.0f, 1.0f);
+            const float wp = std::clamp((float(mx) - 238.0f) * (1.0f / 17.0f), 0.0f, 1.0f);
+            const float prot = std::max(wb * wn, wp);
+            const float keep = 1.0f - 0.88f * prot;
+            dp[o + 0] = clamp_u8_f(float(sb) + (float(dp[o + 0]) - float(sb)) * keep);
+            dp[o + 1] = clamp_u8_f(float(sg) + (float(dp[o + 1]) - float(sg)) * keep);
+            dp[o + 2] = clamp_u8_f(float(sr) + (float(dp[o + 2]) - float(sr)) * keep);
+            dp[o + 3] = 255;
+        }
+    }
+
+    static inline void render_xray_span(int mode, const uint8_t* sp, uint8_t* dp, int x0, int x1) {
+        if (x0 >= x1 || mode <= 0) return;
+        int x = x0;
+        if (mode == 1) {
+            // Mode 1: 4x Signed Relighting Map centered at neutral mid-gray (128)
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            const uint8x8_t v_alpha = vdup_n_u8(255);
+            const int16x8_t v_128 = vdupq_n_s16(128);
+            for (; x + 8 <= x1; x += 8) {
+                const uint8x8x4_t s = vld4_u8(sp + x * 4);
+                uint8x8x4_t d = vld4_u8(dp + x * 4);
+                for (int c = 0; c < 3; ++c) {
+                    const int16x8_t diff = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(d.val[c])),
+                                                     vreinterpretq_s16_u16(vmovl_u8(s.val[c])));
+                    d.val[c] = vqmovun_s16(vaddq_s16(v_128, vshlq_n_s16(diff, 2)));
+                }
+                d.val[3] = v_alpha;
+                vst4_u8(dp + x * 4, d);
+            }
+#endif
+            for (; x < x1; ++x) {
+                const int o = x * 4;
+                dp[o + 0] = clamp_u8_i(128 + (int(dp[o + 0]) - int(sp[o + 0])) * 4);
+                dp[o + 1] = clamp_u8_i(128 + (int(dp[o + 1]) - int(sp[o + 1])) * 4);
+                dp[o + 2] = clamp_u8_i(128 + (int(dp[o + 2]) - int(sp[o + 2])) * 4);
+                dp[o + 3] = 255;
+            }
+            return;
+        }
+        // Mode 2: Contact-AO (Cyan/Blue) vs Bounce-Light (Amber/Gold) Heatmap over 22% luma game silhouette
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        const uint8x8_t v_alpha = vdup_n_u8(255);
+        const float16x8_t v_zero = vdupq_n_f16((__fp16)0.0f);
+        const float16x8_t v_one = vdupq_n_f16((__fp16)1.0f);
+        const float16x8_t v_255 = vdupq_n_f16((__fp16)255.0f);
+        const float16x8_t v_022 = vdupq_n_f16((__fp16)0.22f);
+        const float16x8_t v_0114 = vdupq_n_f16((__fp16)0.114f);
+        const float16x8_t v_0587 = vdupq_n_f16((__fp16)0.587f);
+        const float16x8_t v_0299 = vdupq_n_f16((__fp16)0.299f);
+        const float16x8_t v_025 = vdupq_n_f16((__fp16)0.25f);
+        const float16x8_t v_050 = vdupq_n_f16((__fp16)0.50f);
+        const float16x8_t v_inv16 = vdupq_n_f16((__fp16)(1.0f / 16.0f));
+        const float16x8_t v_ao_g = vdupq_n_f16((__fp16)190.0f);
+        const float16x8_t v_ao_r = vdupq_n_f16((__fp16)25.0f);
+        const float16x8_t v_bn_b = vdupq_n_f16((__fp16)30.0f);
+        const float16x8_t v_bn_g = vdupq_n_f16((__fp16)175.0f);
+        for (; x + 8 <= x1; x += 8) {
+            const uint8x8x4_t s = vld4_u8(sp + x * 4);
+            uint8x8x4_t d = vld4_u8(dp + x * 4);
+            const float16x8_t sb = vcvtq_f16_u16(vmovl_u8(s.val[0]));
+            const float16x8_t sg = vcvtq_f16_u16(vmovl_u8(s.val[1]));
+            const float16x8_t sr = vcvtq_f16_u16(vmovl_u8(s.val[2]));
+            const float16x8_t db = vcvtq_f16_u16(vmovl_u8(d.val[0]));
+            const float16x8_t dg = vcvtq_f16_u16(vmovl_u8(d.val[1]));
+            const float16x8_t dr = vcvtq_f16_u16(vmovl_u8(d.val[2]));
+
+            const float16x8_t base = vmulq_f16(v_022, vfmaq_f16(vfmaq_f16(vmulq_f16(sb, v_0114), sg, v_0587), sr, v_0299));
+            const float16x8_t dl = vfmaq_f16(vfmaq_f16(vmulq_f16(vsubq_f16(db, sb), v_025),
+                                                       vsubq_f16(dg, sg), v_050),
+                                             vsubq_f16(dr, sr), v_025);
+            const float16x8_t ao = vminq_f16(vmaxq_f16(vmulq_f16(vnegq_f16(dl), v_inv16), v_zero), v_one);
+            const float16x8_t bn = vminq_f16(vmaxq_f16(vmulq_f16(dl, v_inv16), v_zero), v_one);
+
+            const float16x8_t ob = vfmaq_f16(vfmaq_f16(base, ao, v_255), bn, v_bn_b);
+            const float16x8_t og = vfmaq_f16(vfmaq_f16(base, ao, v_ao_g), bn, v_bn_g);
+            const float16x8_t or_ = vfmaq_f16(vfmaq_f16(base, ao, v_ao_r), bn, v_255);
+            d.val[0] = vqmovn_u16(vcvtq_u16_f16(vminq_f16(vmaxq_f16(vrndnq_f16(ob), v_zero), v_255)));
+            d.val[1] = vqmovn_u16(vcvtq_u16_f16(vminq_f16(vmaxq_f16(vrndnq_f16(og), v_zero), v_255)));
+            d.val[2] = vqmovn_u16(vcvtq_u16_f16(vminq_f16(vmaxq_f16(vrndnq_f16(or_), v_zero), v_255)));
+            d.val[3] = v_alpha;
+            vst4_u8(dp + x * 4, d);
+        }
+#endif
+        for (; x < x1; ++x) {
+            const int o = x * 4;
+            const float sb = float(sp[o + 0]), sg = float(sp[o + 1]), sr = float(sp[o + 2]);
+            const float db = float(dp[o + 0]), dg = float(dp[o + 1]), dr = float(dp[o + 2]);
+            const float base = 0.22f * (0.114f * sb + 0.587f * sg + 0.299f * sr);
+            const float dl = 0.25f * (db - sb) + 0.50f * (dg - sg) + 0.25f * (dr - sr);
+            const float ao = std::clamp((-dl) * (1.0f / 16.0f), 0.0f, 1.0f);
+            const float bn = std::clamp(dl * (1.0f / 16.0f), 0.0f, 1.0f);
+            dp[o + 0] = clamp_u8_f(base + ao * 255.0f + bn * 30.0f);
+            dp[o + 1] = clamp_u8_f(base + ao * 190.0f + bn * 175.0f);
+            dp[o + 2] = clamp_u8_f(base + ao * 25.0f  + bn * 255.0f);
+            dp[o + 3] = 255;
+        }
+    }
+
+    // Called per row y while sp and dp are hot in L1 cache.
+    void apply_row_neon(int y, int w, const uint8_t* sp, uint8_t* dp, int eff_split_x) const {
+        if (hud_guard) {
+            apply_hud_guard_row(w, sp, dp);
+        }
+        if (split_mode == 5) {
+            const int ly0 = cursor_y - loupe_half;
+            const int ly1 = cursor_y + loupe_half;
+            const int lx0 = std::clamp(cursor_x - loupe_half, 0, w);
+            const int lx1 = std::clamp(cursor_x + loupe_half + 1, 0, w);
+            const bool y_in = (y >= ly0 && y <= ly1);
+            if (xray_mode == 0) {
+                if (!y_in) {
+                    copy_raw_opaque_span(sp, dp, 0, w);
+                } else {
+                    copy_raw_opaque_span(sp, dp, 0, lx0);
+                    copy_raw_opaque_span(sp, dp, lx1, w);
+                }
+            } else {
+                // X-Ray Magnifying Loupe: normal enhanced game outside, live X-Ray inside Loupe!
+                if (y_in && lx0 < lx1) {
+                    render_xray_span(xray_mode, sp, dp, lx0, lx1);
+                }
+            }
+            // Crisp 2px cyan + dark outline border around the cursor Loupe
+            uint32_t* d32 = reinterpret_cast<uint32_t*>(dp);
+            const int bx0 = std::clamp(cursor_x - loupe_half - 1, 0, w - 1);
+            const int bx1 = std::clamp(cursor_x + loupe_half + 1, 0, w - 1);
+            if (y == ly0 - 1 || y == ly1 + 1) {
+                for (int x = bx0; x <= bx1; ++x) d32[x] = 0xFF52DAFFu;
+            } else if (y == ly0 || y == ly1) {
+                for (int x = bx0; x <= bx1; ++x) d32[x] = 0xFF141820u;
+                if (bx0 >= 0 && bx0 < w) d32[bx0] = 0xFF52DAFFu;
+                if (bx1 >= 0 && bx1 < w) d32[bx1] = 0xFF52DAFFu;
+            } else if (y_in) {
+                if (cursor_x - loupe_half - 1 >= 0 && cursor_x - loupe_half - 1 < w) d32[cursor_x - loupe_half - 1] = 0xFF52DAFFu;
+                if (cursor_x - loupe_half >= 0 && cursor_x - loupe_half < w)         d32[cursor_x - loupe_half]     = 0xFF141820u;
+                if (cursor_x + loupe_half >= 0 && cursor_x + loupe_half < w)         d32[cursor_x + loupe_half]     = 0xFF141820u;
+                if (cursor_x + loupe_half + 1 >= 0 && cursor_x + loupe_half + 1 < w) d32[cursor_x + loupe_half + 1] = 0xFF52DAFFu;
+            }
+            return;
+        }
+
+        const bool has_split = (eff_split_x > 0 && eff_split_x < w);
+        if (xray_mode > 0) {
+            render_xray_span(xray_mode, sp, dp, has_split ? eff_split_x : 0, w);
+        }
+        if (has_split) {
+            copy_raw_opaque_span(sp, dp, 0, eff_split_x);
+            uint32_t* d32 = reinterpret_cast<uint32_t*>(dp);
+            if (eff_split_x - 1 >= 0) d32[eff_split_x - 1] = 0xFF141820u;
+            d32[eff_split_x] = 0xFF52DAFFu;
+        }
+    }
+};
+
+}  // namespace overlay_extras

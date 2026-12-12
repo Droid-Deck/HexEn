@@ -1,0 +1,112 @@
+"""Weight-free checks of partitioning, guards, telemetry and schedule selection."""
+import copy
+from pathlib import Path
+import tempfile
+import unittest
+
+from scripts import tune_npu_strips as tune
+
+
+def fixture():
+    nodes = []
+    ts = []
+
+    def tensor(name, dims):
+        ts.append([name, "0", "16", "0", "0.25", "13", "4", *map(str, dims), "-"])
+        return len(ts) - 1
+
+    for key in "qkv":
+        tensor(key, [1, 40, 24, 32])
+        ts[-1][1] = "1"
+    prior = tensor("prior", [1, 1, 64, 64])
+    ts[-1][1] = "3"
+    ends = []
+    for k, (a, b) in enumerate(((0, 3), (3, 5))):
+        outputs = []
+        edges = [(0,), (1,), (2,), (0,), (3,), (4,), (1,), (6,), (7,), (2,),
+                 (9,), (10,), (5, 8), (12,), (13,), (14, 11), (15,), (16,), (17,)]
+        for j, dims in enumerate(tune.layout(b - a, 3)):
+            key = f"b00_h0s{k}_{tune.OPS[j]}"
+            params = []
+            if j < 3:
+                params = [{"values": [0, 1, 1, 8*a, 8*b, 1, 0, 24, 1, 0, 32, 1]}]
+            if tune.TYPES[j] == "Transpose":
+                params = [{"values": [0, 2, 1, 3]}]
+            if j == 14:
+                params = [{"name": "axis", "value": 3}, {"name": "beta", "value": 2}]
+            inputs = [j] if j < 3 else [outputs[x] for x in edges[j]]
+            if j == 13:
+                inputs.append(prior)
+            outputs.append(tensor(key, dims))
+            nodes.append(dict(name=key, type=tune.TYPES[j], inputs=inputs,
+                              outputs=[outputs[-1]], params=params))
+        ends.append(outputs[-1])
+    nodes.append(dict(name="b00_scat0", type="Concat", inputs=ends,
+                      outputs=[tensor("out", [1, 40, 24, 32])], params=[{"value": 1}]))
+    ts[-1][1] = "2"
+    return nodes, ts
+
+
+def trial(times, p95=12, spill=100, energy=None):
+    return {"rounds": [dict(median_ms=t, p95_ms=p95, pattern_sha256="abc",
+                            npu_mj=energy, soc_mj=None) for t in times],
+            "exact": True, "spill_bytes": spill}
+
+
+class TestStripSearch(unittest.TestCase):
+    def test_repartition_preserves_encodings_and_tail(self):
+        nodes, ts = fixture()
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d)
+            tune.save(src / "graph.json", nodes)
+            (src / "tensors.txt").write_text("\n".join(" ".join(t) for t in ts))
+            tune.save(src / "axis_scales.json", {})
+            dst = src / "trial"
+            tune.emit_graph(src, dst, {"b00": 2})
+            tune.check_plan(src, dst, {"b00": 2})
+            n, t = tune.load_graph(dst)
+            self.assertEqual(tune.inspect_block(n, t, "b00")[2], [2, 2, 1])
+            self.assertEqual(len(n), 3 * 19 + 1)
+            self.assertEqual(len(t), len(n) + 4)
+            self.assertEqual(tune.load_graph(src), (nodes, ts))
+            self.assertEqual(t[n[-1]["outputs"][0]], ts[-1])
+            self.assertEqual(t[n[-2]["outputs"][0]][8], "8")
+            self.assertTrue(all(x[4:6] == ["0.25", "13"] for x in t))
+
+    def test_reject_changed_scale_slice_or_temperature(self):
+        for change in ("scale", "slice", "beta", "order"):
+            n, t = fixture()
+            if change == "scale":
+                t[n[20]["outputs"][0]][4] = "0.1"
+            elif change == "slice":
+                n[19]["params"][0]["values"][3] -= 8
+            elif change == "beta":
+                n[19 + 14]["params"][1]["value"] = 3
+            else:
+                n[-1]["inputs"].reverse()
+            with self.assertRaises(ValueError):
+                tune.reschedule(n, t, "b00", 2)
+
+    def test_measurement_gates(self):
+        stock = trial([10] * 4, energy=8)
+        winner = trial([9] * 4, energy=7)
+        for candidate in (trial([8] * 4, p95=13, energy=7), trial([8] * 4, spill=101, energy=7),
+                          trial([8] * 4, energy=9), trial([8] * 4), trial([7, 7, 10, 10], energy=6),
+                          trial([9.95] * 4, energy=6)):
+            self.assertEqual(tune.rank(dict(stock=stock, other=candidate)), "stock")
+        broken = copy.deepcopy(winner)
+        broken["rounds"][1]["pattern_sha256"] = "different"
+        self.assertEqual(tune.rank(dict(stock=stock, broken=broken)), "stock")
+        self.assertEqual(tune.rank(dict(stock=stock, winner=winner)), "winner")
+
+    def test_energy_coverage(self):
+        samples = [dict(ts=i * 1000, power_mw={"NPU": 2000}) for i in range(5)]
+        self.assertIsNone(tune.rail_estimate([], (0, 4000), 200, "NPU"))
+        self.assertIsNone(tune.rail_estimate(samples, (0, 8000), 200, "NPU"))
+        self.assertAlmostEqual(tune.rail_estimate(samples, (0, 4000), 200, "NPU"), 40)
+
+    def test_reverse_rounds(self):
+        labels = ["stock", "a", "b"]
+        for i in (0, 2, 4):
+            self.assertEqual(tune.order(labels, i), tune.order(labels, i+1)[::-1])
+        self.assertNotEqual(tune.order(labels, 0), tune.order(labels, 2))

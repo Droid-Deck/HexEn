@@ -1,0 +1,2716 @@
+#pragma once
+
+// Universal Multi-Resolution Hybrid + Pure-Hexagon Engine for Real 114.26M DLSS 5 preset-b Teacher.
+//
+// Supports BOTH:
+//   - Pure-Hexagon mode (NRHYB002 is_pure=1, e.g. 384x224 field 384x256):
+//       ALL 42 stages (b00..b30 + head) run 100% on Hexagon V81 (~16.9 ms, 0% CPU neural compute, 0% GPU!).
+//       CPU only runs tiny lift (~0.3 ms) + ARM64 NEON compose (~0.7 ms) on 4 BELOW_NORMAL threads -> <3% CPU!
+//   - Hybrid mode (NRHYB001 640x360, NRHYB002 512x288 / 384x224):
+//       Low-priority Oryon NEON FP16 front/back (b00..02 / b28..30) overlapped concurrently with
+//       Hexagon V81 b03..b27 core (5.25 ms @ 384x224, 8.32 ms @ 512x288, 12.86 ms @ 640x360).
+//       Zero-judder fresh-frame compose applies the 1-frame-pipelined signed lighting edit directly
+//       onto the current WGC frame (zero 20.7 MB copy, zero 1-frame pixel/camera lag!).
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+#include "returnal_fast_pool.hpp"
+#include "overlay_post_view.hpp"
+
+namespace universal_teacher {
+
+struct PublishedEffect {
+    std::vector<float> edit;
+    std::vector<float> proxy;
+    int out_gidx = 0;
+    uint64_t source_seq = 0;
+    uint64_t ready_seq = 0;
+    double capture_ms = 0.0;
+    uint64_t debug_edit_fnv1a = 0;
+    uint64_t debug_proxy_fnv1a = 0;
+};
+
+class UniversalTeacherEngine {
+public:
+    static constexpr float kPresetBBlendScale = 0.76708984375f; // block30.layer0.blend_scale from preset-b
+
+    struct Slot {
+        std::vector<float> proxy;        // grid_h * grid_w * 3 ([0, 1])
+        std::vector<float> neural;       // grid_h * grid_w * 3 (neural output [0, 1] for history feedback)
+        std::vector<__fp16> adapter;     // field_h * field_w * 32 (hybrid only)
+        std::vector<__fp16> skip0;       // (field_h/2) * (field_w/2) * 32 (hybrid only)
+        std::vector<uint16_t> npu_in;    // core_h*core_w*64 (hybrid) or field_h*field_w*32 (pure)
+        std::vector<uint16_t> npu_out;   // core_h*core_w*64 (hybrid) or field_h*field_w*4  (pure)
+        std::vector<float> edit_grid;    // grid_h * grid_w * 3 (signed RGB edit in [-1, 1])
+    };
+
+    explicit UniversalTeacherEngine(const std::filesystem::path& model_dir)
+        : UniversalTeacherEngine(model_dir / "cpu_front_back_weights.bin", true) {}
+
+    UniversalTeacherEngine(const std::filesystem::path& weights_file, bool /*direct_file*/) {
+        load_weights(weights_file.string());
+        noise_ = precompute_noise(field_h_, field_w_, 3108u);
+        for (int i = 0; i < 2; ++i) {
+            slots_[i].proxy.assign(size_t(grid_h_) * grid_w_ * 3, 0.0f);
+            slots_[i].neural.assign(size_t(grid_h_) * grid_w_ * 3, 0.0f);
+            slots_[i].edit_grid.assign(size_t(grid_h_) * grid_w_ * 3, 0.0f);
+            slots_[i].npu_in.assign(in_elems(), 0);
+            slots_[i].npu_out.assign(out_elems(), 0);
+            if (!is_pure_) {
+                slots_[i].adapter.resize(size_t(field_h_) * field_w_ * 32);
+                slots_[i].skip0.resize(size_t(field_h_ / 2) * (field_w_ / 2) * 32);
+            }
+        }
+        if (!is_pure_) {
+            buf_half_a_.resize(size_t(field_h_ / 2) * (field_w_ / 2) * 32);
+            buf_half_b_.resize(size_t(field_h_ / 2) * (field_w_ / 2) * 32);
+            buf_y_.resize(size_t(field_h_) * field_w_ * 32);
+            buf_q_.resize(size_t(field_h_) * field_w_ * 32);
+            buf_k_.resize(size_t(field_h_) * field_w_ * 32);
+            buf_v_.resize(size_t(field_h_) * field_w_ * 32);
+        }
+        prev_edit_.assign(size_t(grid_h_) * grid_w_ * 3, 0.0f);
+        prev_proxy_.assign(size_t(grid_h_) * grid_w_ * 3, 0.0f);
+    }
+
+    // Lightweight compositor-only canvas (used by 3840x2160 4K Global-Anchored Overlapped-Tile Reference mode)
+    struct CompositorCanvasTag {};
+    UniversalTeacherEngine(CompositorCanvasTag, int grid_w, int grid_h) {
+        is_pure_ = true;
+        grid_w_ = grid_w;
+        grid_h_ = grid_h;
+        field_w_ = grid_w;
+        field_h_ = grid_h;
+        core_w_ = 0;
+        core_h_ = 0;
+        slots_[0].proxy.assign(size_t(grid_h_) * size_t(grid_w_) * 3, 0.0f);
+        slots_[0].edit_grid.assign(size_t(grid_h_) * size_t(grid_w_) * 3, 0.0f);
+    }
+
+    // Fast O(1)-per-pixel separable box blur (2-pass smooth low-pass filter) for 4K tile global-frequency anchoring
+    static void box_blur_rgb_separable(const float* src, float* dst, std::vector<float>& tmp,
+                                       int w, int h, int radius, returnal_fast::ThreadPool& pool) {
+        const size_t total = size_t(w) * size_t(h) * 3;
+        if (tmp.size() != total) tmp.resize(total);
+        const int r = std::clamp(radius, 1, std::max(1, std::min(w, h) / 2));
+        auto one_pass = [&](const float* in_ptr, float* out_ptr) {
+            // Horizontal pass: in_ptr -> tmp
+            pool.parallel_for([&](int band, int bands) {
+                const int y0 = (h * band) / bands;
+                const int y1 = (h * (band + 1)) / bands;
+                const float inv_k = 1.0f / float(2 * r + 1);
+                for (int y = y0; y < y1; ++y) {
+                    const float* sr = in_ptr + size_t(y) * size_t(w) * 3;
+                    float* tr = tmp.data() + size_t(y) * size_t(w) * 3;
+                    double acc0 = 0.0, acc1 = 0.0, acc2 = 0.0;
+                    for (int k = -r; k <= r; ++k) {
+                        const int cx = std::clamp(k, 0, w - 1);
+                        acc0 += sr[cx * 3 + 0];
+                        acc1 += sr[cx * 3 + 1];
+                        acc2 += sr[cx * 3 + 2];
+                    }
+                    tr[0] = float(acc0 * inv_k);
+                    tr[1] = float(acc1 * inv_k);
+                    tr[2] = float(acc2 * inv_k);
+                    for (int x = 1; x < w; ++x) {
+                        const int x_add = std::min(w - 1, x + r);
+                        const int x_sub = std::max(0, x - r - 1);
+                        acc0 += double(sr[x_add * 3 + 0]) - double(sr[x_sub * 3 + 0]);
+                        acc1 += double(sr[x_add * 3 + 1]) - double(sr[x_sub * 3 + 1]);
+                        acc2 += double(sr[x_add * 3 + 2]) - double(sr[x_sub * 3 + 2]);
+                        tr[x * 3 + 0] = float(acc0 * inv_k);
+                        tr[x * 3 + 1] = float(acc1 * inv_k);
+                        tr[x * 3 + 2] = float(acc2 * inv_k);
+                    }
+                }
+            });
+            // Vertical pass: tmp -> out_ptr (striped over columns for cache-friendly streaming)
+            pool.parallel_for([&](int band, int bands) {
+                const int x0 = (w * band) / bands;
+                const int x1 = (w * (band + 1)) / bands;
+                const float inv_k = 1.0f / float(2 * r + 1);
+                const size_t stride = size_t(w) * 3;
+                std::vector<double> acc(size_t(x1 - x0) * 3, 0.0);
+                for (int k = -r; k <= r; ++k) {
+                    const int cy = std::clamp(k, 0, h - 1);
+                    const float* row = tmp.data() + size_t(cy) * stride + size_t(x0) * 3;
+                    for (int i = 0; i < (x1 - x0) * 3; ++i) acc[size_t(i)] += row[i];
+                }
+                {
+                    float* dst0 = out_ptr + size_t(x0) * 3;
+                    for (int i = 0; i < (x1 - x0) * 3; ++i) dst0[i] = float(acc[size_t(i)] * inv_k);
+                }
+                for (int y = 1; y < h; ++y) {
+                    const int y_add = std::min(h - 1, y + r);
+                    const int y_sub = std::max(0, y - r - 1);
+                    const float* r_add = tmp.data() + size_t(y_add) * stride + size_t(x0) * 3;
+                    const float* r_sub = tmp.data() + size_t(y_sub) * stride + size_t(x0) * 3;
+                    float* r_out = out_ptr + size_t(y) * stride + size_t(x0) * 3;
+                    for (int i = 0; i < (x1 - x0) * 3; ++i) {
+                        acc[size_t(i)] += double(r_add[i]) - double(r_sub[i]);
+                        r_out[i] = float(acc[size_t(i)] * inv_k);
+                    }
+                }
+            });
+        };
+        one_pass(src, dst);
+        one_pass(dst, dst);
+    }
+
+    // Active-rectangle bilinear resample between arbitrary RGB float grids (matches bridge_map_coord geometry)
+    static void resample_rgb_active_rect(const float* src, int w1, int h1, int off1_x, int off1_y, int fit1_w, int fit1_h,
+                                         float* dst, int w2, int h2, int off2_x, int off2_y, int fit2_w, int fit2_h,
+                                         returnal_fast::ThreadPool& pool) {
+        std::vector<int> x0_3(static_cast<size_t>(w2)), x1_3(static_cast<size_t>(w2));
+        std::vector<float> wx(static_cast<size_t>(w2)), wx0(static_cast<size_t>(w2));
+        for (int c = 0; c < w2; ++c) {
+            const float fx = bridge_map_coord(c, w2, off2_x, fit2_w, w1, off1_x, fit1_w, false);
+            const int x0 = int(std::floor(fx));
+            const int x1 = std::min(w1 - 1, x0 + 1);
+            x0_3[size_t(c)] = x0 * 3;
+            x1_3[size_t(c)] = x1 * 3;
+            wx[size_t(c)] = fx - float(x0);
+            wx0[size_t(c)] = 1.0f - wx[size_t(c)];
+        }
+        std::vector<int> y0_a(static_cast<size_t>(h2)), y1_a(static_cast<size_t>(h2));
+        std::vector<float> wy_a(static_cast<size_t>(h2)), wy0_a(static_cast<size_t>(h2));
+        for (int r = 0; r < h2; ++r) {
+            const float fy = bridge_map_coord(r, h2, off2_y, fit2_h, h1, off1_y, fit1_h, false);
+            const int y0 = int(std::floor(fy));
+            const int y1 = std::min(h1 - 1, y0 + 1);
+            y0_a[size_t(r)] = y0;
+            y1_a[size_t(r)] = y1;
+            wy_a[size_t(r)] = fy - float(y0);
+            wy0_a[size_t(r)] = 1.0f - wy_a[size_t(r)];
+        }
+        pool.parallel_for([&](int band, int bands) {
+            const int r0 = (h2 * band) / bands;
+            const int r1 = (h2 * (band + 1)) / bands;
+            for (int r = r0; r < r1; ++r) {
+                const float* sr0 = src + size_t(y0_a[size_t(r)]) * size_t(w1) * 3;
+                const float* sr1 = src + size_t(y1_a[size_t(r)]) * size_t(w1) * 3;
+                float* dr = dst + size_t(r) * size_t(w2) * 3;
+                const float wy = wy_a[size_t(r)], wy0 = wy0_a[size_t(r)];
+                for (int c = 0; c < w2; ++c) {
+                    const int o0 = x0_3[size_t(c)], o1 = x1_3[size_t(c)];
+                    const float w00 = wy0 * wx0[size_t(c)], w01 = wy0 * wx[size_t(c)];
+                    const float w10 = wy  * wx0[size_t(c)], w11 = wy  * wx[size_t(c)];
+                    dr[c * 3 + 0] = sr0[o0 + 0] * w00 + sr0[o1 + 0] * w01 + sr1[o0 + 0] * w10 + sr1[o1 + 0] * w11;
+                    dr[c * 3 + 1] = sr0[o0 + 1] * w00 + sr0[o1 + 1] * w01 + sr1[o0 + 1] * w10 + sr1[o1 + 1] * w11;
+                    dr[c * 3 + 2] = sr0[o0 + 2] * w00 + sr0[o1 + 2] * w01 + sr1[o0 + 2] * w10 + sr1[o1 + 2] * w11;
+                }
+            }
+        });
+    }
+
+    bool is_pure() const { return is_pure_; }
+    int grid_w() const { return grid_w_; }
+    int grid_h() const { return grid_h_; }
+    int fit_w() const { return fit_w_; }
+    int fit_h() const { return fit_h_; }
+    int off_x() const { return off_x_; }
+    int off_y() const { return off_y_; }
+    size_t in_elems() const { return is_pure_ ? size_t(field_h_) * field_w_ * 32 : size_t(core_h_) * core_w_ * 64; }
+    size_t out_elems() const { return is_pure_ ? size_t(field_h_) * field_w_ * 4 : size_t(core_h_) * core_w_ * 64; }
+
+    Slot& slot(int idx) { return slots_[idx & 1]; }
+    const Slot& slot(int idx) const { return slots_[idx & 1]; }
+
+    void set_temporal_reprojection(bool v) { temporal_reprojection_ = v; }
+    void set_temporal_sigmoid_skip(bool v) { temporal_sigmoid_skip_ = v; }
+    bool temporal_sigmoid_skip() const { return temporal_sigmoid_skip_; }
+    void set_fast_host_pipeline(bool v) { fast_host_pipeline_ = v; }
+    bool fast_host_pipeline() const { return fast_host_pipeline_; }
+    void set_fast_npu_lift(bool v) { fast_npu_lift_ = v; }
+    bool fast_npu_lift() const { return fast_npu_lift_; }
+    void reset_sigmoid_skip_stats() const {
+        sig_skip_eligible_groups_.store(0, std::memory_order_relaxed);
+        sig_skip_total_groups_.store(0, std::memory_order_relaxed);
+    }
+    uint64_t sigmoid_skip_eligible_groups() const { return sig_skip_eligible_groups_.load(std::memory_order_relaxed); }
+    uint64_t sigmoid_skip_total_groups() const { return sig_skip_total_groups_.load(std::memory_order_relaxed); }
+
+    bool has_prev() const { return has_prev_; }
+    const std::shared_ptr<const PublishedEffect>& prev_published() const { return prev_published_; }
+    float out_scale() const { return W_.out_scale; }
+    int32_t out_zp() const { return W_.out_zp; }
+    int field_w() const { return field_w_; }
+    int field_h() const { return field_h_; }
+
+    void reset_temporal() {
+        has_prev_ = false;
+        prev_published_.reset();
+    }
+
+    void commit_published_history(std::shared_ptr<const PublishedEffect> eff, float temporal_strength) {
+        if (temporal_strength > 0.001f || !has_prev_) {
+            prev_published_ = std::move(eff);
+            has_prev_ = true;
+        }
+    }
+
+    // Direct decoder entry for exact boundary & mixed-lane unit verification
+    void debug_decode_pure_u16_neon(const uint16_t* src_npu_u16,
+                                    const float* add_proxy_ptr,
+                                    const float* base_proxy_ptr,
+                                    const float* prev_proxy_ptr,
+                                    const float* prev_edit_ptr,
+                                    float* dst_edit_ptr,
+                                    bool use_temp,
+                                    float max_alpha,
+                                    returnal_fast::ThreadPool& pool) const {
+        decode_pure_u16_neon(src_npu_u16, add_proxy_ptr, base_proxy_ptr,
+                             prev_proxy_ptr, prev_edit_ptr, dst_edit_ptr,
+                             use_temp, max_alpha, pool);
+    }
+
+    void configure(int src_w, int src_h) {
+        if (src_w == src_w_ && src_h == src_h_) return;
+        src_w_ = src_w;
+        src_h_ = src_h;
+        has_prev_ = false;
+        prev_published_.reset();
+
+        const double sx = double(src_w) * double(grid_h_) / double(src_h);
+        const double sy = double(src_h) * double(grid_w_) / double(src_w);
+        fit_w_ = std::clamp(int(std::lround(std::min(double(grid_w_), sx))), 16, grid_w_);
+        fit_h_ = std::clamp(int(std::lround(std::min(double(grid_h_), sy))), 16, grid_h_);
+        off_x_ = (grid_w_ - fit_w_) / 2;
+        off_y_ = (grid_h_ - fit_h_) / 2;
+
+        pack_x0_.resize(fit_w_); pack_x1_.resize(fit_w_);
+        pack_y0_.resize(fit_h_); pack_y1_.resize(fit_h_);
+        for (int cx = 0; cx < fit_w_; ++cx) {
+            pack_x0_[cx] = std::clamp(int((double(cx) + 0.25) * double(src_w) / double(fit_w_)), 0, src_w - 1);
+            pack_x1_[cx] = std::clamp(int((double(cx) + 0.75) * double(src_w) / double(fit_w_)), 0, src_w - 1);
+        }
+        for (int cy = 0; cy < fit_h_; ++cy) {
+            pack_y0_[cy] = std::clamp(int((double(cy) + 0.25) * double(src_h) / double(fit_h_)), 0, src_h - 1);
+            pack_y1_[cy] = std::clamp(int((double(cy) + 0.75) * double(src_h) / double(fit_h_)), 0, src_h - 1);
+        }
+
+        init_axis(grid_h_, src_h, float(off_y_), float(fit_h_), ynat_lo_, ynat_hi_, ynat_frac_);
+        init_axis(grid_w_, src_w, float(off_x_), float(fit_w_), xnat_lo_, xnat_hi_, xnat_frac_);
+
+        gx_off0_.resize(grid_w_);
+        gx_off1_.resize(grid_w_);
+        for (int x = 0; x < grid_w_; ++x) {
+            const int fx = std::clamp(x - off_x_, 0, fit_w_ - 1);
+            gx_off0_[x] = pack_x0_[fx] * 4;
+            gx_off1_[x] = pack_x1_[fx] * 4;
+        }
+        gy_y0_.resize(grid_h_);
+        gy_y1_.resize(grid_h_);
+        for (int y = 0; y < grid_h_; ++y) {
+            const int fy = std::clamp(y - off_y_, 0, fit_h_ - 1);
+            gy_y0_[y] = pack_y0_[fy];
+            gy_y1_[y] = pack_y1_[fy];
+        }
+        const int pad_w = (src_w + 7) & ~7;
+        xnat_frac0_.resize(size_t(src_w));
+        xnat_frac_h_.assign(size_t(pad_w), (__fp16)0.0f);
+        xnat_frac0_h_.assign(size_t(pad_w), (__fp16)1.0f);
+        for (int x = 0; x < src_w; ++x) {
+            xnat_frac0_[x] = 1.0f - xnat_frac_[x];
+            xnat_frac_h_[x] = (__fp16)xnat_frac_[x];
+            xnat_frac0_h_[x] = (__fp16)xnat_frac0_[x];
+        }
+    }
+
+    // Standard single-slot API (for multi-pass / self-test / pure-Hexagon):
+    void pack_bgra_any(const uint8_t* src_bgra, int w, int h, int pitch,
+                       uint16_t* out_npu_u16, returnal_fast::ThreadPool& pool) {
+        run_front_into(slots_[0], src_bgra, w, h, pitch, out_npu_u16, pool);
+    }
+
+    void decode_and_stabilize(const uint16_t* npu_out_u16, float temporal_strength,
+                              returnal_fast::ThreadPool& pool) {
+        run_back_from(slots_[0], npu_out_u16, temporal_strength, pool);
+    }
+
+    void compose_fast(const uint8_t* src_bgra, int src_pitch, uint8_t* dst_bgra, int dst_pitch,
+                      float strength_scale, float boost, returnal_fast::ThreadPool& pool, int split_x = 0,
+                      const overlay_extras::OverlayPostView* post_view = nullptr) const {
+        compose_slot(slots_[0], src_bgra, src_pitch, dst_bgra, dst_pitch, strength_scale, boost, false, pool, split_x, post_view);
+    }
+
+    void compose_native_full(const uint8_t* src_bgra, int src_pitch, uint8_t* dst_bgra, int dst_pitch,
+                             float strength_scale, float boost, returnal_fast::ThreadPool& pool, int split_x = 0,
+                             const overlay_extras::OverlayPostView* post_view = nullptr) const {
+        compose_slot(slots_[0], src_bgra, src_pitch, dst_bgra, dst_pitch, strength_scale, boost, true, pool, split_x, post_view);
+    }
+
+    // Thread-safe split helpers for decoupled Async Hexagon Producer || Native-FPS Display Consumer:
+    // 1. Display thread downsamples fresh WGC BGRA8 -> dst_proxy [grid_h*grid_w*3] (~0.15 ms NEON)
+    void downsample_proxy_band(const uint8_t* src_bgra, int src_pitch,
+                               float* dst_proxy, int band, int bands) const {
+        const int* x0_arr = gx_off0_.data();
+        const int* x1_arr = gx_off1_.data();
+        const int* y0_arr = gy_y0_.data();
+        const int* y1_arr = gy_y1_.data();
+        const int y0 = (grid_h_ * band) / bands;
+        const int y1 = (grid_h_ * (band + 1)) / bands;
+        constexpr float inv4_255 = 1.0f / (4.0f * 255.0f);
+        const float32x4_t v_scale = vdupq_n_f32(inv4_255);
+        const bool use_fast = fast_host_pipeline_;
+        for (int y = y0; y < y1; ++y) {
+            const uint8_t* r0 = src_bgra + size_t(y0_arr[y]) * src_pitch;
+            const uint8_t* r1 = src_bgra + size_t(y1_arr[y]) * src_pitch;
+            float* dst = dst_proxy + size_t(y) * grid_w_ * 3;
+            int x = 0;
+            if (use_fast) {
+                for (; x + 4 <= grid_w_; x += 4) {
+                    uint32_t t00[4], t01[4], t10[4], t11[4];
+                    for (int k = 0; k < 4; ++k) {
+                        const int o0 = x0_arr[x + k], o1 = x1_arr[x + k];
+                        std::memcpy(&t00[k], r0 + o0, 4);
+                        std::memcpy(&t01[k], r0 + o1, 4);
+                        std::memcpy(&t10[k], r1 + o0, 4);
+                        std::memcpy(&t11[k], r1 + o1, 4);
+                    }
+                    const uint8x16_t v00 = vreinterpretq_u8_u32(vld1q_u32(t00));
+                    const uint8x16_t v01 = vreinterpretq_u8_u32(vld1q_u32(t01));
+                    const uint8x16_t v10 = vreinterpretq_u8_u32(vld1q_u32(t10));
+                    const uint8x16_t v11 = vreinterpretq_u8_u32(vld1q_u32(t11));
+                    const uint16x8_t lo = vaddq_u16(vaddl_u8(vget_low_u8(v00), vget_low_u8(v01)),
+                                                    vaddl_u8(vget_low_u8(v10), vget_low_u8(v11)));
+                    const uint16x8_t hi = vaddq_u16(vaddl_u8(vget_high_u8(v00), vget_high_u8(v01)),
+                                                    vaddl_u8(vget_high_u8(v10), vget_high_u8(v11)));
+                    // Register-only NEON de-interleave (zero stack spill, bit-exact sums):
+                    // lo=[B0,G0,R0,A0, B1,G1,R1,A1], hi=[B2,G2,R2,A2, B3,G3,R3,A3]
+                    const uint16x8_t br = vuzp1q_u16(lo, hi);      // [B0,R0,B1,R1, B2,R2,B3,R3]
+                    const uint16x8_t ga = vuzp2q_u16(lo, hi);      // [G0,A0,G1,A1, G2,A2,G3,A3]
+                    const uint16x8_t bg = vuzp1q_u16(br, ga);      // [B0,B1,B2,B3, G0,G1,G2,G3]
+                    const uint16x8_t ra = vuzp2q_u16(br, ga);      // [R0,R1,R2,R3, A0,A1,A2,A3]
+                    float32x4x3_t rgb_f = {{
+                        vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(ra))), v_scale),
+                        vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(bg))), v_scale),
+                        vmulq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(bg))), v_scale),
+                    }};
+                    vst3q_f32(dst + x * 3, rgb_f);
+                }
+            } else {
+                for (; x + 4 <= grid_w_; x += 4) {
+                    uint32_t t00[4], t01[4], t10[4], t11[4];
+                    for (int k = 0; k < 4; ++k) {
+                        const int o0 = x0_arr[x + k], o1 = x1_arr[x + k];
+                        std::memcpy(&t00[k], r0 + o0, 4);
+                        std::memcpy(&t01[k], r0 + o1, 4);
+                        std::memcpy(&t10[k], r1 + o0, 4);
+                        std::memcpy(&t11[k], r1 + o1, 4);
+                    }
+                    uint8x16_t v00 = vreinterpretq_u8_u32(vld1q_u32(t00));
+                    uint8x16_t v01 = vreinterpretq_u8_u32(vld1q_u32(t01));
+                    uint8x16_t v10 = vreinterpretq_u8_u32(vld1q_u32(t10));
+                    uint8x16_t v11 = vreinterpretq_u8_u32(vld1q_u32(t11));
+                    uint16x8_t lo = vaddq_u16(vaddl_u8(vget_low_u8(v00), vget_low_u8(v01)),
+                                              vaddl_u8(vget_low_u8(v10), vget_low_u8(v11)));
+                    uint16x8_t hi = vaddq_u16(vaddl_u8(vget_high_u8(v00), vget_high_u8(v01)),
+                                              vaddl_u8(vget_high_u8(v10), vget_high_u8(v11)));
+                    uint16_t s16[16];
+                    vst1q_u16(s16 + 0, lo);
+                    vst1q_u16(s16 + 8, hi);
+                    const uint32_t rv[4] = {s16[2], s16[6], s16[10], s16[14]};
+                    const uint32_t gv[4] = {s16[1], s16[5], s16[9],  s16[13]};
+                    const uint32_t bv[4] = {s16[0], s16[4], s16[8],  s16[12]};
+                    float32x4x3_t rgb_f = {{
+                        vmulq_f32(vcvtq_f32_u32(vld1q_u32(rv)), v_scale),
+                        vmulq_f32(vcvtq_f32_u32(vld1q_u32(gv)), v_scale),
+                        vmulq_f32(vcvtq_f32_u32(vld1q_u32(bv)), v_scale),
+                    }};
+                    vst3q_f32(dst + x * 3, rgb_f);
+                }
+            }
+            for (; x < grid_w_; ++x) {
+                const int x0 = x0_arr[x], x1 = x1_arr[x];
+                const unsigned r = unsigned(r0[x0 + 2]) + r0[x1 + 2] + r1[x0 + 2] + r1[x1 + 2];
+                const unsigned g = unsigned(r0[x0 + 1]) + r0[x1 + 1] + r1[x0 + 1] + r1[x1 + 1];
+                const unsigned b = unsigned(r0[x0 + 0]) + r0[x1 + 0] + r1[x0 + 0] + r1[x1 + 0];
+                dst[x * 3 + 0] = float(r) * inv4_255;
+                dst[x * 3 + 1] = float(g) * inv4_255;
+                dst[x * 3 + 2] = float(b) * inv4_255;
+            }
+        }
+    }
+
+    void downsample_proxy(const uint8_t* src_bgra, int src_pitch,
+                          std::vector<float>& dst_proxy, returnal_fast::ThreadPool& pool) const {
+        if (dst_proxy.size() != size_t(grid_h_) * grid_w_ * 3) {
+            dst_proxy.resize(size_t(grid_h_) * grid_w_ * 3);
+        }
+        pool.parallel_for([&](int band, int bands) {
+            downsample_proxy_band(src_bgra, src_pitch, dst_proxy.data(), band, bands);
+        });
+    }
+
+    // Fused single-dispatch dual-grid downsample for mixed-res 2x presets (cuts ThreadPool barrier wakes in half
+    // and keeps each vertical slice of src_bgra hot in L2/L3 cache across both grids!).
+    void downsample_proxy_pair(const uint8_t* src_bgra, int src_pitch,
+                               std::vector<float>& dst_p1,
+                               const UniversalTeacherEngine& e2,
+                               std::vector<float>& dst_p2,
+                               returnal_fast::ThreadPool& pool) const {
+        const size_t n1 = size_t(grid_h_) * grid_w_ * 3;
+        const size_t n2 = size_t(e2.grid_h_) * e2.grid_w_ * 3;
+        if (dst_p1.size() != n1) dst_p1.resize(n1);
+        if (dst_p2.size() != n2) dst_p2.resize(n2);
+        pool.parallel_for([&](int band, int bands) {
+            downsample_proxy_band(src_bgra, src_pitch, dst_p1.data(), band, bands);
+            e2.downsample_proxy_band(src_bgra, src_pitch, dst_p2.data(), band, bands);
+        });
+    }
+
+    // 2. Async NPU thread runs front-end directly from pre-downsampled proxy (no access to WGC staging!)
+    void run_front_from_proxy(Slot& S, const std::vector<float>& in_proxy,
+                              uint16_t* dst_npu_u16, returnal_fast::ThreadPool& pool) {
+        ensure_scratches(pool.size());
+        S.proxy = in_proxy;
+        run_front_core_ptr(S, S.proxy.data(), dst_npu_u16, pool);
+    }
+
+    // Zero-copy pure-Hexagon front-end reading caller-owned proxy buffer directly (eliminates 737 KB-1.03 MiB copy!).
+    void run_front_from_proxy_nocopy(Slot& S, const std::vector<float>& in_proxy,
+                                     uint16_t* dst_npu_u16, returnal_fast::ThreadPool& pool) {
+        ensure_scratches(pool.size());
+        if (is_pure_ && fast_npu_lift_) {
+            run_front_core_ptr(S, in_proxy.data(), dst_npu_u16, pool);
+            return;
+        }
+        S.proxy = in_proxy;
+        run_front_core_ptr(S, S.proxy.data(), dst_npu_u16, pool);
+    }
+
+    // 3. Async NPU thread copies completed edit_grid & its matching source proxy into buffer slot
+    void copy_edit_proxy(const Slot& S, std::vector<float>& dst_edit, std::vector<float>& dst_proxy) const {
+        dst_edit = S.edit_grid;
+        dst_proxy = S.proxy;
+    }
+
+    // Chained 2x helpers (zero duplicate full-res compose; ~0.15 ms total CPU bridge between Pass 1 & Pass 2!):
+    // 3a. Decode Pass-1 pure-Hexagon U16 head -> signed Pass-1 delta_grid at (grid_w_, grid_h_)
+    template<bool apply_to_proxy = false>
+    void decode_raw_delta_grid_ptr(const float* proxy_ptr, const uint16_t* src_npu_u16,
+                                   std::vector<float>& out_delta, returnal_fast::ThreadPool& pool) const {
+        if (out_delta.size() != size_t(grid_h_) * grid_w_ * 3) {
+            out_delta.resize(size_t(grid_h_) * grid_w_ * 3);
+        }
+        const float sc025 = 0.25f * W_.out_scale;
+        const float zp = float(W_.out_zp);
+        pool.parallel_for([&](int band, int bands) {
+            const int r0 = (grid_h_ * band) / bands;
+            const int r1 = (grid_h_ * (band + 1)) / bands;
+            const float32x4_t v_zp = vdupq_n_f32(zp), v_sc025 = vdupq_n_f32(sc025);
+            const float32x4_t v_zero = vdupq_n_f32(0.0f), v_one = vdupq_n_f32(1.0f);
+            for (int r = r0; r < r1; ++r) {
+                const uint16_t* qrow = src_npu_u16 + (size_t(r) * field_w_) * 4;
+                const float* prx = proxy_ptr + (size_t(r) * grid_w_) * 3;
+                float* dst = out_delta.data() + (size_t(r) * grid_w_) * 3;
+                int c = 0;
+                for (; c + 8 <= grid_w_; c += 8) {
+                    uint16x8x4_t q4 = vld4q_u16(qrow + c * 4);
+                    auto deq4 = [&](uint16x4_t u4) {
+                        return vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(u4)), v_zp), v_sc025);
+                    };
+                    auto half4 = [&](int off, uint16x4_t q0, uint16x4_t q1, uint16x4_t q2) {
+                        float32x4x3_t p = vld3q_f32(prx + (c + off) * 3);
+                        float32x4x3_t d = {{
+                            vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(p.val[0], deq4(q0)), v_zero), v_one), p.val[0]),
+                            vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(p.val[1], deq4(q1)), v_zero), v_one), p.val[1]),
+                            vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(p.val[2], deq4(q2)), v_zero), v_one), p.val[2]),
+                        }};
+                        // Same-grid pass 2 consumes the clamped sum immediately.
+                        // Keep the original FP32 subtract/add rounding, even near black.
+                        if constexpr (apply_to_proxy) {
+                            for (int k = 0; k < 3; ++k)
+                                d.val[k] = vminq_f32(vmaxq_f32(vaddq_f32(p.val[k], d.val[k]), v_zero), v_one);
+                        }
+                        vst3q_f32(dst + (c + off) * 3, d);
+                    };
+                    half4(0, vget_low_u16(q4.val[0]), vget_low_u16(q4.val[1]), vget_low_u16(q4.val[2]));
+                    half4(4, vget_high_u16(q4.val[0]), vget_high_u16(q4.val[1]), vget_high_u16(q4.val[2]));
+                }
+                for (; c < grid_w_; ++c) {
+                    const float h0 = (float(qrow[c * 4 + 0]) - zp) * sc025;
+                    const float h1 = (float(qrow[c * 4 + 1]) - zp) * sc025;
+                    const float h2 = (float(qrow[c * 4 + 2]) - zp) * sc025;
+                    const float pr = prx[c * 3 + 0], pg = prx[c * 3 + 1], pb = prx[c * 3 + 2];
+                    dst[c * 3 + 0] = std::clamp(pr + h0, 0.0f, 1.0f) - pr;
+                    dst[c * 3 + 1] = std::clamp(pg + h1, 0.0f, 1.0f) - pg;
+                    dst[c * 3 + 2] = std::clamp(pb + h2, 0.0f, 1.0f) - pb;
+                    if constexpr (apply_to_proxy) {
+                        for (int k = 0; k < 3; ++k)
+                            dst[c * 3 + k] = std::clamp(prx[c * 3 + k] + dst[c * 3 + k], 0.0f, 1.0f);
+                    }
+                }
+            }
+        });
+    }
+
+    void decode_raw_delta_grid(const Slot& S, const uint16_t* src_npu_u16,
+                               std::vector<float>& out_delta, returnal_fast::ThreadPool& pool) const {
+        decode_raw_delta_grid_ptr(S.proxy.data(), src_npu_u16, out_delta, pool);
+    }
+
+    // The baseline belongs to the caller. S.proxy holds the new RGB for pass 2.
+    void lift_same_grid_pass2(Slot& S, const std::vector<float>& baseline,
+                              const uint16_t* out1, uint16_t* in2, returnal_fast::ThreadPool& pool,
+                              double* decode_ms = nullptr, double* lift_ms = nullptr) {
+        ensure_scratches(pool.size());
+        using Clock = std::chrono::steady_clock;
+        const auto start = decode_ms ? Clock::now() : Clock::time_point{};
+        decode_raw_delta_grid_ptr<true>(baseline.data(), out1, S.proxy, pool);
+        const auto mid = (decode_ms || lift_ms) ? Clock::now() : Clock::time_point{};
+        run_front_core(S, in2, pool);
+        if (decode_ms) *decode_ms = std::chrono::duration<double, std::milli>(mid - start).count();
+        if (lift_ms) *lift_ms = std::chrono::duration<double, std::milli>(Clock::now() - mid).count();
+    }
+
+    // Active-rectangle pixel-center mapping from Pass-2 grid coord c2 -> Pass-1 grid coord in [0, w1-1].
+    // Border cells outside Pass-2's active rectangle [off2, off2 + fit2 - 1] clamp to the nearest active
+    // border cell, matching downsample_proxy()'s edge-extension rule before mapping pixel centers:
+    //   x1 = off1 + ((xc + 0.5 - off2) / fit2) * fit1 - 0.5
+    static inline float bridge_map_coord(int c2, int w2, int off2, int fit2,
+                                         int w1, int off1, int fit1,
+                                         bool legacy_unaligned) {
+        if (legacy_unaligned) {
+            const float s = float(w1) / float(w2);
+            return std::clamp((float(c2) + 0.5f) * s - 0.5f, 0.0f, float(w1 - 1));
+        }
+        const int xc = std::clamp(c2, off2, off2 + fit2 - 1);
+        const float x1_raw = float(off1) + ((float(xc) + 0.5f - float(off2)) / float(fit2)) * float(fit1) - 0.5f;
+        return std::clamp(x1_raw, 0.0f, float(w1 - 1));
+    }
+
+    // 3b. Apply (and bilinearly upsample if coarse-to-fine) Pass-1 delta onto proxy0_hi -> lift Pass-2 U16 x0!
+    // Pass-1 active rectangle (off1_x, off1_y, fit1_w, fit1_h) aligns pixel centers across mixed aspect-fitted grids.
+    void apply_delta_and_lift_pass2(Slot& S, const std::vector<float>& delta1,
+                                    int w1, int h1, int off1_x, int off1_y, int fit1_w, int fit1_h,
+                                    const std::vector<float>& proxy0_hi,
+                                    uint16_t* dst_npu_u16, returnal_fast::ThreadPool& pool,
+                                    double* out_interp_ms = nullptr,
+                                    double* out_lift2_ms = nullptr,
+                                    bool legacy_unaligned = false) {
+        ensure_scratches(pool.size());
+        const bool want_t = (out_interp_ms != nullptr) || (out_lift2_ms != nullptr);
+        const auto t_beg = want_t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const size_t need = size_t(grid_h_) * grid_w_ * 3;
+        if (S.proxy.size() != need) S.proxy.resize(need);
+        if (w1 == grid_w_ && h1 == grid_h_ &&
+            off1_x == off_x_ && off1_y == off_y_ &&
+            fit1_w == fit_w_ && fit1_h == fit_h_) {
+            const float* __restrict__ p0 = proxy0_hi.data();
+            const float* __restrict__ d1 = delta1.data();
+            float* __restrict__ dst = S.proxy.data();
+            pool.parallel_for([&](int band, int bands) {
+                const size_t i0 = (need * size_t(band)) / size_t(bands);
+                const size_t i1 = (need * size_t(band + 1)) / size_t(bands);
+                size_t i = i0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                const float32x4_t v_zero = vdupq_n_f32(0.0f);
+                const float32x4_t v_one  = vdupq_n_f32(1.0f);
+                for (; i + 16 <= i1; i += 16) {
+                    vst1q_f32(dst + i +  0, vminq_f32(vmaxq_f32(vaddq_f32(vld1q_f32(p0 + i +  0), vld1q_f32(d1 + i +  0)), v_zero), v_one));
+                    vst1q_f32(dst + i +  4, vminq_f32(vmaxq_f32(vaddq_f32(vld1q_f32(p0 + i +  4), vld1q_f32(d1 + i +  4)), v_zero), v_one));
+                    vst1q_f32(dst + i +  8, vminq_f32(vmaxq_f32(vaddq_f32(vld1q_f32(p0 + i +  8), vld1q_f32(d1 + i +  8)), v_zero), v_one));
+                    vst1q_f32(dst + i + 12, vminq_f32(vmaxq_f32(vaddq_f32(vld1q_f32(p0 + i + 12), vld1q_f32(d1 + i + 12)), v_zero), v_one));
+                }
+                for (; i + 4 <= i1; i += 4) {
+                    vst1q_f32(dst + i, vminq_f32(vmaxq_f32(vaddq_f32(vld1q_f32(p0 + i), vld1q_f32(d1 + i)), v_zero), v_one));
+                }
+#endif
+                for (; i < i1; ++i) {
+                    dst[i] = std::clamp(p0[i] + d1[i], 0.0f, 1.0f);
+                }
+            });
+        } else {
+            // Cache horizontal & vertical active-rectangle interpolation indices/weights whenever geometry changes.
+            if (bridge_cache_.w1 != w1 || bridge_cache_.h1 != h1 ||
+                bridge_cache_.off1_x != off1_x || bridge_cache_.off1_y != off1_y ||
+                bridge_cache_.fit1_w != fit1_w || bridge_cache_.fit1_h != fit1_h ||
+                bridge_cache_.w2 != grid_w_ || bridge_cache_.h2 != grid_h_ ||
+                bridge_cache_.off2_x != off_x_ || bridge_cache_.off2_y != off_y_ ||
+                bridge_cache_.fit2_w != fit_w_ || bridge_cache_.fit2_h != fit_h_ ||
+                bridge_cache_.legacy_unaligned != legacy_unaligned) {
+                bridge_cache_.w1 = w1;
+                bridge_cache_.h1 = h1;
+                bridge_cache_.off1_x = off1_x;
+                bridge_cache_.off1_y = off1_y;
+                bridge_cache_.fit1_w = fit1_w;
+                bridge_cache_.fit1_h = fit1_h;
+                bridge_cache_.w2 = grid_w_;
+                bridge_cache_.h2 = grid_h_;
+                bridge_cache_.off2_x = off_x_;
+                bridge_cache_.off2_y = off_y_;
+                bridge_cache_.fit2_w = fit_w_;
+                bridge_cache_.fit2_h = fit_h_;
+                bridge_cache_.legacy_unaligned = legacy_unaligned;
+                bridge_cache_.x0_3.resize(size_t(grid_w_));
+                bridge_cache_.x1_3.resize(size_t(grid_w_));
+                bridge_cache_.wx.resize(size_t(grid_w_));
+                bridge_cache_.wx0.resize(size_t(grid_w_));
+                bridge_cache_.y0.resize(size_t(grid_h_));
+                bridge_cache_.y1.resize(size_t(grid_h_));
+                bridge_cache_.wy.resize(size_t(grid_h_));
+                bridge_cache_.wy0.resize(size_t(grid_h_));
+                for (int c = 0; c < grid_w_; ++c) {
+                    const float fx = bridge_map_coord(c, grid_w_, off_x_, fit_w_,
+                                                      w1, off1_x, fit1_w, legacy_unaligned);
+                    const int x0 = int(std::floor(fx));
+                    const int x1 = std::min(w1 - 1, x0 + 1);
+                    const float wx = fx - float(x0);
+                    bridge_cache_.x0_3[size_t(c)] = x0 * 3;
+                    bridge_cache_.x1_3[size_t(c)] = x1 * 3;
+                    bridge_cache_.wx[size_t(c)] = wx;
+                    bridge_cache_.wx0[size_t(c)] = 1.0f - wx;
+                }
+                for (int r = 0; r < grid_h_; ++r) {
+                    const float fy = bridge_map_coord(r, grid_h_, off_y_, fit_h_,
+                                                      h1, off1_y, fit1_h, legacy_unaligned);
+                    const int y0 = int(std::floor(fy));
+                    const int y1 = std::min(h1 - 1, y0 + 1);
+                    const float wy = fy - float(y0);
+                    bridge_cache_.y0[size_t(r)] = y0;
+                    bridge_cache_.y1[size_t(r)] = y1;
+                    bridge_cache_.wy[size_t(r)] = wy;
+                    bridge_cache_.wy0[size_t(r)] = 1.0f - wy;
+                }
+            }
+            const int* __restrict__ x0_3_arr = bridge_cache_.x0_3.data();
+            const int* __restrict__ x1_3_arr = bridge_cache_.x1_3.data();
+            const float* __restrict__ wx_arr = bridge_cache_.wx.data();
+            const float* __restrict__ wx0_arr = bridge_cache_.wx0.data();
+            const int* __restrict__ y0_arr = bridge_cache_.y0.data();
+            const int* __restrict__ y1_arr = bridge_cache_.y1.data();
+            const float* __restrict__ wy_arr = bridge_cache_.wy.data();
+            const float* __restrict__ wy0_arr = bridge_cache_.wy0.data();
+
+            pool.parallel_for([&](int band, int bands) {
+                const int r0 = (grid_h_ * band) / bands;
+                const int r1 = (grid_h_ * (band + 1)) / bands;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                const float32x4_t v_zero = vdupq_n_f32(0.0f);
+                const float32x4_t v_one  = vdupq_n_f32(1.0f);
+#endif
+                for (int r = r0; r < r1; ++r) {
+                    const float wy = wy_arr[r];
+                    const float wy0 = wy0_arr[r];
+                    const float* __restrict__ d_r0 = delta1.data() + size_t(y0_arr[r]) * w1 * 3;
+                    const float* __restrict__ d_r1 = delta1.data() + size_t(y1_arr[r]) * w1 * 3;
+                    const float* __restrict__ p0 = proxy0_hi.data() + size_t(r) * grid_w_ * 3;
+                    float* __restrict__ dst = S.proxy.data() + size_t(r) * grid_w_ * 3;
+                    int c = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                    const float32x4_t v_wy0 = vdupq_n_f32(wy0);
+                    const float32x4_t v_wy  = vdupq_n_f32(wy);
+                    for (; c + 4 <= grid_w_; c += 4) {
+                        const float32x4_t v_wx0 = vld1q_f32(wx0_arr + c);
+                        const float32x4_t v_wx  = vld1q_f32(wx_arr + c);
+                        const float32x4_t vw00 = vmulq_f32(v_wy0, v_wx0);
+                        const float32x4_t vw01 = vmulq_f32(v_wy0, v_wx);
+                        const float32x4_t vw10 = vmulq_f32(v_wy,  v_wx0);
+                        const float32x4_t vw11 = vmulq_f32(v_wy,  v_wx);
+
+                        const int o00 = x0_3_arr[c + 0], o01 = x0_3_arr[c + 1], o02 = x0_3_arr[c + 2], o03 = x0_3_arr[c + 3];
+                        const int o10 = x1_3_arr[c + 0], o11 = x1_3_arr[c + 1], o12 = x1_3_arr[c + 2], o13 = x1_3_arr[c + 3];
+
+                        const float32x4x3_t vp0 = vld3q_f32(p0 + c * 3);
+                        float32x4x3_t vout;
+                        for (int ch = 0; ch < 3; ++ch) {
+                            const float a00[4] = {d_r0[o00 + ch], d_r0[o01 + ch], d_r0[o02 + ch], d_r0[o03 + ch]};
+                            const float a01[4] = {d_r0[o10 + ch], d_r0[o11 + ch], d_r0[o12 + ch], d_r0[o13 + ch]};
+                            const float a10[4] = {d_r1[o00 + ch], d_r1[o01 + ch], d_r1[o02 + ch], d_r1[o03 + ch]};
+                            const float a11[4] = {d_r1[o10 + ch], d_r1[o11 + ch], d_r1[o12 + ch], d_r1[o13 + ch]};
+                            float32x4_t acc = vaddq_f32(vmulq_f32(vld1q_f32(a00), vw00), vmulq_f32(vld1q_f32(a01), vw01));
+                            acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(a10), vw10));
+                            acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(a11), vw11));
+                            vout.val[ch] = vminq_f32(vmaxq_f32(vaddq_f32(vp0.val[ch], acc), v_zero), v_one);
+                        }
+                        vst3q_f32(dst + c * 3, vout);
+                    }
+#endif
+                    for (; c < grid_w_; ++c) {
+                        const int o0 = x0_3_arr[c], o1 = x1_3_arr[c];
+                        const float wx0 = wx0_arr[c], wx = wx_arr[c];
+                        const float w00 = wy0 * wx0, w01 = wy0 * wx, w10 = wy * wx0, w11 = wy * wx;
+                        for (int ch = 0; ch < 3; ++ch) {
+                            const float d = d_r0[o0 + ch] * w00 + d_r0[o1 + ch] * w01 +
+                                            d_r1[o0 + ch] * w10 + d_r1[o1 + ch] * w11;
+                            dst[c * 3 + ch] = std::clamp(p0[c * 3 + ch] + d, 0.0f, 1.0f);
+                        }
+                    }
+                }
+            });
+        }
+        const auto t_mid = want_t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        run_front_core(S, dst_npu_u16, pool);
+        if (want_t) {
+            const auto t_end = std::chrono::steady_clock::now();
+            if (out_interp_ms) *out_interp_ms = std::chrono::duration<double, std::milli>(t_mid - t_beg).count();
+            if (out_lift2_ms)  *out_lift2_ms  = std::chrono::duration<double, std::milli>(t_end - t_mid).count();
+        }
+    }
+
+    // 3c. Decode Pass-2 pure-Hexagon U16 head -> total 2x edit (rgb2 - proxy0_hi) + static-pixel stabilizer!
+    void decode_pass2_total_edit_into(Slot& S, const std::vector<float>& proxy0_hi,
+                                      const uint16_t* src_npu_u16, float temporal_strength,
+                                      std::vector<float>& dst_edit,
+                                      returnal_fast::ThreadPool& pool,
+                                      bool defer_history_to_published = false,
+                                      size_t* out_history_copied_bytes = nullptr) {
+        decode_total_edit_into(S.proxy.data(), proxy0_hi, src_npu_u16, temporal_strength,
+                               dst_edit, pool, defer_history_to_published, out_history_copied_bytes);
+    }
+
+    // For 1x, add_proxy and the baseline are the same immutable input.
+    void decode_total_edit_into(const float* add_proxy, const std::vector<float>& proxy0_hi,
+                                const uint16_t* src_npu_u16, float temporal_strength,
+                                std::vector<float>& dst_edit, returnal_fast::ThreadPool& pool,
+                                bool defer_history_to_published, size_t* out_history_copied_bytes) {
+        ensure_scratches(pool.size());
+        const size_t need = size_t(grid_h_) * size_t(grid_w_) * 3;
+        if (dst_edit.size() != need) dst_edit.resize(need);
+        const bool use_temp = has_prev_ && (temporal_strength > 0.001f);
+        const float max_alpha = std::clamp(temporal_strength, 0.0f, 0.85f);
+        decode_pure_u16_neon(src_npu_u16, add_proxy, proxy0_hi.data(),
+                             active_prev_proxy(), active_prev_edit(), dst_edit.data(),
+                             use_temp, max_alpha, pool);
+        size_t copied_bytes = 0;
+        if (!defer_history_to_published && (temporal_strength > 0.001f || !has_prev_)) {
+            std::memcpy(prev_edit_.data(), dst_edit.data(), need * sizeof(float));
+            std::memcpy(prev_proxy_.data(), proxy0_hi.data(), proxy0_hi.size() * sizeof(float));
+            prev_published_.reset();
+            has_prev_ = true;
+            copied_bytes = (need + proxy0_hi.size()) * sizeof(float);
+        }
+        if (out_history_copied_bytes) *out_history_copied_bytes = copied_bytes;
+    }
+
+    void decode_pass2_total_edit(Slot& S, std::vector<float>& proxy0_hi,
+                                 const uint16_t* src_npu_u16, float temporal_strength,
+                                 returnal_fast::ThreadPool& pool) {
+        decode_pass2_total_edit_into(S, proxy0_hi, src_npu_u16, temporal_strength, S.edit_grid, pool);
+        // Restore S.proxy = proxy0_hi so sync compose_slot / legacy copy_edit_proxy matches ORIGINAL input frame!
+        S.proxy.swap(proxy0_hi);
+    }
+
+    // Fast (~0.06 ms) global camera-pan estimator via 1D row/col luma-gradient projection correlation.
+    // Finds integer grid shift (dx, dy) such that edit_proxy(x - dx, y - dy) ~= cur_proxy(x, y).
+    void estimate_global_shift(const std::vector<float>& edit_proxy,
+                               const std::vector<float>& cur_proxy,
+                               int& out_dx, int& out_dy) const {
+        out_dx = 0; out_dy = 0;
+        const size_t need = size_t(grid_h_) * size_t(grid_w_) * 3;
+        if (edit_proxy.size() != need || cur_proxy.size() != need) return;
+        estimate_shift_data(edit_proxy.data(), cur_proxy.data(), out_dx, out_dy, false);
+    }
+
+    // Return false on a hard cut. Match previous RGB to current RGB. Only history alignment uses the
+    // stricter acceptance test. The async display shift keeps its old policy.
+    bool estimate_shift_data(const float* edit_proxy, const float* cur_proxy,
+                             int& out_dx, int& out_dy, bool history) const {
+
+        const int y_beg = grid_h_ / 8, y_end = grid_h_ - grid_h_ / 8;
+        const int x_beg = grid_w_ / 8, x_end = grid_w_ - grid_w_ / 8;
+        // 2D sparse verification (ensure global shift genuinely reduces 2D RGB SAD!)
+        auto sad2d = [&](int sdx, int sdy) -> float {
+            float acc = 0.0f;
+            int cnt = 0;
+            for (int y = y_beg + 16; y < y_end - 16; y += 8) {
+                const int sy = std::clamp(y - sdy, 0, grid_h_ - 1);
+                const float* pa = edit_proxy + size_t(sy) * grid_w_ * 3;
+                const float* pb = cur_proxy + size_t(y) * grid_w_ * 3;
+                for (int x = x_beg + 24; x < x_end - 24; x += 8) {
+                    const int sx = std::clamp(x - sdx, 0, grid_w_ - 1);
+                    acc += std::fabs(pa[sx * 3 + 0] - pb[x * 3 + 0]) +
+                           std::fabs(pa[sx * 3 + 1] - pb[x * 3 + 1]) +
+                           std::fabs(pa[sx * 3 + 2] - pb[x * 3 + 2]);
+                    ++cnt;
+                }
+            }
+            return cnt > 0 ? acc / float(cnt) : 1e9f;
+        };
+        const float original = history ? sad2d(0, 0) : 0.0f;
+        if (history && (original < 0.003f || original >= 1e9f)) return true;
+
+        // Build 1D horizontal and vertical mean-luma profiles (subsampled 2x for ~0.04 ms speed)
+        // Stack-allocated when grid <= 1024 (zero per-frame heap allocations at 120 Hz!)
+        float col_a_stk[1024], col_b_stk[1024], row_a_stk[1024], row_b_stk[1024];
+        std::vector<float> col_a_heap, col_b_heap, row_a_heap, row_b_heap;
+        float* col_a = col_a_stk;
+        float* col_b = col_b_stk;
+        float* row_a = row_a_stk;
+        float* row_b = row_b_stk;
+        if (fast_host_pipeline_ && grid_w_ <= 1024 && grid_h_ <= 1024) {
+            std::memset(col_a_stk, 0, size_t(grid_w_) * sizeof(float));
+            std::memset(col_b_stk, 0, size_t(grid_w_) * sizeof(float));
+            std::memset(row_a_stk, 0, size_t(grid_h_) * sizeof(float));
+            std::memset(row_b_stk, 0, size_t(grid_h_) * sizeof(float));
+        } else {
+            col_a_heap.assign(size_t(grid_w_), 0.0f);
+            col_b_heap.assign(size_t(grid_w_), 0.0f);
+            row_a_heap.assign(size_t(grid_h_), 0.0f);
+            row_b_heap.assign(size_t(grid_h_), 0.0f);
+            col_a = col_a_heap.data();
+            col_b = col_b_heap.data();
+            row_a = row_a_heap.data();
+            row_b = row_b_heap.data();
+        }
+        for (int y = y_beg; y < y_end; y += 2) {
+            const float* pa = edit_proxy + size_t(y) * grid_w_ * 3;
+            const float* pb = cur_proxy + size_t(y) * grid_w_ * 3;
+            float ra = 0.0f, rb = 0.0f;
+            for (int x = x_beg; x < x_end; x += 2) {
+                const float la = 0.25f * pa[x * 3 + 0] + 0.50f * pa[x * 3 + 1] + 0.25f * pa[x * 3 + 2];
+                const float lb = 0.25f * pb[x * 3 + 0] + 0.50f * pb[x * 3 + 1] + 0.25f * pb[x * 3 + 2];
+                col_a[x] += la; col_b[x] += lb;
+                ra += la; rb += lb;
+            }
+            row_a[y] = ra; row_b[y] = rb;
+        }
+        // High-pass (1st difference) so illumination changes don't bias shift matching
+        auto best_1d = [](const float* a, const float* b,
+                          int beg, int end, int step, int max_s) -> int {
+            auto score = [&](int s) -> float {
+                float sad = 0.0f;
+                int cnt = 0;
+                for (int i = beg + max_s + step; i < end - max_s - step; i += step) {
+                    const int j = i - s;
+                    const float ga = a[j] - a[j - step];
+                    const float gb = b[i] - b[i - step];
+                    sad += std::fabs(ga - gb);
+                    ++cnt;
+                }
+                return cnt > 0 ? sad / float(cnt) : 1e9f;
+            };
+            const float s0 = score(0);
+            float best = s0;
+            int best_s = 0;
+            for (int s = -max_s; s <= max_s; s += step) {
+                if (s == 0) continue;
+                const float sc = score(s);
+                if (sc < best) { best = sc; best_s = s; }
+            }
+            // Require clear >= 15% improvement over zero shift to avoid jitter on static frames
+            return (best < s0 * 0.85f) ? best_s : 0;
+        };
+        const int dx = best_1d(col_a, col_b, x_beg, x_end, 2, 24);
+        const int dy = best_1d(row_a, row_b, y_beg, y_end, 2, 16);
+        if (!history && dx == 0 && dy == 0) return true;
+
+        if (history) {
+            // Coarse profiles have a 2-pixel stride. Refine in proxy pixels,
+            // rejecting cuts and weak matches before the per-pixel RGB gate.
+            float best = original;
+            int bx = 0, by = 0;
+            for (int y = dy - 1; y <= dy + 1; ++y) {
+                for (int x = dx - 1; x <= dx + 1; ++x) {
+                    if ((!x && !y) || std::abs(x) > 24 || std::abs(y) > 16) continue;
+                    const float cost = sad2d(x, y);
+                    if (cost < best) { best = cost; bx = x; by = y; }
+                }
+            }
+            if (best < 0.06f && best < original * 0.50f) {
+                out_dx = bx;
+                out_dy = by;
+            }
+            // Even the best match differs substantially across the image.
+            // Suppress stale edits on hard cuts, including coincidentally
+            // similar pixels that would otherwise pass the local gate.
+            return best < 0.20f;
+        }
+        if (sad2d(dx, dy) < sad2d(0, 0) * 0.88f) {
+            out_dx = dx;
+            out_dy = dy;
+        }
+        return true;
+    }
+
+    // 4. Display thread composes any (edit_grid, edit_proxy) onto fresh WGC BGRA8 with pan alignment + RGB surface-match gating!
+    void compose_edit(const std::vector<float>& edit_grid, const std::vector<float>& edit_proxy,
+                      const uint8_t* src_bgra, int src_pitch,
+                      uint8_t* dst_bgra, int dst_pitch,
+                      float strength_scale, float boost, bool edge_aware_jbu,
+                      int shift_dx, int shift_dy,
+                      returnal_fast::ThreadPool& pool, int split_x = 0,
+                      const overlay_extras::OverlayPostView* post_view = nullptr) const {
+        compose_arrays(edit_grid.data(), edit_proxy.data(), src_bgra, src_pitch, dst_bgra, dst_pitch,
+                       strength_scale, boost, edge_aware_jbu, shift_dx, shift_dy, pool, split_x, post_view);
+    }
+
+    // Slot-explicit front end (Pure-Hexagon: tiny ~0.3 ms lift only; Hybrid: b00..b02 + down0)
+    void run_front_into(Slot& S, const uint8_t* src_bgra, int w, int h, int pitch,
+                        uint16_t* dst_npu_u16, returnal_fast::ThreadPool& pool) {
+        configure(w, h);
+        ensure_scratches(pool.size());
+        downsample_proxy(src_bgra, pitch, S.proxy, pool);
+        run_front_core(S, dst_npu_u16, pool);
+    }
+
+    void run_front_core(Slot& S, uint16_t* dst_npu_u16, returnal_fast::ThreadPool& pool) {
+        run_front_core_ptr(S, S.proxy.data(), dst_npu_u16, pool);
+    }
+
+    void run_front_core_ptr(Slot& S, const float* proxy_ptr, uint16_t* dst_npu_u16, returnal_fast::ThreadPool& pool) {
+
+        if (is_pure_) {
+            // Pure-Hexagon front end: reflect_pad + clean reset lanes (no unwarped ghost history!) + 16->32 lift + U16 quant
+            const float inv_sc = 1.0f / W_.in_scale;
+            const float zp = float(W_.in_zp);
+            if (fast_npu_lift_ && (field_w_ % 4 == 0)) {
+                // Candidate E6: Register-direct 4-pixel x 8-channel pure-Hexagon 16->32 lift + U16 quantizer.
+                // Zero stack round-trip (no f16[64*16]/x32[64*32]), zero register spills (<=16 NEON regs),
+                // skips exact 0.0 lanes (k=10,15), and preserves bit-exact IEEE-754 FP16 FMA order -> 0 differing U16 codes!
+                const __fp16* __restrict__ wl = W_.lift;
+                pool.parallel_for([&](int band, int bands) {
+                    const int y0 = (field_h_ * band) / bands;
+                    const int y1 = (field_h_ * (band + 1)) / bands;
+                    const float32x4_t visc = vdupq_n_f32(inv_sc), vzp = vdupq_n_f32(zp);
+                    const float32x4_t v0 = vdupq_n_f32(0.0f), v65535 = vdupq_n_f32(65535.0f);
+                    const float32x4_t v_half = vdupq_n_f32(0.5f), v_0125 = vdupq_n_f32(0.125f);
+                    const float16x8_t vzero_h = vdupq_n_f16((__fp16)0.0f);
+
+                    auto quant_store8 = [&](uint16_t* dst, float16x8_t h8) {
+                        const float32x4_t f0 = vminq_f32(vmaxq_f32(vrndnq_f32(vfmaq_f32(vzp, vcvt_f32_f16(vget_low_f16(h8)), visc)), v0), v65535);
+                        const float32x4_t f1 = vminq_f32(vmaxq_f32(vrndnq_f32(vfmaq_f32(vzp, vcvt_f32_f16(vget_high_f16(h8)), visc)), v0), v65535);
+                        vst1q_u16(dst, vcombine_u16(vqmovn_u32(vcvtq_u32_f32(f0)), vqmovn_u32(vcvtq_u32_f32(f1))));
+                    };
+                    for (int y = y0; y < y1; ++y) {
+                        const int ry = (y < grid_h_) ? y : reflect_index(y, grid_h_);
+                        const float* prow = proxy_ptr + size_t(ry) * grid_w_ * 3;
+                        const __fp16* nrow = noise_.data() + size_t(y) * field_w_ * 3;
+                        uint16_t* qrow = dst_npu_u16 + size_t(y) * field_w_ * 32;
+                        for (int x = 0; x < field_w_; x += 4) {
+                            const float16x4x3_t nrgb = vld3_f16(nrow + x * 3);
+                            const float16x4_t vn0 = nrgb.val[0], vn1 = nrgb.val[1], vn2 = nrgb.val[2];
+                            float16x4_t vcr, vcg, vcb;
+                            if (x + 4 <= grid_w_) {
+                                const float32x4x3_t prgb = vld3q_f32(prow + x * 3);
+                                vcr = vcvt_f16_f32(vmulq_f32(vsubq_f32(prgb.val[0], v_half), v_0125));
+                                vcg = vcvt_f16_f32(vmulq_f32(vsubq_f32(prgb.val[1], v_half), v_0125));
+                                vcb = vcvt_f16_f32(vmulq_f32(vsubq_f32(prgb.val[2], v_half), v_0125));
+                            } else {
+                                __fp16 cr4[4], cg4[4], cb4[4];
+                                for (int i = 0; i < 4; ++i) {
+                                    const int rx = reflect_index(x + i, grid_w_);
+                                    const float* rp = prow + rx * 3;
+                                    cr4[i] = (__fp16)((rp[0] - 0.5f) * 0.125f);
+                                    cg4[i] = (__fp16)((rp[1] - 0.5f) * 0.125f);
+                                    cb4[i] = (__fp16)((rp[2] - 0.5f) * 0.125f);
+                                }
+                                vcr = vld1_f16(cr4);
+                                vcg = vld1_f16(cg4);
+                                vcb = vld1_f16(cb4);
+                            }
+                            uint16_t* q0 = qrow + (x + 0) * 32;
+                            uint16_t* q1 = qrow + (x + 1) * 32;
+                            uint16_t* q2 = qrow + (x + 2) * 32;
+                            uint16_t* q3 = qrow + (x + 3) * 32;
+                            for (int K = 0; K < 4; ++K) {
+                                const __fp16* wk = wl + K * 8;
+                                float16x8_t b = vld1q_f16(wk + 0 * 32);
+                                float16x8_t c0 = vfmaq_lane_f16(vzero_h, b, vn0, 0);
+                                float16x8_t c1 = vfmaq_lane_f16(vzero_h, b, vn0, 1);
+                                float16x8_t c2 = vfmaq_lane_f16(vzero_h, b, vn0, 2);
+                                float16x8_t c3 = vfmaq_lane_f16(vzero_h, b, vn0, 3);
+                                #define LIFT4_FMA(ROW, VEC) do { \
+                                    b = vld1q_f16(wk + (ROW) * 32); \
+                                    c0 = vfmaq_lane_f16(c0, b, (VEC), 0); \
+                                    c1 = vfmaq_lane_f16(c1, b, (VEC), 1); \
+                                    c2 = vfmaq_lane_f16(c2, b, (VEC), 2); \
+                                    c3 = vfmaq_lane_f16(c3, b, (VEC), 3); \
+                                } while (0)
+                                #define LIFT4_ADD(ROW) do { \
+                                    b = vld1q_f16(wk + (ROW) * 32); \
+                                    c0 = vaddq_f16(c0, b); c1 = vaddq_f16(c1, b); \
+                                    c2 = vaddq_f16(c2, b); c3 = vaddq_f16(c3, b); \
+                                } while (0)
+                                #define LIFT4_SUB(ROW) do { \
+                                    b = vld1q_f16(wk + (ROW) * 32); \
+                                    c0 = vsubq_f16(c0, b); c1 = vsubq_f16(c1, b); \
+                                    c2 = vsubq_f16(c2, b); c3 = vsubq_f16(c3, b); \
+                                } while (0)
+                                LIFT4_FMA(1, vn1); LIFT4_FMA(2, vn2);
+                                LIFT4_ADD(3);
+                                LIFT4_FMA(4, vcr); LIFT4_FMA(5, vcg); LIFT4_FMA(6, vcb);
+                                LIFT4_FMA(7, vcr); LIFT4_FMA(8, vcg); LIFT4_FMA(9, vcb);
+                                // k=10 is exact 0.0f
+                                LIFT4_ADD(11); LIFT4_ADD(12);
+                                LIFT4_SUB(13); LIFT4_SUB(14);
+                                // k=15 is exact 0.0f
+                                #undef LIFT4_FMA
+                                #undef LIFT4_ADD
+                                #undef LIFT4_SUB
+                                quant_store8(q0 + K * 8, c0);
+                                quant_store8(q1 + K * 8, c1);
+                                quant_store8(q2 + K * 8, c2);
+                                quant_store8(q3 + K * 8, c3);
+                            }
+                        }
+                    }
+                });
+                return;
+            }
+            pool.parallel_for([&](int band, int bands) {
+                const int y0 = (field_h_ * band) / bands;
+                const int y1 = (field_h_ * (band + 1)) / bands;
+                alignas(64) __fp16 f16[64 * 16];
+                alignas(64) __fp16 x32[64 * 32];
+                float32x4_t visc = vdupq_n_f32(inv_sc), vzp = vdupq_n_f32(zp);
+                float32x4_t v0 = vdupq_n_f32(0.0f), v65535 = vdupq_n_f32(65535.0f);
+                for (int y = y0; y < y1; ++y) {
+                    const int ry = reflect_index(y, grid_h_);
+                    for (int xbase = 0; xbase < field_w_; xbase += 64) {
+                        const int cnt = std::min(64, field_w_ - xbase);
+                        for (int c = 0; c < cnt; ++c) {
+                            const int rx = reflect_index(xbase + c, grid_w_);
+                            __fp16* fp = f16 + c * 16;
+                            const __fp16* np = noise_.data() + (size_t(y) * field_w_ + (xbase + c)) * 3;
+                            const size_t pix_off = (size_t(ry) * grid_w_ + rx) * 3;
+                            const float* rp = proxy_ptr + pix_off;
+                            fp[0] = np[0]; fp[1] = np[1]; fp[2] = np[2];
+                            fp[3] = (__fp16)1.0f;
+                            const __fp16 cr = (__fp16)((rp[0] - 0.5f) * 0.125f);
+                            const __fp16 cg = (__fp16)((rp[1] - 0.5f) * 0.125f);
+                            const __fp16 cb = (__fp16)((rp[2] - 0.5f) * 0.125f);
+                            // Without engine motion vectors, lanes 7..9 MUST match lanes 4..6 (reset mode)
+                            // so DLSS 5 never hallucinates blue/cyan disocclusion halos on moving silhouettes!
+                            fp[4] = cr; fp[5] = cg; fp[6] = cb;
+                            fp[7] = cr; fp[8] = cg; fp[9] = cb;
+                            fp[10] = (__fp16)0.0f;
+                            fp[11] = (__fp16)1.0f; fp[12] = (__fp16)1.0f;
+                            fp[13] = (__fp16)-1.0f; fp[14] = (__fp16)-1.0f;
+                            fp[15] = (__fp16)0.0f;
+                        }
+                        gemm_fp16_4x32(f16, W_.lift, x32, cnt, 16, 32);
+                        uint16_t* qdst = dst_npu_u16 + (size_t(y) * field_w_ + xbase) * 32;
+                        for (int i = 0; i < cnt * 32; i += 8) {
+                            float16x8_t h8 = vld1q_f16(x32 + i);
+                            float32x4_t f0 = vminq_f32(vmaxq_f32(vrndnq_f32(vfmaq_f32(vzp, vcvt_f32_f16(vget_low_f16(h8)), visc)), v0), v65535);
+                            float32x4_t f1 = vminq_f32(vmaxq_f32(vrndnq_f32(vfmaq_f32(vzp, vcvt_f32_f16(vget_high_f16(h8)), visc)), v0), v65535);
+                            vst1q_u16(qdst + i, vcombine_u16(vqmovn_u32(vcvtq_u32_f32(f0)), vqmovn_u32(vcvtq_u32_f32(f1))));
+                        }
+                    }
+                }
+            });
+            return;
+        }
+
+        // Hybrid front end: lift (clean reset lanes 7..9) + b00 + pool0 + b01 + b02 + pool1 + down0
+        const int half_h = field_h_ / 2;
+        const int half_w = field_w_ / 2;
+        run_blk32_ph0(pool, nullptr, proxy_ptr, nullptr, nullptr,
+                      noise_.data(), W_.lift,
+                      S.adapter.data(), buf_half_a_.data(), W_.b00, field_h_, field_w_);
+        run_blk32_ph0(pool, buf_half_a_.data(), nullptr, nullptr, nullptr, nullptr, nullptr,
+                      buf_half_b_.data(), nullptr, W_.b01, half_h, half_w);
+        run_blk32_shifted(pool, buf_half_b_.data(), S.skip0.data(), W_.b02, half_h, half_w, 4, 4);
+
+        const float inv_sc = 1.0f / W_.in_scale;
+        const float zp = float(W_.in_zp);
+        std::atomic<int> next_r{0};
+        pool.parallel_for([&](int, int) {
+            std::vector<__fp16> p_row(size_t(core_w_) * 32);
+            std::vector<__fp16> d_row(size_t(core_w_) * 64);
+            float16x8_t vq = vdupq_n_f16((__fp16)0.25f);
+            float32x4_t visc = vdupq_n_f32(inv_sc), vzp = vdupq_n_f32(zp);
+            float32x4_t v0 = vdupq_n_f32(0.0f), v65535 = vdupq_n_f32(65535.0f);
+            for (;;) {
+                const int r0 = next_r.fetch_add(4, std::memory_order_relaxed);
+                if (r0 >= core_h_) break;
+                const int r1 = std::min(core_h_, r0 + 4);
+                for (int r = r0; r < r1; ++r) {
+                    const __fp16* s0 = S.skip0.data() + (size_t(r * 2 + 0) * half_w) * 32;
+                    const __fp16* s1 = S.skip0.data() + (size_t(r * 2 + 1) * half_w) * 32;
+                    for (int c = 0; c < core_w_; ++c) {
+                        const __fp16* a0 = s0 + (c * 2 + 0) * 32, *a1 = s0 + (c * 2 + 1) * 32;
+                        const __fp16* b0 = s1 + (c * 2 + 0) * 32, *b1 = s1 + (c * 2 + 1) * 32;
+                        __fp16* pd = p_row.data() + c * 32;
+                        for (int d = 0; d < 32; d += 8) {
+                            float16x8_t sum = vaddq_f16(vaddq_f16(vld1q_f16(a0 + d), vld1q_f16(a1 + d)),
+                                                        vaddq_f16(vld1q_f16(b0 + d), vld1q_f16(b1 + d)));
+                            vst1q_f16(pd + d, vmulq_f16(sum, vq));
+                        }
+                    }
+                    gemm_fp16_4x32(p_row.data(), W_.down0, d_row.data(), core_w_, 32, 64);
+                    uint16_t* qdst = dst_npu_u16 + (size_t(r) * core_w_) * 64;
+                    for (int i = 0; i < core_w_ * 64; i += 8) {
+                        float16x8_t h8 = vld1q_f16(d_row.data() + i);
+                        float32x4_t f0 = vminq_f32(vmaxq_f32(vrndnq_f32(vfmaq_f32(vzp, vcvt_f32_f16(vget_low_f16(h8)), visc)), v0), v65535);
+                        float32x4_t f1 = vminq_f32(vmaxq_f32(vrndnq_f32(vfmaq_f32(vzp, vcvt_f32_f16(vget_high_f16(h8)), visc)), v0), v65535);
+                        vst1q_u16(qdst + i, vcombine_u16(vqmovn_u32(vcvtq_u32_f32(f0)), vqmovn_u32(vcvtq_u32_f32(f1))));
+                    }
+                }
+            }
+        });
+    }
+
+    void run_back_into(Slot& S, const uint16_t* src_npu_u16, float temporal_strength,
+                       std::vector<float>& dst_edit, returnal_fast::ThreadPool& pool) {
+        if (is_pure_) {
+            decode_total_edit_into(S.proxy.data(), S.proxy, src_npu_u16, temporal_strength,
+                                   dst_edit, pool, false, nullptr);
+            return;
+        }
+        run_back_from(S, src_npu_u16, temporal_strength, pool);
+        dst_edit = S.edit_grid;
+    }
+
+    void run_back_from(Slot& S, const uint16_t* src_npu_u16, float temporal_strength,
+                       returnal_fast::ThreadPool& pool) {
+        ensure_scratches(pool.size());
+        const bool use_temp = has_prev_ && (temporal_strength > 0.001f);
+        const float max_alpha = std::clamp(temporal_strength, 0.0f, 0.85f);
+
+        if (is_pure_) {
+            // Pure-Hexagon back end: 8-wide NEON dequant head_c -> signed edit_grid + strict static-pixel gate (~0.06 ms @ 384x224!)
+            decode_pure_u16_neon(src_npu_u16, S.proxy.data(), S.proxy.data(),
+                                 active_prev_proxy(), active_prev_edit(), S.edit_grid.data(),
+                                 use_temp, max_alpha, pool);
+            if (temporal_strength > 0.001f || !has_prev_) {
+                std::memcpy(prev_edit_.data(), S.edit_grid.data(), S.edit_grid.size() * sizeof(float));
+                std::memcpy(prev_proxy_.data(), S.proxy.data(), S.proxy.size() * sizeof(float));
+                prev_published_.reset();
+                has_prev_ = true;
+            }
+            return;
+        }
+
+        // Hybrid back end: dequant -> up28 + merge -> b28 -> b29 -> merge30 -> b30 -> head
+        const int half_h = field_h_ / 2;
+        const int half_w = field_w_ / 2;
+        const float sc = W_.out_scale;
+        const float zp = float(W_.out_zp);
+        std::atomic<int> next_r{0};
+        pool.parallel_for([&](int, int) {
+            std::vector<__fp16> b_row(size_t(core_w_) * 64);
+            std::vector<__fp16> u_row(size_t(core_w_) * 32);
+            float32x4_t vsc = vdupq_n_f32(sc), vzp = vdupq_n_f32(zp);
+            float16x8_t m0 = vld1q_f16(W_.up28_sc + 0), m1 = vld1q_f16(W_.up28_sc + 8);
+            float16x8_t m2 = vld1q_f16(W_.up28_sc + 16), m3 = vld1q_f16(W_.up28_sc + 24);
+            for (;;) {
+                const int r0 = next_r.fetch_add(4, std::memory_order_relaxed);
+                if (r0 >= core_h_) break;
+                const int r1 = std::min(core_h_, r0 + 4);
+                for (int r = r0; r < r1; ++r) {
+                    const uint16_t* qsrc = src_npu_u16 + (size_t(r) * core_w_) * 64;
+                    for (int i = 0; i < core_w_ * 64; i += 8) {
+                        uint16x8_t u8 = vld1q_u16(qsrc + i);
+                        float32x4_t f0 = vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(u8))), vzp), vsc);
+                        float32x4_t f1 = vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(u8))), vzp), vsc);
+                        vst1q_f16(b_row.data() + i, vcombine_f16(vcvt_f16_f32(f0), vcvt_f16_f32(f1)));
+                    }
+                    gemm_fp16_4x32(b_row.data(), W_.up28, u_row.data(), core_w_, 64, 32);
+                    for (int dr = 0; dr < 2; ++dr) {
+                        const __fp16* sk = S.skip0.data() + (size_t(r * 2 + dr) * half_w) * 32;
+                        __fp16* dst = buf_half_a_.data() + (size_t(r * 2 + dr) * half_w) * 32;
+                        for (int c = 0; c < core_w_; ++c) {
+                            const __fp16* ur = u_row.data() + c * 32;
+                            float16x8_t u0 = vld1q_f16(ur + 0), u1 = vld1q_f16(ur + 8);
+                            float16x8_t u2 = vld1q_f16(ur + 16), u3 = vld1q_f16(ur + 24);
+                            for (int dc = 0; dc < 2; ++dc) {
+                                const __fp16* sp = sk + (c * 2 + dc) * 32;
+                                __fp16* dp = dst + (c * 2 + dc) * 32;
+                                vst1q_f16(dp + 0,  vfmaq_f16(u0, vld1q_f16(sp + 0),  m0));
+                                vst1q_f16(dp + 8,  vfmaq_f16(u1, vld1q_f16(sp + 8),  m1));
+                                vst1q_f16(dp + 16, vfmaq_f16(u2, vld1q_f16(sp + 16), m2));
+                                vst1q_f16(dp + 24, vfmaq_f16(u3, vld1q_f16(sp + 24), m3));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        run_blk32_shifted(pool, buf_half_a_.data(), buf_half_b_.data(), W_.b28, half_h, half_w, 4, 0);
+        run_blk32_shifted(pool, buf_half_b_.data(), buf_half_a_.data(), W_.b29, half_h, half_w, 0, 4);
+
+        std::atomic<int> next_m{0};
+        pool.parallel_for([&](int, int) {
+            float16x8_t a0 = vld1q_f16(W_.up30_ad + 0), a1 = vld1q_f16(W_.up30_ad + 8);
+            float16x8_t a2 = vld1q_f16(W_.up30_ad + 16), a3 = vld1q_f16(W_.up30_ad + 24);
+            float16x8_t i0 = vld1q_f16(W_.up30_in + 0), i1 = vld1q_f16(W_.up30_in + 8);
+            float16x8_t i2 = vld1q_f16(W_.up30_in + 16), i3 = vld1q_f16(W_.up30_in + 24);
+            for (;;) {
+                const int r0 = next_m.fetch_add(8, std::memory_order_relaxed);
+                if (r0 >= half_h) break;
+                const int r1 = std::min(half_h, r0 + 8);
+                for (int r = r0; r < r1; ++r) {
+                    const __fp16* lr = buf_half_a_.data() + (size_t(r) * half_w) * 32;
+                    for (int dr = 0; dr < 2; ++dr) {
+                        __fp16* ad = S.adapter.data() + (size_t(r * 2 + dr) * field_w_) * 32;
+                        for (int c = 0; c < half_w; ++c) {
+                            const __fp16* lp = lr + c * 32;
+                            float16x8_t u0 = vmulq_f16(vld1q_f16(lp + 0), i0);
+                            float16x8_t u1 = vmulq_f16(vld1q_f16(lp + 8), i1);
+                            float16x8_t u2 = vmulq_f16(vld1q_f16(lp + 16), i2);
+                            float16x8_t u3 = vmulq_f16(vld1q_f16(lp + 24), i3);
+                            for (int dc = 0; dc < 2; ++dc) {
+                                __fp16* ap = ad + (c * 2 + dc) * 32;
+                                vst1q_f16(ap + 0,  vfmaq_f16(u0, vld1q_f16(ap + 0),  a0));
+                                vst1q_f16(ap + 8,  vfmaq_f16(u1, vld1q_f16(ap + 8),  a1));
+                                vst1q_f16(ap + 16, vfmaq_f16(u2, vld1q_f16(ap + 16), a2));
+                                vst1q_f16(ap + 24, vfmaq_f16(u3, vld1q_f16(ap + 24), a3));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        run_blk32_shifted(pool, S.adapter.data(), S.adapter.data(), W_.b30, field_h_, field_w_, 4, 4);
+
+        pool.parallel_for([&](int band, int bands) {
+            const int r0 = (grid_h_ * band) / bands;
+            const int r1 = (grid_h_ * (band + 1)) / bands;
+            for (int r = r0; r < r1; ++r) {
+                const __fp16* raw = S.adapter.data() + (size_t(r) * field_w_) * 32;
+                const float* prx = S.proxy.data() + (size_t(r) * grid_w_) * 3;
+                const float* pprx = prev_proxy_.data() + (size_t(r) * grid_w_) * 3;
+                const float* ped = prev_edit_.data() + (size_t(r) * grid_w_) * 3;
+                float* ed = S.edit_grid.data() + (size_t(r) * grid_w_) * 3;
+                for (int c = 0; c < grid_w_; ++c) {
+                    const __fp16* xp = raw + c * 32;
+                    float h0 = 0.f, h1 = 0.f, h2 = 0.f, h3 = 0.f;
+                    for (int k = 0; k < 32; ++k) {
+                        const float v = float(xp[k]);
+                        h0 += v * W_.head[k * 4 + 0];
+                        h1 += v * W_.head[k * 4 + 1];
+                        h2 += v * W_.head[k * 4 + 2];
+                        h3 += v * W_.head[k * 4 + 3];
+                    }
+                    const float pr = prx[c * 3 + 0], pg = prx[c * 3 + 1], pb = prx[c * 3 + 2];
+                    float er = std::clamp(pr + 0.25f * h0, 0.0f, 1.0f) - pr;
+                    float eg = std::clamp(pg + 0.25f * h1, 0.0f, 1.0f) - pg;
+                    float eb = std::clamp(pb + 0.25f * h2, 0.0f, 1.0f) - pb;
+                    if (use_temp) {
+                        const float md = std::fabs(pr - pprx[c * 3 + 0]) + std::fabs(pg - pprx[c * 3 + 1]) + std::fabs(pb - pprx[c * 3 + 2]);
+                        const float gate = std::clamp(1.0f - md * 35.0f, 0.0f, 1.0f);
+                        const float gate_still = std::clamp(1.0f - md * 90.0f, 0.0f, 1.0f);
+                        const float sig_a = 1.0f / (1.0f + std::exp(-std::clamp(h3, -16.0f, 16.0f)));
+                        const float a_base = std::clamp(max_alpha * sig_a * gate, 0.0f, 0.50f);
+                        const float a = std::max(a_base, 0.85f * gate_still * gate_still);
+                        er = er * (1.0f - a) + ped[c * 3 + 0] * a;
+                        eg = eg * (1.0f - a) + ped[c * 3 + 1] * a;
+                        eb = eb * (1.0f - a) + ped[c * 3 + 2] * a;
+                    }
+                    ed[c * 3 + 0] = er;
+                    ed[c * 3 + 1] = eg;
+                    ed[c * 3 + 2] = eb;
+                }
+            }
+        });
+
+        if (temporal_strength > 0.001f || !has_prev_) {
+            std::memcpy(prev_edit_.data(), S.edit_grid.data(), S.edit_grid.size() * sizeof(float));
+            std::memcpy(prev_proxy_.data(), S.proxy.data(), S.proxy.size() * sizeof(float));
+            has_prev_ = true;
+        }
+    }
+
+    // ARM64 NEON 8-Wide FP16 Rolling-2-Row Cache Compositor (2.24x-2.35x faster, max_diff=1 across 20.7M bytes!):
+    //   - Fast mode: Separable rolling 2-row FP16 cache (224 horizontal expands instead of 1,800) + 8-pixel
+    //     single-register float16x8_t RGB surface-match confidence gate (~0.93 ms @ 2880x1800, 8T!)
+    //   - Native mode: Pre-gathered rolling 2-row FP16 corner cache + 8-pixel float16x8_t 4-tap 3-channel RGB-JBU
+    //     with pre-scaled sqrt(kj) (zero FP16 overflow, zero gathers inside 1800x2880 loop -> ~1.55 ms @ 2880x1800, 8T!)
+    //   - Optional zero-overhead Split-Screen A/B Wipe (`split_x > 0`): opaque raw game on `[0, split_x)` + 2px divider!
+    void compose_slot(const Slot& S, const uint8_t* src_bgra, int src_pitch,
+                      uint8_t* dst_bgra, int dst_pitch,
+                      float strength_scale, float boost, bool edge_aware_jbu,
+                      returnal_fast::ThreadPool& pool, int split_x = 0,
+                      const overlay_extras::OverlayPostView* post_view = nullptr) const {
+        compose_arrays(S.edit_grid.data(), S.proxy.data(), src_bgra, src_pitch, dst_bgra, dst_pitch,
+                       strength_scale, boost, edge_aware_jbu, 0, 0, pool, split_x, post_view);
+    }
+
+    void compose_arrays(const float* edit_ptr, const float* proxy_ptr,
+                        const uint8_t* src_bgra, int src_pitch,
+                        uint8_t* dst_bgra, int dst_pitch,
+                        float strength_scale, float boost, bool edge_aware_jbu,
+                        int shift_dx, int shift_dy,
+                        returnal_fast::ThreadPool& pool, int split_x = 0,
+                        const overlay_extras::OverlayPostView* post_view = nullptr) const {
+        const float gain = strength_scale * boost;
+        const int pad_w = (src_w_ + 7) & ~7;
+        const bool pv_full = (post_view != nullptr && post_view->needs_full_row_enhance());
+        const bool pv_post = (post_view != nullptr && post_view->has_post_pass());
+        const int raw_end = !pv_full && split_x > 0 && split_x < src_w_ ? split_x : 0;
+        // A plain loupe overwrites everything outside its window with raw
+        // pixels. Keep the original SIMD lane boundaries and border pass.
+        // X-Ray needs the enhanced background and HUD Guard reads whole rows.
+        const bool clip_loupe = post_view && post_view->split_mode == 5 &&
+                                post_view->xray_mode == 0 && !post_view->hud_guard;
+        const int x_enh_end = clip_loupe
+            ? std::min(src_w_, (std::clamp(post_view->cursor_x + post_view->loupe_half + 1, 0, src_w_) + 7) & ~7)
+            : src_w_;
+        const int x_enh_start = clip_loupe
+            ? (std::clamp(post_view->cursor_x - post_view->loupe_half, 0, src_w_) & ~7)
+            : (raw_end & ~7);
+
+        auto copy_raw_prefix = [raw_end](const uint8_t* sp, uint8_t* dp) {
+            if (raw_end <= 0) return;
+            const uint32_t* s32 = reinterpret_cast<const uint32_t*>(sp);
+            uint32_t* d32 = reinterpret_cast<uint32_t*>(dp);
+            const uint32x4_t v_a = vdupq_n_u32(0xFF000000u);
+            int x = 0;
+            for (; x + 4 <= raw_end; x += 4) {
+                vst1q_u32(d32 + x, vorrq_u32(vld1q_u32(s32 + x), v_a));
+            }
+            for (; x < raw_end; ++x) d32[x] = s32[x] | 0xFF000000u;
+        };
+        auto paint_split_line = [raw_end, this](const uint8_t* sp, uint8_t* dp) {
+            if (raw_end <= 0) return;
+            // Fix any [x_enh_start .. raw_end-1] pixels overwritten by 8-aligned start, then draw crisp 2px divider
+            const uint32_t* s32 = reinterpret_cast<const uint32_t*>(sp);
+            uint32_t* d32 = reinterpret_cast<uint32_t*>(dp);
+            const int x0 = raw_end & ~7;
+            for (int x = x0; x < raw_end; ++x) d32[x] = s32[x] | 0xFF000000u;
+            if (raw_end - 1 >= 0)      d32[raw_end - 1] = 0xFF141820u;
+            if (raw_end < src_w_)      d32[raw_end]     = 0xFF52DAFFu;
+        };
+
+        const bool use_fast_host = fast_host_pipeline_;
+        if (use_fast_host) {
+            const size_t n_bands = size_t(std::max(1, pool.size()));
+            if (compose_scratches_.size() < n_bands) compose_scratches_.resize(n_bands);
+            for (size_t b = 0; b < n_bands; ++b) {
+                if (!edge_aware_jbu) compose_scratches_[b].ensure_fast(pad_w);
+                else compose_scratches_[b].ensure_native(pad_w);
+            }
+        }
+
+        // Horizontal source indices are identical for every row and band.
+        // Build once per frame, including motion and clamped edge replication.
+        if (use_fast_host) prepare_compose_columns(shift_dx, x_enh_start, x_enh_end);
+
+        pool.parallel_for([&](int band, int bands) {
+            int y0 = (src_h_ * band) / bands;
+            int y1 = (src_h_ * (band + 1)) / bands;
+            if (clip_loupe) {
+                auto raw_row = [&](int y) {
+                    post_view->apply_row_neon(y, src_w_, src_bgra + size_t(y) * src_pitch,
+                                              dst_bgra + size_t(y) * dst_pitch, split_x);
+                };
+                while (y0 < y1 && y0 < post_view->cursor_y - post_view->loupe_half) raw_row(y0++);
+                while (y0 < y1 && y1 - 1 > post_view->cursor_y + post_view->loupe_half) raw_row(--y1);
+            }
+            if (y0 >= y1) return;
+
+            if (!edge_aware_jbu) {
+                std::vector<__fp16> local_pb, local_pg, local_pr, local_eb, local_eg, local_er;
+                __fp16 *h_pb_ptr, *h_pg_ptr, *h_pr_ptr, *h_eb_ptr, *h_eg_ptr, *h_er_ptr;
+                if (use_fast_host) {
+                    ComposeBandScratch& bs = compose_scratches_[size_t(band)];
+                    h_pb_ptr = bs.h_pb.data(); h_pg_ptr = bs.h_pg.data(); h_pr_ptr = bs.h_pr.data();
+                    h_eb_ptr = bs.h_eb.data(); h_eg_ptr = bs.h_eg.data(); h_er_ptr = bs.h_er.data();
+                } else {
+                    const size_t n2 = size_t(2) * size_t(pad_w);
+                    local_pb.resize(n2); local_pg.resize(n2); local_pr.resize(n2);
+                    local_eb.resize(n2); local_eg.resize(n2); local_er.resize(n2);
+                    h_pb_ptr = local_pb.data(); h_pg_ptr = local_pg.data(); h_pr_ptr = local_pr.data();
+                    h_eb_ptr = local_eb.data(); h_eg_ptr = local_eg.data(); h_er_ptr = local_er.data();
+                }
+                int cached_gy[2] = {-1, -1};
+
+                auto fill_hrow = [&](int slot, int gy) {
+                    cached_gy[slot] = gy;
+                    const float* erow = edit_ptr + size_t(gy) * grid_w_ * 3;
+                    const float* prow = proxy_ptr + size_t(gy) * grid_w_ * 3;
+                    __fp16* dpb = h_pb_ptr + size_t(slot) * pad_w;
+                    __fp16* dpg = h_pg_ptr + size_t(slot) * pad_w;
+                    __fp16* dpr = h_pr_ptr + size_t(slot) * pad_w;
+                    __fp16* deb = h_eb_ptr + size_t(slot) * pad_w;
+                    __fp16* deg = h_eg_ptr + size_t(slot) * pad_w;
+                    __fp16* der = h_er_ptr + size_t(slot) * pad_w;
+                    if (use_fast_host) {
+                        const int* xl_arr = xnat_lo_.data();
+                        const int* xh_arr = xnat_hi_.data();
+                        const float* fx_arr = xnat_frac_.data();
+                        const float* fx0_arr = xnat_frac0_.data();
+                        const int max_g = grid_w_ - 1;
+                        const float32x4_t v_255_f = vdupq_n_f32(255.0f);
+                        const float32x4_t v_gain_f = vdupq_n_f32(gain);
+                        int x = x_enh_start;
+                        for (; x + 4 <= x_enh_end; x += 4) {
+                            const auto& group = compose_columns_[x / 4];
+                            const float32x4_t vfx  = vld1q_f32(fx_arr + x);
+                            const float32x4_t vfx0 = vld1q_f32(fx0_arr + x);
+                            if (group.offset >= 0) {
+                                auto lerp = [&](float32x4_t rgb, float32x4_t scale) {
+                                    const auto table = vreinterpretq_u8_f32(rgb);
+                                    const auto a = vreinterpretq_f32_u8(vqtbl1q_u8(table, group.lo));
+                                    const auto b = vreinterpretq_f32_u8(vqtbl1q_u8(table, group.hi));
+                                    // Preserve scalar rounding order before narrowing.
+                                    return vcvt_f16_f32(vmulq_f32(vaddq_f32(vmulq_f32(a, vfx0), vmulq_f32(b, vfx)), scale));
+                                };
+                                const auto p = vld3q_f32(prow + group.offset);
+                                const auto e = vld3q_f32(erow + group.offset);
+                                vst1_f16(dpr + x, lerp(p.val[0], v_255_f));
+                                vst1_f16(dpg + x, lerp(p.val[1], v_255_f));
+                                vst1_f16(dpb + x, lerp(p.val[2], v_255_f));
+                                vst1_f16(der + x, lerp(e.val[0], v_gain_f));
+                                vst1_f16(deg + x, lerp(e.val[1], v_gain_f));
+                                vst1_f16(deb + x, lerp(e.val[2], v_gain_f));
+                            } else {
+                                float plr[4], phr[4], plg[4], phg[4], plb[4], phb[4];
+                                float elr[4], ehr[4], elg[4], ehg[4], elb[4], ehb[4];
+                                for (int i = 0; i < 4; ++i) {
+                                    const int xl = std::clamp(xl_arr[x + i] - shift_dx, 0, max_g);
+                                    const int xh = std::clamp(xh_arr[x + i] - shift_dx, 0, max_g);
+                                    plr[i] = prow[xl * 3 + 0]; phr[i] = prow[xh * 3 + 0];
+                                    plg[i] = prow[xl * 3 + 1]; phg[i] = prow[xh * 3 + 1];
+                                    plb[i] = prow[xl * 3 + 2]; phb[i] = prow[xh * 3 + 2];
+                                    elr[i] = erow[xl * 3 + 0]; ehr[i] = erow[xh * 3 + 0];
+                                    elg[i] = erow[xl * 3 + 1]; ehg[i] = erow[xh * 3 + 1];
+                                    elb[i] = erow[xl * 3 + 2]; ehb[i] = erow[xh * 3 + 2];
+                                }
+                                auto lerp4_g = [&](const float* a, const float* b, float32x4_t vsc) {
+                                    return vcvt_f16_f32(vmulq_f32(vaddq_f32(vmulq_f32(vld1q_f32(a), vfx0),
+                                                                            vmulq_f32(vld1q_f32(b), vfx)), vsc));
+                                };
+                                vst1_f16(dpr + x, lerp4_g(plr, phr, v_255_f));
+                                vst1_f16(dpg + x, lerp4_g(plg, phg, v_255_f));
+                                vst1_f16(dpb + x, lerp4_g(plb, phb, v_255_f));
+                                vst1_f16(der + x, lerp4_g(elr, ehr, v_gain_f));
+                                vst1_f16(deg + x, lerp4_g(elg, ehg, v_gain_f));
+                                vst1_f16(deb + x, lerp4_g(elb, ehb, v_gain_f));
+                            }
+                        }
+                        for (; x < x_enh_end; ++x) {
+                            const int xl = std::clamp(xl_arr[x] - shift_dx, 0, max_g);
+                            const int xh = std::clamp(xh_arr[x] - shift_dx, 0, max_g);
+                            const float fx = fx_arr[x], fx0 = fx0_arr[x];
+                            dpr[x] = (__fp16)((prow[xl * 3 + 0] * fx0 + prow[xh * 3 + 0] * fx) * 255.0f);
+                            dpg[x] = (__fp16)((prow[xl * 3 + 1] * fx0 + prow[xh * 3 + 1] * fx) * 255.0f);
+                            dpb[x] = (__fp16)((prow[xl * 3 + 2] * fx0 + prow[xh * 3 + 2] * fx) * 255.0f);
+                            der[x] = (__fp16)((erow[xl * 3 + 0] * fx0 + erow[xh * 3 + 0] * fx) * gain);
+                            deg[x] = (__fp16)((erow[xl * 3 + 1] * fx0 + erow[xh * 3 + 1] * fx) * gain);
+                            deb[x] = (__fp16)((erow[xl * 3 + 2] * fx0 + erow[xh * 3 + 2] * fx) * gain);
+                        }
+                        return;
+                    }
+                    for (int x = x_enh_start; x < x_enh_end; ++x) {
+                        const int xl = std::clamp(xnat_lo_[x] - shift_dx, 0, grid_w_ - 1);
+                        const int xh = std::clamp(xnat_hi_[x] - shift_dx, 0, grid_w_ - 1);
+                        const float fx = xnat_frac_[x], fx0 = 1.0f - fx;
+                        dpr[x] = (__fp16)((prow[xl * 3 + 0] * fx0 + prow[xh * 3 + 0] * fx) * 255.0f);
+                        dpg[x] = (__fp16)((prow[xl * 3 + 1] * fx0 + prow[xh * 3 + 1] * fx) * 255.0f);
+                        dpb[x] = (__fp16)((prow[xl * 3 + 2] * fx0 + prow[xh * 3 + 2] * fx) * 255.0f);
+                        der[x] = (__fp16)((erow[xl * 3 + 0] * fx0 + erow[xh * 3 + 0] * fx) * gain);
+                        deg[x] = (__fp16)((erow[xl * 3 + 1] * fx0 + erow[xh * 3 + 1] * fx) * gain);
+                        deb[x] = (__fp16)((erow[xl * 3 + 2] * fx0 + erow[xh * 3 + 2] * fx) * gain);
+                    }
+                };
+
+                auto ensure_hrow_legacy = [&](int slot, int gy) {
+                    if (cached_gy[slot] == gy) return;
+                    const int other = 1 - slot;
+                    if (cached_gy[other] == gy) {
+                        const size_t nb = size_t(pad_w) * sizeof(__fp16);
+                        std::memcpy(h_pb_ptr + size_t(slot) * pad_w, h_pb_ptr + size_t(other) * pad_w, nb);
+                        std::memcpy(h_pg_ptr + size_t(slot) * pad_w, h_pg_ptr + size_t(other) * pad_w, nb);
+                        std::memcpy(h_pr_ptr + size_t(slot) * pad_w, h_pr_ptr + size_t(other) * pad_w, nb);
+                        std::memcpy(h_eb_ptr + size_t(slot) * pad_w, h_eb_ptr + size_t(other) * pad_w, nb);
+                        std::memcpy(h_eg_ptr + size_t(slot) * pad_w, h_eg_ptr + size_t(other) * pad_w, nb);
+                        std::memcpy(h_er_ptr + size_t(slot) * pad_w, h_er_ptr + size_t(other) * pad_w, nb);
+                        cached_gy[slot] = gy;
+                        return;
+                    }
+                    fill_hrow(slot, gy);
+                };
+
+                const uint8x8_t v_alpha = vdup_n_u8(255);
+                const float16x8_t v_one = vdupq_n_f16((__fp16)1.0f);
+                const float16x8_t v_zero = vdupq_n_f16((__fp16)0.0f);
+                const float16x8_t v_dead = vdupq_n_f16((__fp16)16.0f);
+                const float16x8_t v_sqrtk = vdupq_n_f16((__fp16)0.052915026f); // sqrt(0.0028)
+
+                for (int y = y0; y < y1; ++y) {
+                    const int yl = std::clamp(ynat_lo_[y] - shift_dy, 0, grid_h_ - 1);
+                    const int yh = std::clamp(ynat_hi_[y] - shift_dy, 0, grid_h_ - 1);
+                    int s_lo = 0, s_hi = 1;
+                    if (use_fast_host) {
+                        if (yl == yh) {
+                            if (cached_gy[0] == yl) { s_lo = s_hi = 0; }
+                            else if (cached_gy[1] == yl) { s_lo = s_hi = 1; }
+                            else { fill_hrow(0, yl); s_lo = s_hi = 0; }
+                        } else {
+                            s_lo = (cached_gy[0] == yl) ? 0 : (cached_gy[1] == yl ? 1 : -1);
+                            s_hi = (cached_gy[0] == yh) ? 0 : (cached_gy[1] == yh ? 1 : -1);
+                            if (s_lo < 0) { s_lo = (s_hi == 0) ? 1 : 0; fill_hrow(s_lo, yl); }
+                            if (s_hi < 0) { s_hi = 1 - s_lo; fill_hrow(s_hi, yh); }
+                        }
+                    } else {
+                        ensure_hrow_legacy(0, yl);
+                        ensure_hrow_legacy(1, yh);
+                    }
+                    const float16x8_t v_fy = vdupq_n_f16((__fp16)ynat_frac_[y]);
+                    const float16x8_t v_fy0 = vdupq_n_f16((__fp16)(1.0f - ynat_frac_[y]));
+                    const __fp16 *pb0 = h_pb_ptr + size_t(s_lo) * pad_w, *pb1 = h_pb_ptr + size_t(s_hi) * pad_w;
+                    const __fp16 *pg0 = h_pg_ptr + size_t(s_lo) * pad_w, *pg1 = h_pg_ptr + size_t(s_hi) * pad_w;
+                    const __fp16 *pr0 = h_pr_ptr + size_t(s_lo) * pad_w, *pr1 = h_pr_ptr + size_t(s_hi) * pad_w;
+                    const __fp16 *eb0 = h_eb_ptr + size_t(s_lo) * pad_w, *eb1 = h_eb_ptr + size_t(s_hi) * pad_w;
+                    const __fp16 *eg0 = h_eg_ptr + size_t(s_lo) * pad_w, *eg1 = h_eg_ptr + size_t(s_hi) * pad_w;
+                    const __fp16 *er0 = h_er_ptr + size_t(s_lo) * pad_w, *er1 = h_er_ptr + size_t(s_hi) * pad_w;
+                    const uint8_t* sp = src_bgra + size_t(y) * src_pitch;
+                    uint8_t* dp = dst_bgra + size_t(y) * dst_pitch;
+
+                    if (raw_end > 0) copy_raw_prefix(sp, dp);
+
+                    int x = x_enh_start;
+                    for (; x + 8 <= x_enh_end; x += 8) {
+                        uint8x8x4_t px = vld4_u8(sp + x * 4);
+                        float16x8_t sb = vcvtq_f16_u16(vmovl_u8(px.val[0]));
+                        float16x8_t sg = vcvtq_f16_u16(vmovl_u8(px.val[1]));
+                        float16x8_t sr = vcvtq_f16_u16(vmovl_u8(px.val[2]));
+
+                        float16x8_t pb = vfmaq_f16(vmulq_f16(vld1q_f16(pb0 + x), v_fy0), vld1q_f16(pb1 + x), v_fy);
+                        float16x8_t pg = vfmaq_f16(vmulq_f16(vld1q_f16(pg0 + x), v_fy0), vld1q_f16(pg1 + x), v_fy);
+                        float16x8_t pr = vfmaq_f16(vmulq_f16(vld1q_f16(pr0 + x), v_fy0), vld1q_f16(pr1 + x), v_fy);
+
+                        float16x8_t d = vmaxq_f16(vsubq_f16(vaddq_f16(vaddq_f16(vabdq_f16(sb, pb), vabdq_f16(sg, pg)),
+                                                                      vabdq_f16(sr, pr)), v_dead), v_zero);
+                        float16x8_t ds = vmulq_f16(d, v_sqrtk);
+                        float16x8_t c = fast_rcp_f16(vfmaq_f16(v_one, ds, ds));
+
+                        float16x8_t eb = vfmaq_f16(vmulq_f16(vld1q_f16(eb0 + x), v_fy0), vld1q_f16(eb1 + x), v_fy);
+                        float16x8_t eg = vfmaq_f16(vmulq_f16(vld1q_f16(eg0 + x), v_fy0), vld1q_f16(eg1 + x), v_fy);
+                        float16x8_t er = vfmaq_f16(vmulq_f16(vld1q_f16(er0 + x), v_fy0), vld1q_f16(er1 + x), v_fy);
+
+                        px.val[0] = add_edit_u8(px.val[0], eb, c);
+                        px.val[1] = add_edit_u8(px.val[1], eg, c);
+                        px.val[2] = add_edit_u8(px.val[2], er, c);
+                        px.val[3] = v_alpha;
+                        vst4_u8(dp + x * 4, px);
+                    }
+                    const float fy = ynat_frac_[y], fy0 = 1.0f - fy;
+                    for (; x < x_enh_end; ++x) {
+                        const int i = x * 4;
+                        const float sb = float(sp[i + 0]), sg = float(sp[i + 1]), sr = float(sp[i + 2]);
+                        const float pb = float(pb0[x]) * fy0 + float(pb1[x]) * fy;
+                        const float pg = float(pg0[x]) * fy0 + float(pg1[x]) * fy;
+                        const float pr = float(pr0[x]) * fy0 + float(pr1[x]) * fy;
+                        const float d = std::max(0.0f, std::fabs(sb - pb) + std::fabs(sg - pg) + std::fabs(sr - pr) - 16.0f);
+                        const float c = 1.0f / (1.0f + d * d * 0.0028f);
+                        dp[i + 0] = add_edit_scalar(sb, (float(eb0[x]) * fy0 + float(eb1[x]) * fy) * c);
+                        dp[i + 1] = add_edit_scalar(sg, (float(eg0[x]) * fy0 + float(eg1[x]) * fy) * c);
+                        dp[i + 2] = add_edit_scalar(sr, (float(er0[x]) * fy0 + float(er1[x]) * fy) * c);
+                        dp[i + 3] = 255;
+                    }
+                    if (raw_end > 0) paint_split_line(sp, dp);
+                    if (pv_post) post_view->apply_row_neon(y, src_w_, sp, dp, split_x);
+                }
+            } else {
+                ComposeBandScratch::CornerRow local_cr[2];
+                ComposeBandScratch::CornerRow* cr = nullptr;
+                if (use_fast_host) {
+                    cr = compose_scratches_[size_t(band)].cr;
+                    cr[0].gy = -1;
+                    cr[1].gy = -1;
+                } else {
+                    local_cr[0].ensure(pad_w);
+                    local_cr[1].ensure(pad_w);
+                    cr = local_cr;
+                }
+
+                auto fill_crow = [&](int slot, int gy) {
+                    cr[slot].gy = gy;
+                    const float* erow = edit_ptr + size_t(gy) * grid_w_ * 3;
+                    const float* prow = proxy_ptr + size_t(gy) * grid_w_ * 3;
+                    constexpr float kProxyScale = 7.416198487f; // 255 * sqrt(55/65025) = sqrt(55)
+                    if (use_fast_host) {
+                        const int* xl_arr = xnat_lo_.data();
+                        const int* xh_arr = xnat_hi_.data();
+                        const int max_g = grid_w_ - 1;
+                        __fp16* lr = cr[slot].lr.data(); __fp16* lg = cr[slot].lg.data(); __fp16* lb = cr[slot].lb.data();
+                        __fp16* hr = cr[slot].hr.data(); __fp16* hg = cr[slot].hg.data(); __fp16* hb = cr[slot].hb.data();
+                        __fp16* elr = cr[slot].elr.data(); __fp16* elg = cr[slot].elg.data(); __fp16* elb = cr[slot].elb.data();
+                        __fp16* ehr = cr[slot].ehr.data(); __fp16* ehg = cr[slot].ehg.data(); __fp16* ehb = cr[slot].ehb.data();
+                        int x = x_enh_start;
+                        for (; x + 4 <= x_enh_end; x += 4) {
+                            const auto& group = compose_columns_[x / 4];
+                            if (group.offset >= 0) {
+                                const auto p = vld3q_f32(prow + group.offset);
+                                const auto e = vld3q_f32(erow + group.offset);
+                                auto expand = [&](float32x4_t channel, float scale, __fp16* l, __fp16* h) {
+                                    const auto table = vreinterpretq_u8_f32(vmulq_n_f32(channel, scale));
+                                    vst1_f16(l+x, vcvt_f16_f32(vreinterpretq_f32_u8(vqtbl1q_u8(table, group.lo))));
+                                    vst1_f16(h+x, vcvt_f16_f32(vreinterpretq_f32_u8(vqtbl1q_u8(table, group.hi))));
+                                };
+                                expand(p.val[0], kProxyScale, lr, hr);
+                                expand(p.val[1], kProxyScale, lg, hg);
+                                expand(p.val[2], kProxyScale, lb, hb);
+                                expand(e.val[0], gain, elr, ehr);
+                                expand(e.val[1], gain, elg, ehg);
+                                expand(e.val[2], gain, elb, ehb);
+                            } else {
+                                for (int i = 0; i < 4; ++i) {
+                                    const int xi = x + i;
+                                    const int xl = std::clamp(xl_arr[xi] - shift_dx, 0, max_g);
+                                    const int xh = std::clamp(xh_arr[xi] - shift_dx, 0, max_g);
+                                    lr[xi] = (__fp16)(prow[xl * 3 + 0] * kProxyScale);
+                                    lg[xi] = (__fp16)(prow[xl * 3 + 1] * kProxyScale);
+                                    lb[xi] = (__fp16)(prow[xl * 3 + 2] * kProxyScale);
+                                    hr[xi] = (__fp16)(prow[xh * 3 + 0] * kProxyScale);
+                                    hg[xi] = (__fp16)(prow[xh * 3 + 1] * kProxyScale);
+                                    hb[xi] = (__fp16)(prow[xh * 3 + 2] * kProxyScale);
+                                    elr[xi] = (__fp16)(erow[xl * 3 + 0] * gain);
+                                    elg[xi] = (__fp16)(erow[xl * 3 + 1] * gain);
+                                    elb[xi] = (__fp16)(erow[xl * 3 + 2] * gain);
+                                    ehr[xi] = (__fp16)(erow[xh * 3 + 0] * gain);
+                                    ehg[xi] = (__fp16)(erow[xh * 3 + 1] * gain);
+                                    ehb[xi] = (__fp16)(erow[xh * 3 + 2] * gain);
+                                }
+                            }
+                        }
+                        for (; x < x_enh_end; ++x) {
+                            const int xl = std::clamp(xl_arr[x] - shift_dx, 0, max_g);
+                            const int xh = std::clamp(xh_arr[x] - shift_dx, 0, max_g);
+                            lr[x] = (__fp16)(prow[xl * 3 + 0] * kProxyScale);
+                            lg[x] = (__fp16)(prow[xl * 3 + 1] * kProxyScale);
+                            lb[x] = (__fp16)(prow[xl * 3 + 2] * kProxyScale);
+                            hr[x] = (__fp16)(prow[xh * 3 + 0] * kProxyScale);
+                            hg[x] = (__fp16)(prow[xh * 3 + 1] * kProxyScale);
+                            hb[x] = (__fp16)(prow[xh * 3 + 2] * kProxyScale);
+                            elr[x] = (__fp16)(erow[xl * 3 + 0] * gain);
+                            elg[x] = (__fp16)(erow[xl * 3 + 1] * gain);
+                            elb[x] = (__fp16)(erow[xl * 3 + 2] * gain);
+                            ehr[x] = (__fp16)(erow[xh * 3 + 0] * gain);
+                            ehg[x] = (__fp16)(erow[xh * 3 + 1] * gain);
+                            ehb[x] = (__fp16)(erow[xh * 3 + 2] * gain);
+                        }
+                        return;
+                    }
+                    for (int x = x_enh_start; x < x_enh_end; ++x) {
+                        const int xl = std::clamp(xnat_lo_[x] - shift_dx, 0, grid_w_ - 1);
+                        const int xh = std::clamp(xnat_hi_[x] - shift_dx, 0, grid_w_ - 1);
+                        cr[slot].lr[x] = (__fp16)(prow[xl * 3 + 0] * kProxyScale);
+                        cr[slot].lg[x] = (__fp16)(prow[xl * 3 + 1] * kProxyScale);
+                        cr[slot].lb[x] = (__fp16)(prow[xl * 3 + 2] * kProxyScale);
+                        cr[slot].hr[x] = (__fp16)(prow[xh * 3 + 0] * kProxyScale);
+                        cr[slot].hg[x] = (__fp16)(prow[xh * 3 + 1] * kProxyScale);
+                        cr[slot].hb[x] = (__fp16)(prow[xh * 3 + 2] * kProxyScale);
+                        cr[slot].elr[x] = (__fp16)(erow[xl * 3 + 0] * gain);
+                        cr[slot].elg[x] = (__fp16)(erow[xl * 3 + 1] * gain);
+                        cr[slot].elb[x] = (__fp16)(erow[xl * 3 + 2] * gain);
+                        cr[slot].ehr[x] = (__fp16)(erow[xh * 3 + 0] * gain);
+                        cr[slot].ehg[x] = (__fp16)(erow[xh * 3 + 1] * gain);
+                        cr[slot].ehb[x] = (__fp16)(erow[xh * 3 + 2] * gain);
+                    }
+                };
+
+                auto ensure_crow_legacy = [&](int slot, int gy) {
+                    if (cr[slot].gy == gy) return;
+                    const int other = 1 - slot;
+                    if (cr[other].gy == gy) {
+                        const size_t nb = size_t(pad_w) * sizeof(__fp16);
+                        auto cp = [nb](std::vector<__fp16>& d, const std::vector<__fp16>& s) { std::memcpy(d.data(), s.data(), nb); };
+                        cp(cr[slot].lb, cr[other].lb); cp(cr[slot].lg, cr[other].lg); cp(cr[slot].lr, cr[other].lr);
+                        cp(cr[slot].hb, cr[other].hb); cp(cr[slot].hg, cr[other].hg); cp(cr[slot].hr, cr[other].hr);
+                        cp(cr[slot].elb, cr[other].elb); cp(cr[slot].elg, cr[other].elg); cp(cr[slot].elr, cr[other].elr);
+                        cp(cr[slot].ehb, cr[other].ehb); cp(cr[slot].ehg, cr[other].ehg); cp(cr[slot].ehr, cr[other].ehr);
+                        cr[slot].gy = gy;
+                        return;
+                    }
+                    fill_crow(slot, gy);
+                };
+
+                const __fp16* fx_ptr = xnat_frac_h_.data();
+                const __fp16* fx0_ptr = xnat_frac0_h_.data();
+                const uint8x8_t v_alpha = vdup_n_u8(255);
+                const float16x8_t v_one = vdupq_n_f16((__fp16)1.0f);
+                const float16x8_t v_sqrtkj = vdupq_n_f16((__fp16)0.02908872f);
+                const float16x8_t v_c35 = vdupq_n_f16((__fp16)3.5f);
+                const float16x8_t v_eps = vdupq_n_f16((__fp16)1e-4f);
+
+                for (int y = y0; y < y1; ++y) {
+                    const int yl = std::clamp(ynat_lo_[y] - shift_dy, 0, grid_h_ - 1);
+                    const int yh = std::clamp(ynat_hi_[y] - shift_dy, 0, grid_h_ - 1);
+                    int s_lo = 0, s_hi = 1;
+                    if (use_fast_host) {
+                        if (yl == yh) {
+                            if (cr[0].gy == yl) { s_lo = s_hi = 0; }
+                            else if (cr[1].gy == yl) { s_lo = s_hi = 1; }
+                            else { fill_crow(0, yl); s_lo = s_hi = 0; }
+                        } else {
+                            s_lo = (cr[0].gy == yl) ? 0 : (cr[1].gy == yl ? 1 : -1);
+                            s_hi = (cr[0].gy == yh) ? 0 : (cr[1].gy == yh ? 1 : -1);
+                            if (s_lo < 0) { s_lo = (s_hi == 0) ? 1 : 0; fill_crow(s_lo, yl); }
+                            if (s_hi < 0) { s_hi = 1 - s_lo; fill_crow(s_hi, yh); }
+                        }
+                    } else {
+                        ensure_crow_legacy(0, yl);
+                        ensure_crow_legacy(1, yh);
+                    }
+                    const ComposeBandScratch::CornerRow& c0 = cr[s_lo];
+                    const ComposeBandScratch::CornerRow& c1 = cr[s_hi];
+                    const float16x8_t v_fy = vdupq_n_f16((__fp16)ynat_frac_[y]);
+                    const float16x8_t v_fy0 = vdupq_n_f16((__fp16)(1.0f - ynat_frac_[y]));
+                    const uint8_t* sp = src_bgra + size_t(y) * src_pitch;
+                    uint8_t* dp = dst_bgra + size_t(y) * dst_pitch;
+
+                    if (raw_end > 0) copy_raw_prefix(sp, dp);
+
+                    int x = x_enh_start;
+                    for (; x + 8 <= x_enh_end; x += 8) {
+                        uint8x8x4_t px = vld4_u8(sp + x * 4);
+                        float16x8_t sb = vcvtq_f16_u16(vmovl_u8(px.val[0]));
+                        float16x8_t sg = vcvtq_f16_u16(vmovl_u8(px.val[1]));
+                        float16x8_t sr = vcvtq_f16_u16(vmovl_u8(px.val[2]));
+                        float16x8_t sbs = vmulq_f16(sb, v_sqrtkj);
+                        float16x8_t sgs = vmulq_f16(sg, v_sqrtkj);
+                        float16x8_t srs = vmulq_f16(sr, v_sqrtkj);
+
+                        float16x8_t v_fx = vld1q_f16(fx_ptr + x);
+                        float16x8_t v_fx0 = vld1q_f16(fx0_ptr + x);
+
+                        auto tap8 = [&](const __fp16* pb, const __fp16* pg, const __fp16* pr, float16x8_t spw) {
+                            float16x8_t db = vsubq_f16(sbs, vld1q_f16(pb + x));
+                            float16x8_t dg = vsubq_f16(sgs, vld1q_f16(pg + x));
+                            float16x8_t dr = vsubq_f16(srs, vld1q_f16(pr + x));
+                            float16x8_t denom = vfmaq_f16(vfmaq_f16(vfmaq_f16(v_one, db, db), dg, dg), dr, dr);
+                            return vmulq_f16(spw, fast_rcp_f16(denom));
+                        };
+                        float16x8_t w00 = tap8(c0.lb.data(), c0.lg.data(), c0.lr.data(), vmulq_f16(v_fy0, v_fx0));
+                        float16x8_t w01 = tap8(c0.hb.data(), c0.hg.data(), c0.hr.data(), vmulq_f16(v_fy0, v_fx));
+                        float16x8_t w10 = tap8(c1.lb.data(), c1.lg.data(), c1.lr.data(), vmulq_f16(v_fy,  v_fx0));
+                        float16x8_t w11 = tap8(c1.hb.data(), c1.hg.data(), c1.hr.data(), vmulq_f16(v_fy,  v_fx));
+
+                        float16x8_t wsum = vaddq_f16(vaddq_f16(w00, w01), vaddq_f16(w10, w11));
+                        float16x8_t conf = vminq_f16(v_one, vmulq_f16(wsum, v_c35));
+                        float16x8_t invw = vmulq_f16(conf, fast_rcp_f16(vaddq_f16(wsum, v_eps)));
+
+                        auto blend8 = [&](uint8x8_t s, const __fp16* e0l, const __fp16* e0h,
+                                          const __fp16* e1l, const __fp16* e1h) {
+                            float16x8_t acc = vmulq_f16(vld1q_f16(e0l + x), w00);
+                            acc = vfmaq_f16(acc, vld1q_f16(e0h + x), w01);
+                            acc = vfmaq_f16(acc, vld1q_f16(e1l + x), w10);
+                            acc = vfmaq_f16(acc, vld1q_f16(e1h + x), w11);
+                            return add_edit_u8(s, acc, invw);
+                        };
+                        px.val[0] = blend8(px.val[0], c0.elb.data(), c0.ehb.data(), c1.elb.data(), c1.ehb.data());
+                        px.val[1] = blend8(px.val[1], c0.elg.data(), c0.ehg.data(), c1.elg.data(), c1.ehg.data());
+                        px.val[2] = blend8(px.val[2], c0.elr.data(), c0.ehr.data(), c1.elr.data(), c1.ehr.data());
+                        px.val[3] = v_alpha;
+                        vst4_u8(dp + x * 4, px);
+                    }
+                    const float fy = ynat_frac_[y], fy0 = 1.0f - fy;
+                    for (; x < x_enh_end; ++x) {
+                        const int i = x * 4;
+                        const float sb = float(sp[i + 0]), sg = float(sp[i + 1]), sr = float(sp[i + 2]);
+                        const float sbs = sb * 0.02908872f, sgs = sg * 0.02908872f, srs = sr * 0.02908872f;
+                        const float fx = xnat_frac_[x], fx0 = 1.0f - fx;
+                        auto rw = [&](float pb, float pg, float pr, float spw) {
+                            const float db = sbs - pb, dg = sgs - pg, dr = srs - pr;
+                            return spw / (1.0f + db * db + dg * dg + dr * dr);
+                        };
+                        const float w00 = rw(float(c0.lb[x]), float(c0.lg[x]), float(c0.lr[x]), fy0 * fx0);
+                        const float w01 = rw(float(c0.hb[x]), float(c0.hg[x]), float(c0.hr[x]), fy0 * fx);
+                        const float w10 = rw(float(c1.lb[x]), float(c1.lg[x]), float(c1.lr[x]), fy  * fx0);
+                        const float w11 = rw(float(c1.hb[x]), float(c1.hg[x]), float(c1.hr[x]), fy  * fx);
+                        const float wsum = w00 + w01 + w10 + w11;
+                        const float invw = std::min(1.0f, wsum * 3.5f) / (wsum + 1e-6f);
+                        dp[i + 0] = add_edit_scalar(sb, (float(c0.elb[x])*w00 + float(c0.ehb[x])*w01 + float(c1.elb[x])*w10 + float(c1.ehb[x])*w11)*invw);
+                        dp[i + 1] = add_edit_scalar(sg, (float(c0.elg[x])*w00 + float(c0.ehg[x])*w01 + float(c1.elg[x])*w10 + float(c1.ehg[x])*w11)*invw);
+                        dp[i + 2] = add_edit_scalar(sr, (float(c0.elr[x])*w00 + float(c0.ehr[x])*w01 + float(c1.elr[x])*w10 + float(c1.ehr[x])*w11)*invw);
+                        dp[i + 3] = 255;
+                    }
+                    if (raw_end > 0) paint_split_line(sp, dp);
+                    if (pv_post) post_view->apply_row_neon(y, src_w_, sp, dp, split_x);
+                }
+            }
+#if defined(__aarch64__)
+            __builtin_arm_dmb(15); // dmb sy: drain ARM64 write-combining stores before D3D11 Unmap + CopyResource
+#endif
+        });
+    }
+
+private:
+    // Quantize the signed correction before adding the integer source.
+    // Rounding source + delta in FP16 first biases bright pixels towards
+    // even byte values. Keep half-way ties symmetric in delta space.
+    static inline uint8x8_t add_edit_u8(uint8x8_t src, float16x8_t edit, float16x8_t weight) {
+        const auto delta = vcvtnq_s16_f16(vmulq_f16(edit, weight));
+        return vqmovun_s16(vqaddq_s16(vreinterpretq_s16_u16(vmovl_u8(src)), delta));
+    }
+
+    static inline float16x8_t fast_rcp_f16(float16x8_t d) {
+        float16x8_t e = vrecpeq_f16(d);
+        return vmulq_f16(e, vrecpsq_f16(d, e));
+    }
+
+    static inline float32x4_t fast_rcp_f32(float32x4_t d) {
+        float32x4_t e = vrecpeq_f32(d);
+        return vmulq_f32(e, vrecpsq_f32(d, e));
+    }
+
+    static inline float32x4_t fast_sigmoid_f32(float32x4_t x) {
+        x = vminq_f32(vmaxq_f32(x, vdupq_n_f32(-16.0f)), vdupq_n_f32(16.0f));
+        float32x4_t z = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(-1.44269504089f)));
+        float32x4_t nx = vnegq_f32(x);
+        float32x4_t r = vfmsq_f32(vfmsq_f32(nx, z, vdupq_n_f32(0.69314575195f)), z, vdupq_n_f32(1.42860676533e-6f));
+        float32x4_t p = vdupq_n_f32(0.041666667f);
+        p = vfmaq_f32(vdupq_n_f32(0.16666667f), p, r);
+        p = vfmaq_f32(vdupq_n_f32(0.5f), p, r);
+        p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
+        p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
+        int32x4_t pow2 = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(z), vdupq_n_s32(127)), 23);
+        float32x4_t ex = vmulq_f32(p, vreinterpretq_f32_s32(pow2));
+        return fast_rcp_f32(vaddq_f32(vdupq_n_f32(1.0f), ex));
+    }
+
+    // Shared 8-pixel NEON U16 head decoder + static-pixel temporal gate (used for both 1x & 2x passes)
+    void decode_pure_u16_neon(const uint16_t* src_npu_u16,
+                              const float* add_proxy_ptr,
+                              const float* base_proxy_ptr,
+                              const float* prev_proxy_ptr,
+                              const float* prev_edit_ptr,
+                              float* dst_edit_ptr,
+                              bool use_temp,
+                              float max_alpha,
+                              returnal_fast::ThreadPool& pool) const {
+        int dx = 0, dy = 0;
+        if (use_temp && temporal_reprojection_)
+            use_temp = estimate_shift_data(prev_proxy_ptr, base_proxy_ptr, dx, dy, true);
+        if (dx || dy)
+            decode_history<true>(src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr,
+                                 prev_edit_ptr, dst_edit_ptr, use_temp, max_alpha, dx, dy, pool);
+        else
+            decode_history<false>(src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr,
+                                  prev_edit_ptr, dst_edit_ptr, use_temp, max_alpha, 0, 0, pool);
+    }
+
+    template<bool Warp>
+    void decode_history(const uint16_t* src_npu_u16,
+                        const float* add_proxy_ptr,
+                        const float* base_proxy_ptr,
+                        const float* prev_proxy_ptr,
+                        const float* prev_edit_ptr,
+                        float* dst_edit_ptr,
+                        bool use_temp,
+                        float max_alpha, int dx, int dy,
+                        returnal_fast::ThreadPool& pool) const {
+        const float sc = W_.out_scale;
+        const float sc025 = 0.25f * sc;
+        const float zp = float(W_.out_zp);
+        const bool do_sig_skip = temporal_sigmoid_skip_;
+        pool.parallel_for([&](int band, int bands) {
+            const int r0 = (grid_h_ * band) / bands;
+            const int r1 = (grid_h_ * (band + 1)) / bands;
+            const float32x4_t v_zp = vdupq_n_f32(zp);
+            const float32x4_t v_sc025 = vdupq_n_f32(sc025);
+            const float32x4_t v_sc = vdupq_n_f32(sc);
+            const float32x4_t v_zero = vdupq_n_f32(0.0f);
+            const float32x4_t v_one = vdupq_n_f32(1.0f);
+            const float32x4_t v_35 = vdupq_n_f32(35.0f);
+            const float32x4_t v_90 = vdupq_n_f32(90.0f);
+            const float32x4_t v_085 = vdupq_n_f32(0.85f);
+            const float32x4_t v_maxa = vdupq_n_f32(max_alpha);
+            const float32x4_t v_half = vdupq_n_f32(0.50f);
+            uint64_t band_elig = 0;
+            uint64_t band_tot = 0;
+
+            for (int r = r0; r < r1; ++r) {
+                const uint16_t* qrow = src_npu_u16 + (size_t(r) * field_w_) * 4;
+                const float* padd = add_proxy_ptr + (size_t(r) * grid_w_) * 3;
+                const float* pbas = base_proxy_ptr + (size_t(r) * grid_w_) * 3;
+                const int sy = Warp ? r - dy : r;
+                const bool valid_row = use_temp && (!Warp || (sy >= 0 && sy < grid_h_));
+                const size_t prev_offset = valid_row ? size_t(sy) * grid_w_ * 3 : 0;
+                const float* pprx = prev_proxy_ptr + prev_offset;
+                const float* ped = prev_edit_ptr + prev_offset;
+                float* ed = dst_edit_ptr + (size_t(r) * grid_w_) * 3;
+                int c = 0;
+                for (; c + 8 <= grid_w_; c += 8) {
+                    uint16x8x4_t q4 = vld4q_u16(qrow + c * 4);
+                    auto deq4 = [&](uint16x4_t u4, float32x4_t scale_v) {
+                        return vmulq_f32(vsubq_f32(vcvtq_f32_u32(vmovl_u16(u4)), v_zp), scale_v);
+                    };
+                    auto proc4 = [&](int off, uint16x4_t q0, uint16x4_t q1, uint16x4_t q2, uint16x4_t q3) {
+                        float32x4x3_t pa = vld3q_f32(padd + (c + off) * 3);
+                        float32x4x3_t pb = (add_proxy_ptr == base_proxy_ptr) ? pa : vld3q_f32(pbas + (c + off) * 3);
+                        float32x4_t er = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(pa.val[0], deq4(q0, v_sc025)), v_zero), v_one), pb.val[0]);
+                        float32x4_t eg = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(pa.val[1], deq4(q1, v_sc025)), v_zero), v_one), pb.val[1]);
+                        float32x4_t eb = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(pa.val[2], deq4(q2, v_sc025)), v_zero), v_one), pb.val[2]);
+                        // Ignore partial border groups. Never sample across a row.
+                        const int sx = Warp ? c + off - dx : c + off;
+                        if (valid_row && (!Warp || (sx >= 0 && sx + 4 <= grid_w_))) {
+                            float32x4x3_t pp = vld3q_f32(pprx + sx * 3);
+                            float32x4x3_t pe = vld3q_f32(ped + sx * 3);
+                            float32x4_t md = vaddq_f32(vaddq_f32(vabdq_f32(pb.val[0], pp.val[0]),
+                                                                 vabdq_f32(pb.val[1], pp.val[1])),
+                                                       vabdq_f32(pb.val[2], pp.val[2]));
+                            float32x4_t gate = vminq_f32(vmaxq_f32(vfmsq_f32(v_one, md, v_35), v_zero), v_one);
+                            float32x4_t gate_still = vminq_f32(vmaxq_f32(vfmsq_f32(v_one, md, v_90), v_zero), v_one);
+                            float32x4_t a_still = vmulq_f32(v_085, vmulq_f32(gate_still, gate_still));
+                            const uint32x4_t det = vorrq_u32(vceqq_f32(gate, v_zero), vcgeq_f32(a_still, v_half));
+                            const bool all_det = (vminvq_u32(det) != 0u);
+                            ++band_tot;
+                            if (all_det) ++band_elig;
+                            float32x4_t a;
+                            if (do_sig_skip && all_det) {
+                                a = a_still;
+                            } else {
+                                float32x4_t sig_a = fast_sigmoid_f32(deq4(q3, v_sc));
+                                a = vminq_f32(vmaxq_f32(vmulq_f32(vmulq_f32(v_maxa, sig_a), gate), v_zero), v_half);
+                                a = vmaxq_f32(a, a_still);
+                            }
+                            er = vfmaq_f32(er, vsubq_f32(pe.val[0], er), a);
+                            eg = vfmaq_f32(eg, vsubq_f32(pe.val[1], eg), a);
+                            eb = vfmaq_f32(eb, vsubq_f32(pe.val[2], eb), a);
+                        }
+                        float32x4x3_t out_v = {{er, eg, eb}};
+                        vst3q_f32(ed + (c + off) * 3, out_v);
+                    };
+                    proc4(0, vget_low_u16(q4.val[0]), vget_low_u16(q4.val[1]), vget_low_u16(q4.val[2]), vget_low_u16(q4.val[3]));
+                    proc4(4, vget_high_u16(q4.val[0]), vget_high_u16(q4.val[1]), vget_high_u16(q4.val[2]), vget_high_u16(q4.val[3]));
+                }
+                for (; c < grid_w_; ++c) {
+                    const float h0 = (float(qrow[c * 4 + 0]) - zp) * sc025;
+                    const float h1 = (float(qrow[c * 4 + 1]) - zp) * sc025;
+                    const float h2 = (float(qrow[c * 4 + 2]) - zp) * sc025;
+                    const float h3 = (float(qrow[c * 4 + 3]) - zp) * sc;
+                    const float p0r = pbas[c * 3 + 0], p0g = pbas[c * 3 + 1], p0b = pbas[c * 3 + 2];
+                    float er = std::clamp(padd[c * 3 + 0] + h0, 0.0f, 1.0f) - p0r;
+                    float eg = std::clamp(padd[c * 3 + 1] + h1, 0.0f, 1.0f) - p0g;
+                    float eb = std::clamp(padd[c * 3 + 2] + h2, 0.0f, 1.0f) - p0b;
+                    const int sx = Warp ? c - dx : c;
+                    if (valid_row && (!Warp || (sx >= 0 && sx < grid_w_))) {
+                        const float md = std::fabs(p0r - pprx[sx * 3 + 0]) + std::fabs(p0g - pprx[sx * 3 + 1]) + std::fabs(p0b - pprx[sx * 3 + 2]);
+                        const float gate = std::clamp(1.0f - md * 35.0f, 0.0f, 1.0f);
+                        const float gate_still = std::clamp(1.0f - md * 90.0f, 0.0f, 1.0f);
+                        const float sig_a = 1.0f / (1.0f + std::exp(-std::clamp(h3, -16.0f, 16.0f)));
+                        const float a_base = std::clamp(max_alpha * sig_a * gate, 0.0f, 0.50f);
+                        const float a = std::max(a_base, 0.85f * gate_still * gate_still);
+                        er = er * (1.0f - a) + ped[sx * 3 + 0] * a;
+                        eg = eg * (1.0f - a) + ped[sx * 3 + 1] * a;
+                        eb = eb * (1.0f - a) + ped[sx * 3 + 2] * a;
+                    }
+                    ed[c * 3 + 0] = er; ed[c * 3 + 1] = eg; ed[c * 3 + 2] = eb;
+                }
+            }
+            if (band_tot > 0) {
+                sig_skip_eligible_groups_.fetch_add(band_elig, std::memory_order_relaxed);
+                sig_skip_total_groups_.fetch_add(band_tot, std::memory_order_relaxed);
+            }
+        });
+    }
+
+    struct Blk32W {
+        alignas(64) __fp16 w1[32 * 128];
+        alignas(64) __fp16 w2[128 * 32];
+        alignas(64) __fp16 ffn_scale[32];
+        alignas(64) __fp16 qkv[32 * 96];
+        alignas(64) __fp16 prior[64 * 64];
+        float temp;
+        alignas(64) __fp16 proj[32 * 32];
+        alignas(64) __fp16 attn_scale[32];
+    };
+
+    struct CpuWeights {
+        float in_scale = 1.f;
+        int32_t in_zp = 0;
+        float out_scale = 1.f;
+        int32_t out_zp = 0;
+        alignas(64) __fp16 lift[16 * 32];
+        Blk32W b00, b01, b02, b28, b29, b30;
+        alignas(64) __fp16 down0[32 * 64];
+        alignas(64) __fp16 up28[64 * 32];
+        alignas(64) __fp16 up28_sc[32];
+        alignas(64) __fp16 up30_ad[32];
+        alignas(64) __fp16 up30_in[32];
+        float head[32 * 4];
+    };
+
+    struct ThreadScratch {
+        alignas(64) __fp16 x[64 * 32];
+        alignas(64) __fp16 hid[64 * 128];
+        alignas(64) __fp16 y[64 * 32];
+        alignas(64) __fp16 qkv[64 * 96];
+        alignas(64) __fp16 q[64 * 32];
+        alignas(64) __fp16 kt[32 * 64];
+        alignas(64) __fp16 v[64 * 32];
+        alignas(64) __fp16 sc[64 * 64];
+        alignas(64) __fp16 att[64 * 32];
+    };
+
+    static inline uint8_t add_edit_scalar(float src, float delta) {
+        const int iv = int(src) + int(std::nearbyint(delta));
+        return uint8_t(iv < 0 ? 0 : (iv > 255 ? 255 : iv));
+    }
+
+    static void init_axis(int grid_n, int dst_n, float off, float fit,
+                          std::vector<int>& lo, std::vector<int>& hi, std::vector<float>& frac) {
+        lo.resize(dst_n); hi.resize(dst_n); frac.resize(dst_n);
+        for (int i = 0; i < dst_n; ++i) {
+            const float g = off + (float(i) + 0.5f) * (fit / float(dst_n)) - 0.5f;
+            const float gc = std::clamp(g, 0.0f, float(grid_n - 1));
+            const int l = int(std::floor(gc));
+            lo[i] = l;
+            hi[i] = std::min(grid_n - 1, l + 1);
+            frac[i] = gc - float(l);
+        }
+    }
+
+    static inline uint32_t pcg_hash(uint32_t v) {
+        v = (v >> ((v >> 28) + 4u)) ^ v;
+        return v * 0x108EF2D9u;
+    }
+    static inline float pcg_u(uint32_t h, uint32_t a, uint32_t b) {
+        uint32_t t = pcg_hash(h * a + b);
+        return float(((t >> 30) ^ (t >> 8)) + 1u) * (1.0f / 16777216.0f);
+    }
+    static std::vector<__fp16> precompute_noise(int fh, int fw, uint32_t seed) {
+        std::vector<__fp16> noise(size_t(fh) * fw * 3);
+        constexpr float TWO_PI = 6.28318530717958647692f;
+        for (uint32_t y = 0; y < uint32_t(fh); ++y) {
+            for (uint32_t x = 0; x < uint32_t(fw); ++x) {
+                uint32_t base = (x * 0x8DA6B343u) ^ (seed * 0x9E3779B9u) ^ (y * 0xD8163841u) ^ 0x243F6A88u;
+                uint32_t t = pcg_hash(base);
+                uint32_t h = (t >> 22) ^ t;
+                float a = pcg_u(h, 0x2C9277B5u, 0xAC564B05u);
+                float b = pcg_u(h, 0xFA6DC5F9u, 0x4712A88Eu) * TWO_PI;
+                float c = pcg_u(h, 0xCAA5B80Du, 0x21DD796Bu);
+                float d = pcg_u(h, 0x83232C31u, 0x3463E0ACu) * TWO_PI;
+                float ra = std::sqrt(-2.0f * std::log(a));
+                float rc = std::sqrt(-2.0f * std::log(c));
+                size_t idx = (size_t(y) * fw + x) * 3;
+                noise[idx + 0] = (__fp16)(ra * std::cos(b));
+                noise[idx + 1] = (__fp16)(ra * std::sin(b));
+                noise[idx + 2] = (__fp16)(rc * std::cos(d));
+            }
+        }
+        return noise;
+    }
+
+    static inline int reflect_index(int p, int valid) {
+        if (p >= valid) p = 2 * valid - p - 2;
+        p = p % (2 * valid);
+        if (p < 0) p += 2 * valid;
+        return (p < valid) ? p : (2 * valid - 1 - p);
+    }
+
+    static inline void gemm_fp16_4x32(const __fp16* __restrict__ A,
+                                      const __fp16* __restrict__ B,
+                                      __fp16* __restrict__ C,
+                                      int M, int K, int N,
+                                      const __fp16* __restrict__ seed = nullptr) {
+        for (int m = 0; m < M; m += 4) {
+            const __fp16* a0 = A + (m + 0) * K;
+            const __fp16* a1 = A + (m + 1) * K;
+            const __fp16* a2 = A + (m + 2) * K;
+            const __fp16* a3 = A + (m + 3) * K;
+            for (int n = 0; n < N; n += 32) {
+                float16x8_t c00, c01, c02, c03, c10, c11, c12, c13;
+                float16x8_t c20, c21, c22, c23, c30, c31, c32, c33;
+                if (seed) {
+                    const __fp16* s0 = seed + (m + 0) * N + n;
+                    const __fp16* s1 = seed + (m + 1) * N + n;
+                    const __fp16* s2 = seed + (m + 2) * N + n;
+                    const __fp16* s3 = seed + (m + 3) * N + n;
+                    c00 = vld1q_f16(s0 + 0); c01 = vld1q_f16(s0 + 8); c02 = vld1q_f16(s0 + 16); c03 = vld1q_f16(s0 + 24);
+                    c10 = vld1q_f16(s1 + 0); c11 = vld1q_f16(s1 + 8); c12 = vld1q_f16(s1 + 16); c13 = vld1q_f16(s1 + 24);
+                    c20 = vld1q_f16(s2 + 0); c21 = vld1q_f16(s2 + 8); c22 = vld1q_f16(s2 + 16); c23 = vld1q_f16(s2 + 24);
+                    c30 = vld1q_f16(s3 + 0); c31 = vld1q_f16(s3 + 8); c32 = vld1q_f16(s3 + 16); c33 = vld1q_f16(s3 + 24);
+                } else {
+                    c00 = c01 = c02 = c03 = vdupq_n_f16(0);
+                    c10 = c11 = c12 = c13 = vdupq_n_f16(0);
+                    c20 = c21 = c22 = c23 = vdupq_n_f16(0);
+                    c30 = c31 = c32 = c33 = vdupq_n_f16(0);
+                }
+                for (int k = 0; k < K; k += 8) {
+                    float16x8_t va0 = vld1q_f16(a0 + k);
+                    float16x8_t va1 = vld1q_f16(a1 + k);
+                    float16x8_t va2 = vld1q_f16(a2 + k);
+                    float16x8_t va3 = vld1q_f16(a3 + k);
+                    #define T2_STEP(LANE) do { \
+                        const __fp16* bk = B + (k + LANE) * N + n; \
+                        float16x8_t b0 = vld1q_f16(bk + 0), b1 = vld1q_f16(bk + 8), b2 = vld1q_f16(bk + 16), b3 = vld1q_f16(bk + 24); \
+                        c00 = vfmaq_laneq_f16(c00, b0, va0, LANE); c01 = vfmaq_laneq_f16(c01, b1, va0, LANE); \
+                        c02 = vfmaq_laneq_f16(c02, b2, va0, LANE); c03 = vfmaq_laneq_f16(c03, b3, va0, LANE); \
+                        c10 = vfmaq_laneq_f16(c10, b0, va1, LANE); c11 = vfmaq_laneq_f16(c11, b1, va1, LANE); \
+                        c12 = vfmaq_laneq_f16(c12, b2, va1, LANE); c13 = vfmaq_laneq_f16(c13, b3, va1, LANE); \
+                        c20 = vfmaq_laneq_f16(c20, b0, va2, LANE); c21 = vfmaq_laneq_f16(c21, b1, va2, LANE); \
+                        c22 = vfmaq_laneq_f16(c22, b2, va2, LANE); c23 = vfmaq_laneq_f16(c23, b3, va2, LANE); \
+                        c30 = vfmaq_laneq_f16(c30, b0, va3, LANE); c31 = vfmaq_laneq_f16(c31, b1, va3, LANE); \
+                        c32 = vfmaq_laneq_f16(c32, b2, va3, LANE); c33 = vfmaq_laneq_f16(c33, b3, va3, LANE); \
+                    } while (0)
+                    T2_STEP(0); T2_STEP(1); T2_STEP(2); T2_STEP(3);
+                    T2_STEP(4); T2_STEP(5); T2_STEP(6); T2_STEP(7);
+                    #undef T2_STEP
+                }
+                __fp16* d0 = C + (m + 0) * N + n;
+                __fp16* d1 = C + (m + 1) * N + n;
+                __fp16* d2 = C + (m + 2) * N + n;
+                __fp16* d3 = C + (m + 3) * N + n;
+                vst1q_f16(d0 + 0, c00); vst1q_f16(d0 + 8, c01); vst1q_f16(d0 + 16, c02); vst1q_f16(d0 + 24, c03);
+                vst1q_f16(d1 + 0, c10); vst1q_f16(d1 + 8, c11); vst1q_f16(d1 + 16, c12); vst1q_f16(d1 + 24, c13);
+                vst1q_f16(d2 + 0, c20); vst1q_f16(d2 + 8, c21); vst1q_f16(d2 + 16, c22); vst1q_f16(d2 + 24, c23);
+                vst1q_f16(d3 + 0, c30); vst1q_f16(d3 + 8, c31); vst1q_f16(d3 + 16, c32); vst1q_f16(d3 + 24, c33);
+            }
+        }
+    }
+
+    static inline void cubic_silu_fp16(__fp16* p, int count) {
+        float16x8_t v_m4 = vdupq_n_f16((__fp16)-4.0f), v_p4 = vdupq_n_f16((__fp16)4.0f);
+        float16x8_t v_c1 = vdupq_n_f16((__fp16)-0.055908203125f);
+        float16x8_t v_c2 = vdupq_n_f16((__fp16)0.447265625f);
+        float16x8_t v_c3 = vdupq_n_f16((__fp16)0.89453125f);
+        for (int i = 0; i < count; i += 8) {
+            float16x8_t v = vld1q_f16(p + i);
+            float16x8_t b = vminq_f16(vmaxq_f16(v, v_m4), v_p4);
+            float16x8_t q = vfmaq_f16(v_c2, vabsq_f16(b), v_c1);
+            q = vfmaq_f16(v_c3, b, q);
+            vst1q_f16(p + i, vmulq_f16(v, q));
+        }
+    }
+
+    // Native DLSS 5 window-attention exponential bit-trick (open-dlss/docs/network.md):
+    // 4 ARM64 NEON FP16 instructions per 8 elements — zero max pass, zero FP32 transcendental exp!
+    static inline void softmax64_fp16(__fp16* scores) {
+        const float16x8_t va = vdupq_n_f16((__fp16)0.044921875f);
+        const float16x8_t vb = vdupq_n_f16((__fp16)1.30078125f);
+        const float16x8_t vlo = vdupq_n_f16((__fp16)1.03125f);
+        const float16x8_t vhi = vdupq_n_f16((__fp16)1.5693359375f);
+        const uint16x8_t vxor = vdupq_n_u16(0x8000u);
+        for (int t = 0; t < 64; ++t) {
+            __fp16* sr = scores + t * 64;
+            float16x8_t e0, e1, e2, e3, e4, e5, e6, e7;
+            auto exp8 = [&](int off) -> float16x8_t {
+                float16x8_t x = vminq_f16(vmaxq_f16(vfmaq_f16(vb, vld1q_f16(sr + off), va), vlo), vhi);
+                return vreinterpretq_f16_u16(veorq_u16(vshlq_n_u16(vreinterpretq_u16_f16(x), 5), vxor));
+            };
+            e0 = exp8(0);  e1 = exp8(8);  e2 = exp8(16); e3 = exp8(24);
+            e4 = exp8(32); e5 = exp8(40); e6 = exp8(48); e7 = exp8(56);
+            float16x8_t s01 = vaddq_f16(vaddq_f16(e0, e1), vaddq_f16(e2, e3));
+            float16x8_t s45 = vaddq_f16(vaddq_f16(e4, e5), vaddq_f16(e6, e7));
+            float16x8_t vsum = vaddq_f16(s01, s45);
+            float32x4_t s32 = vaddq_f32(vcvt_f32_f16(vget_low_f16(vsum)), vcvt_f32_f16(vget_high_f16(vsum)));
+            float16x8_t vinv = vdupq_n_f16((__fp16)(1.0f / vaddvq_f32(s32)));
+            vst1q_f16(sr + 0,  vmulq_f16(e0, vinv)); vst1q_f16(sr + 8,  vmulq_f16(e1, vinv));
+            vst1q_f16(sr + 16, vmulq_f16(e2, vinv)); vst1q_f16(sr + 24, vmulq_f16(e3, vinv));
+            vst1q_f16(sr + 32, vmulq_f16(e4, vinv)); vst1q_f16(sr + 40, vmulq_f16(e5, vinv));
+            vst1q_f16(sr + 48, vmulq_f16(e6, vinv)); vst1q_f16(sr + 56, vmulq_f16(e7, vinv));
+        }
+    }
+
+    // ARM64 NEON 8x8 FP16 transpose (src[8 rows, stride src_stride] -> dst[8 cols, stride dst_stride])
+    static inline void transpose_8x8_f16(const __fp16* __restrict__ src, int src_stride,
+                                         __fp16* __restrict__ dst, int dst_stride) {
+        float16x8_t r0 = vld1q_f16(src + 0 * src_stride);
+        float16x8_t r1 = vld1q_f16(src + 1 * src_stride);
+        float16x8_t r2 = vld1q_f16(src + 2 * src_stride);
+        float16x8_t r3 = vld1q_f16(src + 3 * src_stride);
+        float16x8_t r4 = vld1q_f16(src + 4 * src_stride);
+        float16x8_t r5 = vld1q_f16(src + 5 * src_stride);
+        float16x8_t r6 = vld1q_f16(src + 6 * src_stride);
+        float16x8_t r7 = vld1q_f16(src + 7 * src_stride);
+        // Stage 1: 16-bit pairs
+        float16x8_t t0 = vtrn1q_f16(r0, r1), t1 = vtrn2q_f16(r0, r1);
+        float16x8_t t2 = vtrn1q_f16(r2, r3), t3 = vtrn2q_f16(r2, r3);
+        float16x8_t t4 = vtrn1q_f16(r4, r5), t5 = vtrn2q_f16(r4, r5);
+        float16x8_t t6 = vtrn1q_f16(r6, r7), t7 = vtrn2q_f16(r6, r7);
+        // Stage 2: 32-bit pairs
+        uint32x4_t u0 = vtrn1q_u32(vreinterpretq_u32_f16(t0), vreinterpretq_u32_f16(t2));
+        uint32x4_t u2 = vtrn2q_u32(vreinterpretq_u32_f16(t0), vreinterpretq_u32_f16(t2));
+        uint32x4_t u1 = vtrn1q_u32(vreinterpretq_u32_f16(t1), vreinterpretq_u32_f16(t3));
+        uint32x4_t u3 = vtrn2q_u32(vreinterpretq_u32_f16(t1), vreinterpretq_u32_f16(t3));
+        uint32x4_t u4 = vtrn1q_u32(vreinterpretq_u32_f16(t4), vreinterpretq_u32_f16(t6));
+        uint32x4_t u6 = vtrn2q_u32(vreinterpretq_u32_f16(t4), vreinterpretq_u32_f16(t6));
+        uint32x4_t u5 = vtrn1q_u32(vreinterpretq_u32_f16(t5), vreinterpretq_u32_f16(t7));
+        uint32x4_t u7 = vtrn2q_u32(vreinterpretq_u32_f16(t5), vreinterpretq_u32_f16(t7));
+        // Stage 3: 64-bit pairs
+        auto store_pair = [&](uint32x4_t a, uint32x4_t b, int row_lo, int row_hi) {
+            uint64x2_t p0 = vtrn1q_u64(vreinterpretq_u64_u32(a), vreinterpretq_u64_u32(b));
+            uint64x2_t p1 = vtrn2q_u64(vreinterpretq_u64_u32(a), vreinterpretq_u64_u32(b));
+            vst1q_f16(dst + row_lo * dst_stride, vreinterpretq_f16_u64(p0));
+            vst1q_f16(dst + row_hi * dst_stride, vreinterpretq_f16_u64(p1));
+        };
+        store_pair(u0, u4, 0, 4);
+        store_pair(u1, u5, 1, 5);
+        store_pair(u2, u6, 2, 6);
+        store_pair(u3, u7, 3, 7);
+    }
+
+    static inline float rsqrt_f32(float x) {
+        float32x2_t v = vdup_n_f32(std::max(x, 1e-12f));
+        float32x2_t e = vrsqrte_f32(v);
+        e = vmul_f32(e, vrsqrts_f32(vmul_f32(v, e), e));
+        return vget_lane_f32(e, 0);
+    }
+
+    void ensure_scratches(int n) {
+        if (int(scratches_.size()) < n) scratches_.resize(size_t(n));
+    }
+
+    void run_blk32_ph0(returnal_fast::ThreadPool& pool,
+                       const __fp16* x_in, const float* proxy_rgb,
+                       const float* prev_neu, const float* prev_prx,
+                       const __fp16* noise_buf, const __fp16* lift_w,
+                       __fp16* out_full, __fp16* out_pool2,
+                       const Blk32W& W, int H, int W_PX) {
+        const int NW = W_PX / 8;
+        const int N_WIN = (H / 8) * NW;
+        std::atomic<int> next_w{0};
+        pool.parallel_for([&](int tid, int) {
+            ThreadScratch* S = &scratches_[size_t(tid)];
+            float16x8_t fsc0 = vld1q_f16(W.ffn_scale + 0), fsc1 = vld1q_f16(W.ffn_scale + 8);
+            float16x8_t fsc2 = vld1q_f16(W.ffn_scale + 16), fsc3 = vld1q_f16(W.ffn_scale + 24);
+            float16x8_t asc0 = vld1q_f16(W.attn_scale + 0), asc1 = vld1q_f16(W.attn_scale + 8);
+            float16x8_t asc2 = vld1q_f16(W.attn_scale + 16), asc3 = vld1q_f16(W.attn_scale + 24);
+            float16x8_t v_qtr = vdupq_n_f16((__fp16)0.25f);
+            for (;;) {
+                const int w0 = next_w.fetch_add(16, std::memory_order_relaxed);
+                if (w0 >= N_WIN) break;
+                const int w1 = std::min(N_WIN, w0 + 16);
+                for (int wi = w0; wi < w1; ++wi) {
+                    const int wy = wi / NW, wx = wi % NW;
+                    const int y0 = wy * 8, x0 = wx * 8;
+                    if (proxy_rgb) {
+                        alignas(64) __fp16 f16[64 * 16];
+                        for (int r = 0; r < 8; ++r) {
+                            const int ry = reflect_index(y0 + r, grid_h_);
+                            for (int c = 0; c < 8; ++c) {
+                                const int rx = reflect_index(x0 + c, grid_w_);
+                                const int t = r * 8 + c;
+                                __fp16* fp = f16 + t * 16;
+                                const __fp16* np = noise_buf + (size_t(y0 + r) * W_PX + (x0 + c)) * 3;
+                                const size_t pix_off = (size_t(ry) * grid_w_ + rx) * 3;
+                                const float* rp = proxy_rgb + pix_off;
+                                fp[0] = np[0]; fp[1] = np[1]; fp[2] = np[2];
+                                fp[3] = (__fp16)1.0f;
+                                const __fp16 cr = (__fp16)((rp[0] - 0.5f) * 0.125f);
+                                const __fp16 cg = (__fp16)((rp[1] - 0.5f) * 0.125f);
+                                const __fp16 cb = (__fp16)((rp[2] - 0.5f) * 0.125f);
+                                fp[4] = cr; fp[5] = cg; fp[6] = cb;
+                                if (prev_neu) {
+                                    const float* pp = prev_prx + pix_off;
+                                    const float md = std::fabs(rp[0] - pp[0]) + std::fabs(rp[1] - pp[1]) + std::fabs(rp[2] - pp[2]);
+                                    if (md < 0.08f) {
+                                        const float* hn = prev_neu + pix_off;
+                                        fp[7] = (__fp16)((hn[0] - 0.5f) * 0.125f);
+                                        fp[8] = (__fp16)((hn[1] - 0.5f) * 0.125f);
+                                        fp[9] = (__fp16)((hn[2] - 0.5f) * 0.125f);
+                                    } else {
+                                        fp[7] = cr; fp[8] = cg; fp[9] = cb;
+                                    }
+                                } else {
+                                    fp[7] = cr; fp[8] = cg; fp[9] = cb;
+                                }
+                                fp[10] = (__fp16)0.0f;
+                                fp[11] = (__fp16)1.0f; fp[12] = (__fp16)1.0f;
+                                fp[13] = (__fp16)-1.0f; fp[14] = (__fp16)-1.0f;
+                                fp[15] = (__fp16)0.0f;
+                            }
+                        }
+                        gemm_fp16_4x32(f16, lift_w, S->x, 64, 16, 32);
+                        for (int t = 0; t < 64; ++t) {
+                            __fp16* xp = S->x + t * 32;
+                            __fp16* sp = S->y + t * 32;
+                            vst1q_f16(sp + 0,  vmulq_f16(vld1q_f16(xp + 0),  fsc0));
+                            vst1q_f16(sp + 8,  vmulq_f16(vld1q_f16(xp + 8),  fsc1));
+                            vst1q_f16(sp + 16, vmulq_f16(vld1q_f16(xp + 16), fsc2));
+                            vst1q_f16(sp + 24, vmulq_f16(vld1q_f16(xp + 24), fsc3));
+                        }
+                    } else {
+                        for (int r = 0; r < 8; ++r) {
+                            const __fp16* sr = x_in + (size_t(y0 + r) * W_PX + x0) * 32;
+                            __fp16* dx = S->x + (r * 8) * 32;
+                            __fp16* ds = S->y + (r * 8) * 32;
+                            for (int c = 0; c < 8; ++c) {
+                                float16x8_t a0 = vld1q_f16(sr + c * 32 + 0),  a1 = vld1q_f16(sr + c * 32 + 8);
+                                float16x8_t a2 = vld1q_f16(sr + c * 32 + 16), a3 = vld1q_f16(sr + c * 32 + 24);
+                                vst1q_f16(dx + c * 32 + 0, a0);  vst1q_f16(dx + c * 32 + 8, a1);
+                                vst1q_f16(dx + c * 32 + 16, a2); vst1q_f16(dx + c * 32 + 24, a3);
+                                vst1q_f16(ds + c * 32 + 0, vmulq_f16(a0, fsc0));  vst1q_f16(ds + c * 32 + 8, vmulq_f16(a1, fsc1));
+                                vst1q_f16(ds + c * 32 + 16, vmulq_f16(a2, fsc2)); vst1q_f16(ds + c * 32 + 24, vmulq_f16(a3, fsc3));
+                            }
+                        }
+                    }
+
+                    gemm_fp16_4x32(S->x, W.w1, S->hid, 64, 32, 128);
+                    cubic_silu_fp16(S->hid, 64 * 128);
+                    gemm_fp16_4x32(S->hid, W.w2, S->y, 64, 128, 32, S->y);
+                    gemm_fp16_4x32(S->y, W.qkv, S->qkv, 64, 32, 96);
+
+                    alignas(64) __fp16 kn_rows[64 * 32];
+                    for (int t = 0; t < 64; ++t) {
+                        const __fp16* row = S->qkv + t * 96;
+                        float16x8_t q0 = vld1q_f16(row + 0),  q1 = vld1q_f16(row + 8),  q2 = vld1q_f16(row + 16), q3 = vld1q_f16(row + 24);
+                        float16x8_t k0 = vld1q_f16(row + 32), k1 = vld1q_f16(row + 40), k2 = vld1q_f16(row + 48), k3 = vld1q_f16(row + 56);
+                        float16x8_t qs = vfmaq_f16(vfmaq_f16(vfmaq_f16(vmulq_f16(q0, q0), q1, q1), q2, q2), q3, q3);
+                        float16x8_t ks = vfmaq_f16(vfmaq_f16(vfmaq_f16(vmulq_f16(k0, k0), k1, k1), k2, k2), k3, k3);
+                        float qnorm = vaddvq_f32(vaddq_f32(vcvt_f32_f16(vget_low_f16(qs)), vcvt_f32_f16(vget_high_f16(qs))));
+                        float knorm = vaddvq_f32(vaddq_f32(vcvt_f32_f16(vget_low_f16(ks)), vcvt_f32_f16(vget_high_f16(ks))));
+                        float16x8_t vqi = vdupq_n_f16((__fp16)(W.temp * rsqrt_f32(qnorm)));
+                        float16x8_t vki = vdupq_n_f16((__fp16)(rsqrt_f32(knorm)));
+                        vst1q_f16(S->q + t * 32 + 0,  vmulq_f16(q0, vqi));
+                        vst1q_f16(S->q + t * 32 + 8,  vmulq_f16(q1, vqi));
+                        vst1q_f16(S->q + t * 32 + 16, vmulq_f16(q2, vqi));
+                        vst1q_f16(S->q + t * 32 + 24, vmulq_f16(q3, vqi));
+                        vst1q_f16(kn_rows + t * 32 + 0,  vmulq_f16(k0, vki));
+                        vst1q_f16(kn_rows + t * 32 + 8,  vmulq_f16(k1, vki));
+                        vst1q_f16(kn_rows + t * 32 + 16, vmulq_f16(k2, vki));
+                        vst1q_f16(kn_rows + t * 32 + 24, vmulq_f16(k3, vki));
+                        std::memcpy(S->v + t * 32, row + 64, 32 * sizeof(__fp16));
+                    }
+                    // NEON 8x8 transpose: kn_rows[64, 32] -> S->kt[32, 64]
+                    for (int tb = 0; tb < 64; tb += 8) {
+                        for (int db = 0; db < 32; db += 8) {
+                            transpose_8x8_f16(kn_rows + tb * 32 + db, 32, S->kt + db * 64 + tb, 64);
+                        }
+                    }
+
+                    gemm_fp16_4x32(S->q, S->kt, S->sc, 64, 32, 64, W.prior);
+                    softmax64_fp16(S->sc);
+                    gemm_fp16_4x32(S->sc, S->v, S->att, 64, 64, 32);
+
+                    for (int t = 0; t < 64; ++t) {
+                        const __fp16* yr = S->y + t * 32;
+                        __fp16* dr = S->x + t * 32;
+                        vst1q_f16(dr + 0,  vmulq_f16(vld1q_f16(yr + 0),  asc0));
+                        vst1q_f16(dr + 8,  vmulq_f16(vld1q_f16(yr + 8),  asc1));
+                        vst1q_f16(dr + 16, vmulq_f16(vld1q_f16(yr + 16), asc2));
+                        vst1q_f16(dr + 24, vmulq_f16(vld1q_f16(yr + 24), asc3));
+                    }
+                    gemm_fp16_4x32(S->att, W.proj, S->y, 64, 32, 32, S->x);
+
+                    for (int r = 0; r < 8; ++r) {
+                        std::memcpy(out_full + (size_t(y0 + r) * W_PX + x0) * 32, S->y + (r * 8) * 32, 8 * 32 * sizeof(__fp16));
+                    }
+                    if (out_pool2) {
+                        for (int pr = 0; pr < 4; ++pr) {
+                            __fp16* pd = out_pool2 + (size_t(wy * 4 + pr) * (W_PX / 2) + wx * 4) * 32;
+                            for (int pc = 0; pc < 4; ++pc) {
+                                const __fp16* p00 = S->y + ((pr * 2 + 0) * 8 + pc * 2 + 0) * 32;
+                                const __fp16* p01 = S->y + ((pr * 2 + 0) * 8 + pc * 2 + 1) * 32;
+                                const __fp16* p10 = S->y + ((pr * 2 + 1) * 8 + pc * 2 + 0) * 32;
+                                const __fp16* p11 = S->y + ((pr * 2 + 1) * 8 + pc * 2 + 1) * 32;
+                                for (int d = 0; d < 32; d += 8) {
+                                    float16x8_t s = vaddq_f16(vaddq_f16(vld1q_f16(p00 + d), vld1q_f16(p01 + d)),
+                                                              vaddq_f16(vld1q_f16(p10 + d), vld1q_f16(p11 + d)));
+                                    vst1q_f16(pd + pc * 32 + d, vmulq_f16(s, v_qtr));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    void run_blk32_shifted(returnal_fast::ThreadPool& pool,
+                           const __fp16* x_in, __fp16* out_full,
+                           const Blk32W& W, int H, int W_PX, int sx, int sy) {
+        const int n_chunks = (H * W_PX) / 64;
+        std::atomic<int> next_c{0};
+        pool.parallel_for([&](int tid, int) {
+            ThreadScratch* S = &scratches_[size_t(tid)];
+            float16x8_t fsc0 = vld1q_f16(W.ffn_scale + 0), fsc1 = vld1q_f16(W.ffn_scale + 8);
+            float16x8_t fsc2 = vld1q_f16(W.ffn_scale + 16), fsc3 = vld1q_f16(W.ffn_scale + 24);
+            for (;;) {
+                const int c0 = next_c.fetch_add(16, std::memory_order_relaxed);
+                if (c0 >= n_chunks) break;
+                const int c1 = std::min(n_chunks, c0 + 16);
+                for (int ci = c0; ci < c1; ++ci) {
+                    const __fp16* xp = x_in + size_t(ci) * 64 * 32;
+                    __fp16* yp = buf_y_.data() + size_t(ci) * 64 * 32;
+                    __fp16* qp = buf_q_.data() + size_t(ci) * 64 * 32;
+                    __fp16* kp = buf_k_.data() + size_t(ci) * 64 * 32;
+                    __fp16* vp = buf_v_.data() + size_t(ci) * 64 * 32;
+                    for (int t = 0; t < 64; ++t) {
+                        const __fp16* r = xp + t * 32;
+                        __fp16* s = S->y + t * 32;
+                        vst1q_f16(s + 0,  vmulq_f16(vld1q_f16(r + 0),  fsc0));
+                        vst1q_f16(s + 8,  vmulq_f16(vld1q_f16(r + 8),  fsc1));
+                        vst1q_f16(s + 16, vmulq_f16(vld1q_f16(r + 16), fsc2));
+                        vst1q_f16(s + 24, vmulq_f16(vld1q_f16(r + 24), fsc3));
+                    }
+                    gemm_fp16_4x32(xp, W.w1, S->hid, 64, 32, 128);
+                    cubic_silu_fp16(S->hid, 64 * 128);
+                    gemm_fp16_4x32(S->hid, W.w2, S->y, 64, 128, 32, S->y);
+                    std::memcpy(yp, S->y, 64 * 32 * sizeof(__fp16));
+                    gemm_fp16_4x32(S->y, W.qkv, S->qkv, 64, 32, 96);
+                    for (int t = 0; t < 64; ++t) {
+                        const __fp16* row = S->qkv + t * 96;
+                        float16x8_t q0 = vld1q_f16(row + 0),  q1 = vld1q_f16(row + 8),  q2 = vld1q_f16(row + 16), q3 = vld1q_f16(row + 24);
+                        float16x8_t k0 = vld1q_f16(row + 32), k1 = vld1q_f16(row + 40), k2 = vld1q_f16(row + 48), k3 = vld1q_f16(row + 56);
+                        float16x8_t qs = vfmaq_f16(vfmaq_f16(vfmaq_f16(vmulq_f16(q0, q0), q1, q1), q2, q2), q3, q3);
+                        float16x8_t ks = vfmaq_f16(vfmaq_f16(vfmaq_f16(vmulq_f16(k0, k0), k1, k1), k2, k2), k3, k3);
+                        float qnorm = vaddvq_f32(vaddq_f32(vcvt_f32_f16(vget_low_f16(qs)), vcvt_f32_f16(vget_high_f16(qs))));
+                        float knorm = vaddvq_f32(vaddq_f32(vcvt_f32_f16(vget_low_f16(ks)), vcvt_f32_f16(vget_high_f16(ks))));
+                        float16x8_t vqi = vdupq_n_f16((__fp16)(W.temp * rsqrt_f32(qnorm)));
+                        float16x8_t vki = vdupq_n_f16((__fp16)(rsqrt_f32(knorm)));
+                        vst1q_f16(qp + t * 32 + 0,  vmulq_f16(q0, vqi));
+                        vst1q_f16(qp + t * 32 + 8,  vmulq_f16(q1, vqi));
+                        vst1q_f16(qp + t * 32 + 16, vmulq_f16(q2, vqi));
+                        vst1q_f16(qp + t * 32 + 24, vmulq_f16(q3, vqi));
+                        vst1q_f16(kp + t * 32 + 0,  vmulq_f16(k0, vki));
+                        vst1q_f16(kp + t * 32 + 8,  vmulq_f16(k1, vki));
+                        vst1q_f16(kp + t * 32 + 16, vmulq_f16(k2, vki));
+                        vst1q_f16(kp + t * 32 + 24, vmulq_f16(k3, vki));
+                        std::memcpy(vp + t * 32, row + 64, 32 * sizeof(__fp16));
+                    }
+                }
+            }
+        });
+
+        const int nh = (H + sy + 7) / 8;
+        const int nw = (W_PX + sx + 7) / 8;
+        const int n_win = nh * nw;
+        std::atomic<int> next_w{0};
+        pool.parallel_for([&](int tid, int) {
+            ThreadScratch* S = &scratches_[size_t(tid)];
+            float16x8_t asc0 = vld1q_f16(W.attn_scale + 0), asc1 = vld1q_f16(W.attn_scale + 8);
+            float16x8_t asc2 = vld1q_f16(W.attn_scale + 16), asc3 = vld1q_f16(W.attn_scale + 24);
+            for (;;) {
+                const int w0 = next_w.fetch_add(16, std::memory_order_relaxed);
+                if (w0 >= n_win) break;
+                const int w1 = std::min(n_win, w0 + 16);
+                for (int wi = w0; wi < w1; ++wi) {
+                    const int wy = wi / nw, wx = wi % nw;
+                    const int y0 = wy * 8 - sy, x0 = wx * 8 - sx;
+                    const bool interior = (y0 >= 0 && y0 + 8 <= H && x0 >= 0 && x0 + 8 <= W_PX);
+                    if (interior) {
+                        for (int r = 0; r < 8; ++r) {
+                            const size_t base = (size_t(y0 + r) * W_PX + x0) * 32;
+                            std::memcpy(S->q + (r * 8) * 32, buf_q_.data() + base, 8 * 32 * sizeof(__fp16));
+                            std::memcpy(S->v + (r * 8) * 32, buf_v_.data() + base, 8 * 32 * sizeof(__fp16));
+                            const __fp16* kr = buf_k_.data() + base;
+                            for (int db = 0; db < 32; db += 8) {
+                                transpose_8x8_f16(kr + db, 32, S->kt + db * 64 + r * 8, 64);
+                            }
+                            const __fp16* yr = buf_y_.data() + base;
+                            __fp16* ds = S->x + (r * 8) * 32;
+                            for (int c = 0; c < 8; ++c) {
+                                vst1q_f16(ds + c * 32 + 0,  vmulq_f16(vld1q_f16(yr + c * 32 + 0),  asc0));
+                                vst1q_f16(ds + c * 32 + 8,  vmulq_f16(vld1q_f16(yr + c * 32 + 8),  asc1));
+                                vst1q_f16(ds + c * 32 + 16, vmulq_f16(vld1q_f16(yr + c * 32 + 16), asc2));
+                                vst1q_f16(ds + c * 32 + 24, vmulq_f16(vld1q_f16(yr + c * 32 + 24), asc3));
+                            }
+                        }
+                    } else {
+                        std::memset(S->q, 0, sizeof(S->q));
+                        std::memset(S->kt, 0, sizeof(S->kt));
+                        std::memset(S->v, 0, sizeof(S->v));
+                        std::memset(S->x, 0, sizeof(S->x));
+                        for (int r = 0; r < 8; ++r) {
+                            const int py = y0 + r;
+                            if (py < 0 || py >= H) continue;
+                            for (int c = 0; c < 8; ++c) {
+                                const int px = x0 + c;
+                                if (px < 0 || px >= W_PX) continue;
+                                const int t = r * 8 + c;
+                                const size_t off = (size_t(py) * W_PX + px) * 32;
+                                std::memcpy(S->q + t * 32, buf_q_.data() + off, 32 * sizeof(__fp16));
+                                std::memcpy(S->v + t * 32, buf_v_.data() + off, 32 * sizeof(__fp16));
+                                for (int d = 0; d < 32; ++d) S->kt[d * 64 + t] = buf_k_[off + d];
+                                const __fp16* yr = buf_y_.data() + off;
+                                __fp16* ds = S->x + t * 32;
+                                vst1q_f16(ds + 0,  vmulq_f16(vld1q_f16(yr + 0),  asc0));
+                                vst1q_f16(ds + 8,  vmulq_f16(vld1q_f16(yr + 8),  asc1));
+                                vst1q_f16(ds + 16, vmulq_f16(vld1q_f16(yr + 16), asc2));
+                                vst1q_f16(ds + 24, vmulq_f16(vld1q_f16(yr + 24), asc3));
+                            }
+                        }
+                    }
+
+                    gemm_fp16_4x32(S->q, S->kt, S->sc, 64, 32, 64, W.prior);
+                    softmax64_fp16(S->sc);
+                    gemm_fp16_4x32(S->sc, S->v, S->att, 64, 64, 32);
+                    gemm_fp16_4x32(S->att, W.proj, S->y, 64, 32, 32, S->x);
+
+                    if (interior) {
+                        for (int r = 0; r < 8; ++r) {
+                            std::memcpy(out_full + (size_t(y0 + r) * W_PX + x0) * 32, S->y + (r * 8) * 32, 8 * 32 * sizeof(__fp16));
+                        }
+                    } else {
+                        for (int r = 0; r < 8; ++r) {
+                            const int py = y0 + r;
+                            if (py < 0 || py >= H) continue;
+                            for (int c = 0; c < 8; ++c) {
+                                const int px = x0 + c;
+                                if (px < 0 || px >= W_PX) continue;
+                                std::memcpy(out_full + (size_t(py) * W_PX + px) * 32, S->y + (r * 8 + c) * 32, 32 * sizeof(__fp16));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    void load_weights(const std::string& path) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) throw std::runtime_error("Missing teacher CPU weights: " + path);
+        char magic[8];
+        f.read(magic, 8);
+        if (std::memcmp(magic, "NRHYB001", 8) == 0) {
+            is_pure_ = false;
+            grid_w_ = 640; grid_h_ = 360; field_w_ = 640; field_h_ = 384; core_h_ = 96; core_w_ = 160;
+        } else if (std::memcmp(magic, "NRHYB002", 8) == 0) {
+            int32_t hdr[7];
+            f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+            is_pure_ = (hdr[0] != 0);
+            grid_w_ = hdr[1]; grid_h_ = hdr[2];
+            field_w_ = hdr[3]; field_h_ = hdr[4];
+            core_h_ = hdr[5]; core_w_ = hdr[6];
+        } else {
+            throw std::runtime_error("Bad teacher weight pack magic");
+        }
+        f.read(reinterpret_cast<char*>(&W_.in_scale), 4);
+        f.read(reinterpret_cast<char*>(&W_.in_zp), 4);
+        f.read(reinterpret_cast<char*>(&W_.out_scale), 4);
+        f.read(reinterpret_cast<char*>(&W_.out_zp), 4);
+
+        auto read_f16 = [&](__fp16* dst, size_t n) {
+            std::vector<float> tmp(n);
+            f.read(reinterpret_cast<char*>(tmp.data()), n * 4);
+            for (size_t i = 0; i < n; ++i) dst[i] = (__fp16)tmp[i];
+        };
+        auto read_blk = [&](Blk32W& b) {
+            read_f16(b.w1, 32 * 128);
+            read_f16(b.w2, 128 * 32);
+            read_f16(b.ffn_scale, 32);
+            read_f16(b.qkv, 32 * 96);
+            read_f16(b.prior, 64 * 64);
+            f.read(reinterpret_cast<char*>(&b.temp), 4);
+            read_f16(b.proj, 32 * 32);
+            read_f16(b.attn_scale, 32);
+        };
+        read_f16(W_.lift, 16 * 32);
+        if (!is_pure_) {
+            read_blk(W_.b00); read_blk(W_.b01); read_blk(W_.b02);
+            read_blk(W_.b28); read_blk(W_.b29); read_blk(W_.b30);
+            read_f16(W_.down0, 32 * 64);
+            read_f16(W_.up28, 64 * 32);
+            read_f16(W_.up28_sc, 32);
+            read_f16(W_.up30_ad, 32);
+            read_f16(W_.up30_in, 32);
+            f.read(reinterpret_cast<char*>(W_.head), 32 * 4 * 4);
+        }
+        if (!f) throw std::runtime_error("Truncated teacher CPU weights");
+    }
+
+    bool is_pure_ = false;
+    int grid_w_ = 640, grid_h_ = 360, field_w_ = 640, field_h_ = 384, core_h_ = 96, core_w_ = 160;
+    CpuWeights W_{};
+    Slot slots_[2];
+    std::vector<__fp16> noise_;
+    std::vector<__fp16> buf_half_a_, buf_half_b_;
+    std::vector<__fp16> buf_y_, buf_q_, buf_k_, buf_v_;
+    std::vector<ThreadScratch> scratches_;
+    const float* active_prev_edit() const {
+        return (prev_published_ && prev_published_->edit.size() == prev_edit_.size())
+            ? prev_published_->edit.data()
+            : prev_edit_.data();
+    }
+    const float* active_prev_proxy() const {
+        return (prev_published_ && prev_published_->proxy.size() == prev_proxy_.size())
+            ? prev_published_->proxy.data()
+            : prev_proxy_.data();
+    }
+
+    std::vector<float> prev_edit_;
+    std::vector<float> prev_proxy_;
+    std::shared_ptr<const PublishedEffect> prev_published_;
+    bool has_prev_ = false;
+    bool temporal_reprojection_ = false;
+    bool temporal_sigmoid_skip_ = true;
+    bool fast_host_pipeline_ = true;
+    bool fast_npu_lift_ = true;
+    mutable std::atomic<uint64_t> sig_skip_eligible_groups_{0};
+    mutable std::atomic<uint64_t> sig_skip_total_groups_{0};
+
+    int src_w_ = 0, src_h_ = 0;
+    int fit_w_ = 640, fit_h_ = 360, off_x_ = 0, off_y_ = 0;
+    std::vector<int> pack_x0_, pack_x1_, pack_y0_, pack_y1_;
+    std::vector<int> gx_off0_, gx_off1_, gy_y0_, gy_y1_;
+    std::vector<int> ynat_lo_, ynat_hi_, xnat_lo_, xnat_hi_;
+    std::vector<float> ynat_frac_, xnat_frac_, xnat_frac0_;
+    std::vector<__fp16> xnat_frac_h_, xnat_frac0_h_;
+
+    // A four-pixel group usually spans <=4 consecutive grid columns, so
+    // two byte shuffles per channel can gather both neighbours from one LD3.
+    struct ComposeColumns {
+        int offset;
+        uint8x16_t lo, hi;
+    };
+    mutable std::vector<ComposeColumns> compose_columns_;
+
+    void prepare_compose_columns(int dx, int first, int end) const {
+        if (compose_columns_.size() < size_t(end / 4)) compose_columns_.resize(end / 4);
+        // Each lane selects the four bytes of one float. Replicate
+        // 4 * relative_column into each byte, then add the byte index.
+        const uint8x16_t bytes = {0,1,2,3, 0,1,2,3, 0,1,2,3, 0,1,2,3};
+        for (int x = first; x + 4 <= end; x += 4) {
+            auto& group = compose_columns_[x / 4];
+            const int base = std::clamp(xnat_lo_[x] - dx, 0, grid_w_ - 4);
+            const int last = std::clamp(xnat_hi_[x + 3] - dx, 0, grid_w_ - 1);
+            if (last - base >= 4) { // Wide gathers use the scalar fallback.
+                group.offset = -1;
+                continue;
+            }
+            group.offset = base * 3;
+            auto indices = [&](const int* axis) {
+                auto rel = vsubq_s32(vld1q_s32(axis + x), vdupq_n_s32(dx + base));
+                rel = vminq_s32(vmaxq_s32(rel, vdupq_n_s32(0)), vdupq_n_s32(3));
+                return vaddq_u8(bytes, vreinterpretq_u8_s32(vmulq_n_s32(rel, 0x04040404)));
+            };
+            group.lo = indices(xnat_lo_.data());
+            group.hi = indices(xnat_hi_.data());
+        }
+    }
+
+    struct alignas(64) ComposeBandScratch {
+        std::vector<__fp16> h_pb, h_pg, h_pr, h_eb, h_eg, h_er;
+        struct CornerRow {
+            std::vector<__fp16> lb, lg, lr, hb, hg, hr;
+            std::vector<__fp16> elb, elg, elr, ehb, ehg, ehr;
+            int gy = -1;
+            void ensure(int n) {
+                if (int(lb.size()) < n) {
+                    lb.resize(n); lg.resize(n); lr.resize(n); hb.resize(n); hg.resize(n); hr.resize(n);
+                    elb.resize(n); elg.resize(n); elr.resize(n); ehb.resize(n); ehg.resize(n); ehr.resize(n);
+                }
+            }
+        } cr[2];
+        void ensure_fast(int pad_w) {
+            const size_t n = size_t(2) * size_t(pad_w);
+            if (h_pb.size() < n) {
+                h_pb.resize(n); h_pg.resize(n); h_pr.resize(n);
+                h_eb.resize(n); h_eg.resize(n); h_er.resize(n);
+            }
+        }
+        void ensure_native(int pad_w) {
+            cr[0].ensure(pad_w);
+            cr[1].ensure(pad_w);
+        }
+    };
+    mutable std::vector<ComposeBandScratch> compose_scratches_;
+
+    struct BridgeAxisCache {
+        int w1 = 0, h1 = 0, off1_x = 0, off1_y = 0, fit1_w = 0, fit1_h = 0;
+        int w2 = 0, h2 = 0, off2_x = 0, off2_y = 0, fit2_w = 0, fit2_h = 0;
+        bool legacy_unaligned = false;
+        std::vector<int> x0_3, x1_3, y0, y1;
+        std::vector<float> wx, wx0, wy, wy0;
+    } bridge_cache_;
+};
+
+}  // namespace universal_teacher

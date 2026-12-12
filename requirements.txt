@@ -1,0 +1,4 @@
+# Minimal runtime & BYO weight conversion dependencies for HexEn on Windows 11 ARM64
+numpy>=1.26.0
+Pillow>=10.0.0
+scipy>=1.11.0

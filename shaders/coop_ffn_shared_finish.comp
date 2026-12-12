@@ -1,0 +1,77 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#pragma use_vulkan_memory_model
+
+#ifdef INTERLEAVED_PLANES
+layout(local_size_x = 64) in;
+#else
+layout(local_size_x = 128) in;
+#endif
+layout(set=0,binding=0,std430) readonly buffer InputCodes { uint16_t input_codes[]; };
+layout(set=0,binding=1,std430) readonly buffer Planes { int8_t planes[]; };
+layout(set=0,binding=2,std430) readonly buffer Weights { int8_t weights[]; };
+layout(set=0,binding=3,std430) readonly buffer Correction { int correction[]; };
+layout(set=0,binding=4,std430) writeonly buffer Published { uint16_t codes[]; };
+layout(set=0,binding=6,std430) readonly buffer ResidualGain { int channel_gain[]; };
+layout(push_constant) uniform Parameters {
+    uint rows, inner, columns, padded_rows;
+    int input_zero, contract_zero;
+    float contract_gain;
+    int residual_input_zero, residual_zero, output_zero;
+    float residual_gain, main_to_output, residual_to_output;
+} p;
+
+const uint M = 64, N = 64, K = 32;
+#ifdef INTERLEAVED_PLANES
+const uint ROWS = 32, LANES = 64, PLANES = 1;
+#else
+const uint ROWS = 64, LANES = 128, PLANES = 2;
+#endif
+shared int partial[PLANES*M*N];
+
+int publish_code(float value, int zero) {
+    return clamp(int(roundEven(value))+zero, 0, 65535);
+}
+
+void main() {
+    uint row_base = gl_WorkGroupID.y*ROWS;
+    uint column_base = gl_WorkGroupID.x*N;
+#ifdef INTERLEAVED_PLANES
+    uint plane = 0;
+    uint input_base = gl_WorkGroupID.y*M*p.inner;
+#else
+    uint plane = gl_SubgroupID;
+    uint input_base = (row_base+plane*p.padded_rows)*p.inner;
+#endif
+    coopmat<int, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> sum =
+        coopmat<int, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(0);
+    for (uint k = 0; k < p.inner; k += K) {
+        coopmat<int8_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a;
+        coopmat<int8_t, gl_ScopeSubgroup, K, N, gl_MatrixUseB> b;
+        coopMatLoad(a, planes, input_base+k, p.inner, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b, weights, k*p.columns+column_base, p.columns, gl_CooperativeMatrixLayoutRowMajor);
+        sum = coopMatMulAdd(a, b, sum);
+    }
+    coopMatStore(sum, partial, plane*M*N, N, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint i = gl_LocalInvocationID.x; i < ROWS*N; i += LANES) {
+        uint row = row_base+i/N;
+        uint column = column_base+i%N;
+        if (row < p.rows) {
+            uint target = row*p.columns+column;
+            int64_t dot = int64_t(partial[i])+int64_t(256)*int64_t(partial[ROWS*N+i])+int64_t(correction[column]);
+            int contract = publish_code(float(dot)*p.contract_gain, p.contract_zero);
+            int64_t product = int64_t(int(input_codes[target])-p.residual_input_zero)*int64_t(channel_gain[column]);
+            int residual = publish_code(float(product)*p.residual_gain, p.residual_zero);
+            precise float main = float(contract-p.contract_zero)*p.main_to_output;
+            precise float skip = float(residual-p.residual_zero)*p.residual_to_output;
+            codes[target] = uint16_t(publish_code(main+skip, p.output_zero));
+        }
+    }
+}

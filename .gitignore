@@ -1,0 +1,39 @@
+# Python & local environments
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+
+# Local third-party toolchains, SDKs, & upstream clones (never redistributed)
+tooling/
+upstream/
+docs/source-snapshots/
+
+# Private research history (kept on disk, never published; contains local machine paths)
+scripts/archive/
+native/archive/
+docs/research/locks/
+
+# Proprietary weights, user-onboarded Hexagon bundles, & local benchmark/capture outputs
+assets/
+exports/
+results/
+dist/
+bin/
+models/*
+!models/README.md
+
+# Compiled binaries, crash dumps, & weight/tensor artifacts anywhere in tree
+*.dll
+*.exe
+*.pdb
+*.dmp
+*.zip
+*.bin
+*.raw
+*.npz
+*.npy
+*.f16
+*.f32
+*.onnx
+overlay_prefs.json

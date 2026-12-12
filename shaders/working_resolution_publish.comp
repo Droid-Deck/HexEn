@@ -1,0 +1,14 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "terminal_numeric.glsl"
+
+layout(local_size_x = 256) in;
+layout(set=0,binding=0,std430) readonly buffer Source { float source_values[]; };
+layout(set=0,binding=4,std430) writeonly buffer Destination { float published_values[]; };
+layout(set=0,binding=6,std430) readonly buffer Publication { float publication[]; };
+layout(push_constant) uniform Range { uint count; } p;
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index < p.count) published_values[index] = publication[half_code(source_values[index])];
+}

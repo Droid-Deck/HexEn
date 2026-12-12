@@ -1,0 +1,46 @@
+The numerical reference, packed-weight layouts and geometry in HexEn (Hexagon Neural Visual Enhancer)
+are transcribed/adapted from OpenDLSS-NR by maan, MIT licensed, pinned at
+9d08f4184bbcb9d858e2fb7a7834ec0837a9d2f1.
+Source requested by the user: https://github.com/frieddeli/opendlss-nr
+The original MIT notice is included in LICENSE.
+
+The reconstructed network architecture is NVIDIA's DLSS Neural Rendering
+310.8.0 (Preset A / WEIGHTS_HT) and 310.9.16.0+ (Preset A & Preset B / WEIGHTS_CC_SMALL_FP8).
+No NVIDIA DLL or model weights are committed or redistributed. Local bundles
+are extracted from the user's own local nvngx_dlssnr.dll via static data-only PE parsing.
+DLSS is an NVIDIA trademark. No affiliation implied.
+
+Native JSON parsing uses nlohmann/json (single-header native/third_party/json.hpp),
+MIT licensed (Copyright (c) 2013-2025 Niels Lohmann); the full license text is
+retained in licenses/nlohmann-json-MIT.txt.
+
+QNN runtime binaries are installed separately through onnxruntime-qnn under
+their respective package licenses; they are not committed to this repository.
+
+Static extraction and independent packing validation use pinned, unmodified
+MIT-licensed tools from SamG-Coder/OpenDLSS-NR-WebCuda (copyright 2026 SamG-Coder)
+and mauri870/DLSSNR-RDNA3 (copyright 2026 mochizuki0323). Their original license
+files remain in the fetched upstream repositories. assets/ and exports/ are ignored.
+
+The optional resident C32 cooperative operand-tile organization is inspired by
+ggml-org/llama.cpp's MIT-licensed floating OpenCL GEMM. The exact pin, changes
+and semantic differences are recorded in LLAMA_KERNEL_ASSESSMENT.md and
+llama-sources-lock.json. Copyright (c) 2023-2026 The ggml authors; license
+retained in licenses/llama.cpp-MIT.txt. This is not an unmodified ggml kernel.
+
+The separate native dense harness introduced in NATIVE_DENSE.md executes the
+unmodified ggml OpenCL mul_mm_f16_f32_l4_lm.cl kernel at the pinned revision.
+Its new seed/publication kernel is separate from that upstream source. The
+earlier WGSL adaptation above remains a distinct, unchanged experiment.
+
+Native OpenCL builds use Khronos OpenCL-Headers, Apache-2.0 licensed; the full
+notice is retained in licenses/OpenCL-Headers-LICENSE.txt and upstream header
+copyright notices remain intact. The local portable LLVM-MinGW toolchain is
+not redistributed; its archive and bundled component licenses remain under
+ignored tooling/. Compiler and header provenance is in native-toolchain-lock.json.
+
+The contention probe uses the installed rendercanvas 2.7.2 textured cube example,
+BSD-2-Clause licensed. The original license and copyright notice are retained in
+licenses/rendercanvas-BSD-2-Clause.txt. Source identity is saved in
+results/native_dense/contention/summary.json. QAIRT SDK files are local-only
+under tooling/sdk/ and remain subject to their supplied Qualcomm license.

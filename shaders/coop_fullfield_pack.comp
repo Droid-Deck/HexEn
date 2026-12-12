@@ -1,0 +1,45 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+layout(local_size_x = 128) in;
+layout(set=0,binding=1,std430) writeonly buffer Planes { int8_t planes[]; };
+#ifdef CUBIC_PACK
+layout(set=0,binding=3,std430) readonly buffer Correction { int correction[]; };
+layout(set=0,binding=5,std430) readonly buffer Partial { int dots[]; };
+layout(set=0,binding=6,std430) readonly buffer CubicTable { uint16_t cubic[]; };
+#else
+layout(set=0,binding=0,std430) readonly buffer InputCodes { uint16_t codes[]; };
+#endif
+layout(push_constant) uniform Parameters {
+    uint rows, inner, columns, padded_rows;
+    int input_zero, output_zero;
+    float gain;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y*gl_NumWorkGroups.x*128;
+#ifdef CUBIC_PACK
+    uint count = p.rows*p.columns;
+    if (i >= count) return;
+    int dot = dots[i]+256*dots[count+i]+correction[i%p.columns];
+    precise float scaled = float(dot)*p.gain;
+    uint published = uint(clamp(int(roundEven(scaled))+p.output_zero, 0, 65535));
+    int code = int(cubic[published]);
+#else
+    uint count = p.rows*p.inner;
+    if (i >= count) return;
+    int code = int(codes[i]);
+#endif
+#ifdef INTERLEAVED
+    uint row = i/p.inner;
+    uint target = (row/32*64+row%32)*p.inner+i%p.inner;
+    uint high = target+32*p.inner;
+#else
+    uint target = i;
+    uint high = count+i;
+#endif
+    planes[target] = int8_t((code & 255)-128);
+    planes[high] = int8_t((code >> 8)-128);
+}

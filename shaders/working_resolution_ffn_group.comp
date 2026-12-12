@@ -1,0 +1,75 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#include "terminal_numeric.glsl"
+
+layout(local_size_x = 128) in;
+layout(set=0,binding=0,std430) readonly buffer Source { u16vec4 input_groups[]; };
+layout(set=0,binding=2,std430) readonly buffer Matrix { u16vec4 weight_groups[]; };
+#ifdef FFN_EXPAND
+layout(set=0,binding=4,std430) writeonly buffer Destination { uint16_t cubic[]; };
+layout(set=0,binding=6,std430) readonly buffer Publication { uint16_t cubic_table[]; };
+const uint INNER = 32, COLUMNS = 128;
+#else
+layout(set=0,binding=1,std430) readonly buffer Residual { float lifted[]; };
+layout(set=0,binding=3,std430) readonly buffer Gain { float scales[]; };
+layout(set=0,binding=4,std430) writeonly buffer Destination { float projected[]; };
+const uint INNER = 128, COLUMNS = 32;
+#endif
+layout(push_constant) uniform Shape { uint width; } p;
+
+int seed_units(uint magnitude, int shift, uint sign) {
+    uint units = (magnitude << uint(max(shift,0))) >> uint(clamp(-shift,0,31));
+    return sign == 0 ? int(units) : -int(units);
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID & 3u;
+    uint local_dot = gl_SubgroupID*16 + gl_SubgroupInvocationID/4;
+    uint col = gl_WorkGroupID.x*32 + local_dot;
+    uint row = gl_WorkGroupID.z*p.width + gl_WorkGroupID.y;
+    uint dst = row*COLUMNS+col;
+    uint acc = 0;
+#ifndef FFN_EXPAND
+    if (lane == 0) acc = half_code(lifted[dst]*scales[col]);
+    acc = subgroupShuffle(acc, gl_SubgroupInvocationID-lane);
+#endif
+
+    for (uint g = 0; g < INNER/16; ++g) {
+        uint k = g*4+lane;
+        uvec4 a = uvec4(input_groups[row*(INNER/4)+k]);
+        uvec4 b = uvec4(weight_groups[col*(INNER/4)+k]);
+        // Decoded E4 words carry magnitude, effective biased exponent and sign.
+        uvec4 magnitude = (a & 15u)*(b & 15u);
+        uvec4 exponents = ((a >> 4) & 15u) + ((b >> 4) & 15u) + 7u;
+        exponents = mix(exponents,uvec4(0),equal(magnitude,uvec4(0)));
+        uint product_max = max(max(exponents.x,exponents.y),max(exponents.z,exponents.w));
+        product_max = max(product_max,subgroupShuffleXor(product_max,2));
+        product_max = max(product_max,subgroupShuffleXor(product_max,1));
+
+        uint half_exp = (acc >> 10) & 31u;
+        uint seed = (acc & 1023u) + (half_exp == 0 ? 0u : 1024u);
+        uint seed_exp = max(half_exp,1u)+6u;
+        uint largest = max(product_max,seed == 0 ? 0u : seed_exp);
+        ivec4 shifts = ivec4(exponents)+7-int(largest);
+        uvec4 scaled = (magnitude << uvec4(max(shifts,ivec4(0)))) >> uvec4(clamp(-shifts,ivec4(0),ivec4(31)));
+        ivec4 signed_units = mix(ivec4(scaled),-ivec4(scaled),notEqual((a^b)&256u,uvec4(0)));
+        int total = signed_units.x+signed_units.y+signed_units.z+signed_units.w;
+        total += subgroupShuffleXor(total,2);
+        total += subgroupShuffleXor(total,1);
+        total += seed_units(seed,int(seed_exp)+3-int(largest),acc & 32768u);
+        float scale = uintBitsToFloat((largest+93u) << 23);
+        if (half_exp != 31) acc = half_code(float(total)*scale);
+    }
+    if (lane == 0) {
+#ifdef FFN_EXPAND
+        cubic[dst] = cubic_table[acc];
+#else
+        projected[dst] = half_value(acc);
+#endif
+    }
+}

@@ -1,0 +1,81 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_QCOM_cooperative_matrix_conversion : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#pragma use_vulkan_memory_model
+#include "terminal_numeric.glsl"
+
+layout(local_size_x = 64) in;
+layout(set=0,binding=1,std430) readonly buffer Packed { uint16_t packed_codes[]; };
+layout(set=0,binding=2,std430) readonly buffer Prior { float prior[]; };
+layout(set=0,binding=4,std430) writeonly buffer Context { uint context_words[]; };
+layout(set=0,binding=6,std430) readonly buffer Numeric { uint tables[]; };
+
+float sum64(float e[64]) {
+    float t[8];
+    for (uint k = 0; k < 8; ++k) {
+        float a = h(e[k]+e[k+8]), b = h(e[k+16]+e[k+24]);
+        float c = h(e[k+32]+e[k+40]), d = h(e[k+48]+e[k+56]);
+        t[k] = h(h(h(a+b)+c)+d);
+    }
+    float even = h(h(h(t[0]+t[2])+t[4])+t[6]);
+    float odd = h(h(h(t[1]+t[3])+t[5])+t[7]);
+    return h(even+odd);
+}
+
+void main() {
+    const uint M=64, K=8, N=32;
+    uint window = gl_WorkGroupID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint q_base = (window*64+lane)*32;
+    uint k_base = q_base+TOKENS*32;
+    uint v_base = (2*TOKENS+window*64)*32;
+    coopmat<float, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator> scores =
+        coopmat<float, gl_ScopeSubgroup, M, M, gl_MatrixUseAccumulator>(0.0);
+    for (uint k = 0; k < 32; k += K) {
+        float q[K], key[K];
+        for (uint i = 0; i < K; ++i) {
+            q[i] = half_value(uint(packed_codes[q_base+k+i]));
+            key[i] = half_value(uint(packed_codes[k_base+k+i]));
+        }
+        coopmat<float, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a;
+        coopmat<float, gl_ScopeSubgroup, K, M, gl_MatrixUseB> b;
+        vectorToCoopmatQCOM(q, a);
+        vectorToCoopmatQCOM(key, b);
+        scores = coopMatMulAdd(a, b, scores);
+    }
+    float weights[64];
+    coopmatToVectorQCOM(scores, weights);
+    for (uint i = 0; i < 64; ++i)
+        weights[i] = half_value(tables[EXP_TABLE+half_code(weights[i]+prior[lane*64+i])]);
+    float reciprocal = half_value(tables[RECIP_TABLE+half_code(sum64(weights))]);
+    coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> result =
+        coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(0.0);
+    for (uint k = 0; k < 64; k += K) {
+        float probability[K], values[K];
+        for (uint i = 0; i < K; ++i) {
+            probability[i] = half_value(tables[half_code(weights[k+i]*reciprocal)]);
+            values[i] = lane < N ? half_value(uint(packed_codes[v_base+(k+i)*32+lane])) : 0.0;
+        }
+        coopmat<float, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a;
+        coopmat<float, gl_ScopeSubgroup, K, N, gl_MatrixUseB> b;
+        vectorToCoopmatQCOM(probability, a);
+        vectorToCoopmatQCOM(values, b);
+        result = coopMatMulAdd(a, b, result);
+    }
+    float values[N];
+    coopmatToVectorQCOM(result, values);
+    int y = int(window/WINDOWS_X*8+lane/8)-4;
+    int x = int(window%WINDOWS_X*8+lane%8)-4;
+    if (x < 0 || x >= int(WIDTH) || y < 0 || y >= int(HEIGHT)) return;
+    uint dst = (uint(y)*WIDTH+uint(x))*16;
+    for (uint c = 0; c < N; c += 2) {
+        uint lo = tables[half_code(values[c])];
+        uint hi = tables[half_code(values[c+1])];
+        context_words[dst+c/2] = lo | (hi << 16);
+    }
+}

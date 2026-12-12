@@ -1,0 +1,27 @@
+#version 460
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+layout(local_size_x = 128) in;
+layout(set=0,binding=0,std430) readonly buffer Source { uint8_t rgb[]; };
+layout(set=0,binding=4,std430) writeonly buffer Destination { float proxy[]; };
+layout(push_constant) uniform Shape { uint source_width, width, pixels, scale_bits; } p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.pixels) return;
+    uint x = (i%p.width)*3, y = (i/p.width)*3;
+    uint base = (y*p.source_width+x)*3;
+    uvec3 total = uvec3(0);
+    for (uint dy = 0; dy < 3; ++dy) {
+        for (uint dx = 0; dx < 3; ++dx) {
+            uint j = base+(dy*p.source_width+dx)*3;
+            total += uvec3(uint(rgb[j]),uint(rgb[j+1]),uint(rgb[j+2]));
+        }
+    }
+    uvec3 codes = (total*65535u+1147u)/2295u;
+    vec3 reduced = vec3(codes)*uintBitsToFloat(p.scale_bits);
+    proxy[i*3] = reduced.x;
+    proxy[i*3+1] = reduced.y;
+    proxy[i*3+2] = reduced.z;
+}

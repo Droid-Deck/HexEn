@@ -1,0 +1,48 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#pragma use_vulkan_memory_model
+
+layout(local_size_x = 64) in;
+layout(set=0,binding=1,std430) readonly buffer InputPlanes { int8_t input_planes[]; };
+layout(set=0,binding=2,std430) readonly buffer Weights { int8_t weights[]; };
+layout(set=0,binding=3,std430) readonly buffer Correction { int correction[]; };
+layout(set=0,binding=4,std430) writeonly buffer HiddenPlanes { int8_t hidden_planes[]; };
+layout(set=0,binding=6,std430) readonly buffer CubicTable { uint16_t cubic[]; };
+layout(push_constant) uniform Parameters {
+    uint rows, inner, columns, padded_rows;
+    int input_zero, output_zero;
+    float gain;
+} p;
+
+const uint M = 64, N = 64, K = 32, ROWS = 32;
+shared int partial[M*N];
+
+void main() {
+    uint packed_row = gl_WorkGroupID.y*M;
+    uint column_base = gl_WorkGroupID.x*N;
+    coopmat<int, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> sum =
+        coopmat<int, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(0);
+    for (uint k = 0; k < p.inner; k += K) {
+        coopmat<int8_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a;
+        coopmat<int8_t, gl_ScopeSubgroup, K, N, gl_MatrixUseB> b;
+        coopMatLoad(a, input_planes, packed_row*p.inner+k, p.inner, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b, weights, k*p.columns+column_base, p.columns, gl_CooperativeMatrixLayoutRowMajor);
+        sum = coopMatMulAdd(a, b, sum);
+    }
+    coopMatStore(sum, partial, 0, N, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint i = gl_LocalInvocationID.x; i < ROWS*N; i += 64) {
+        uint column = column_base+i%N;
+        uint target = (packed_row+i/N)*p.columns+column;
+        int dot = partial[i]+256*partial[ROWS*N+i]+correction[column];
+        precise float scaled = float(dot)*p.gain;
+        uint code = uint(clamp(int(roundEven(scaled))+p.output_zero, 0, 65535));
+        int activated = int(cubic[code]);
+        hidden_planes[target] = int8_t((activated & 255)-128);
+        hidden_planes[target+ROWS*p.columns] = int8_t((activated >> 8)-128);
+    }
+}

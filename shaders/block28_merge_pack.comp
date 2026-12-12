@@ -1,0 +1,26 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#include "terminal_numeric.glsl"
+
+layout(local_size_x = 128) in;
+layout(set=0,binding=0,std430) readonly buffer Low { uint16_t projected[]; };
+layout(set=0,binding=1,std430) readonly buffer Skip { float raw2[]; };
+layout(set=0,binding=2,std430) readonly buffer Gains { float skip_gain[]; };
+layout(set=0,binding=3,std430) readonly buffer E4 { uint e4[]; };
+layout(set=0,binding=4,std430) writeonly buffer Prepared { uint16_t codes[]; };
+layout(set=0,binding=6,std430) readonly buffer Tables { uint tables[]; };
+
+void main() {
+    const uint channels = 32, width = 288, height = 256;
+    uint index = gl_GlobalInvocationID.x;
+    uint pixel = index/channels, channel = index%channels;
+    uint x = pixel%width, y = pixel/width;
+    uint low = ((y/2)*(width/2)+x/2)*channels+channel;
+    float main_value = half_value(uint(projected[low]));
+    float skip = half_value(e4[half_code(raw2[index])]);
+    precise float merged = fma(skip, skip_gain[channel], main_value);
+    uint raw = half_code(merged);
+    codes[index] = uint16_t(tables[65568u+raw]);
+    codes[height*width*channels+index] = uint16_t(raw);
+}

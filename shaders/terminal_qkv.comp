@@ -1,0 +1,38 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_QCOM_cooperative_matrix_conversion : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#pragma use_vulkan_memory_model
+#include "terminal_numeric.glsl"
+
+layout(local_size_x = 64) in;
+layout(set=0,binding=0,std430) readonly buffer Ffn { uint16_t ffn[]; };
+layout(set=0,binding=2,std430) readonly buffer Weights { float weights[]; };
+layout(set=0,binding=4,std430) writeonly buffer Projected { uint projected[]; };
+layout(set=0,binding=6,std430) readonly buffer Numeric { uint tables[]; };
+
+void main() {
+    const uint M=64, N=32, K=8;
+    uint row = gl_WorkGroupID.y*M+gl_SubgroupInvocationID;
+    uint plane = gl_WorkGroupID.x;
+    coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> sum =
+        coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(0.0);
+    for (uint k = 0; k < 32; k += K) {
+        float v[K];
+        for (uint i = 0; i < K; ++i) v[i] = half_value(tables[uint(ffn[row*32+k+i])]);
+        coopmat<float, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a;
+        coopmat<float, gl_ScopeSubgroup, K, N, gl_MatrixUseB> b;
+        vectorToCoopmatQCOM(v, a);
+        coopMatLoad(b, weights, k*96+plane*N, 96, gl_CooperativeMatrixLayoutRowMajor);
+        sum = coopMatMulAdd(a, b, sum);
+    }
+    float values[N];
+    coopmatToVectorQCOM(sum, values);
+    uint base = (plane*PIXELS+row)*16;
+    for (uint c = 0; c < N; c += 2)
+        projected[base+c/2] = half_code(values[c]) | (half_code(values[c+1]) << 16);
+}

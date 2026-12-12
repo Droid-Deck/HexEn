@@ -1,0 +1,58 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_QCOM_cooperative_matrix_conversion : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#pragma use_vulkan_memory_model
+
+layout(local_size_x = 64) in;
+layout(set=0,binding=1,std430) readonly buffer InputPlanes { int8_t input_planes[]; };
+layout(set=0,binding=2,std430) readonly buffer Weights { int8_t weights[]; };
+layout(set=0,binding=3,std430) readonly buffer Correction { int correction[]; };
+layout(set=0,binding=4,std430) writeonly buffer HiddenPlanes { uint hidden_words[]; };
+layout(set=0,binding=6,std430) readonly buffer CubicTable { uint16_t cubic[]; };
+layout(push_constant) uniform Parameters {
+    uint rows, inner, columns, padded_rows;
+    int input_zero, output_zero;
+    float gain;
+} p;
+
+const uint M = 64, N = 64, K = 32, ROWS = 32;
+
+void main() {
+    uint packed_row = gl_WorkGroupID.y*M;
+    uint column_base = gl_WorkGroupID.x*N;
+    coopmat<int8_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a;
+    coopmat<int8_t, gl_ScopeSubgroup, K, N, gl_MatrixUseB> b;
+    coopmat<int, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> sum =
+        coopmat<int, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(0);
+    coopMatLoad(a, input_planes, packed_row*p.inner, p.inner, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b, weights, column_base, p.columns, gl_CooperativeMatrixLayoutRowMajor);
+    sum = coopMatMulAdd(a, b, sum);
+    int row[N];
+    coopmatToVectorQCOM(sum, row);
+    uint lane = gl_SubgroupInvocationID;
+    uint position = ((packed_row+lane)*p.columns+column_base)/4;
+    for (uint c = 0; c < N; c += 4) {
+        int opposite0 = subgroupShuffleXor(row[c], ROWS);
+        int opposite1 = subgroupShuffleXor(row[c+1], ROWS);
+        int opposite2 = subgroupShuffleXor(row[c+2], ROWS);
+        int opposite3 = subgroupShuffleXor(row[c+3], ROWS);
+        if (lane < ROWS) {
+            ivec4 low = ivec4(row[c], row[c+1], row[c+2], row[c+3]);
+            ivec4 high = ivec4(opposite0, opposite1, opposite2, opposite3);
+            uint column = column_base+c;
+            ivec4 offsets = ivec4(correction[column], correction[column+1], correction[column+2], correction[column+3]);
+            precise vec4 scaled = vec4(low+256*high+offsets)*p.gain;
+            uvec4 code = uvec4(clamp(ivec4(roundEven(scaled))+p.output_zero, 0, 65535));
+            uvec4 activated = uvec4(cubic[code.x], cubic[code.y], cubic[code.z], cubic[code.w]);
+            uvec4 lower = (activated & 255u) ^ 128u;
+            uvec4 upper = (activated >> 8) ^ 128u;
+            hidden_words[position+c/4] = lower.x | (lower.y << 8) | (lower.z << 16) | (lower.w << 24);
+            hidden_words[position+(ROWS*p.columns+c)/4] = upper.x | (upper.y << 8) | (upper.z << 16) | (upper.w << 24);
+        }
+    }
+}

@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hexen"
+version = "1.0.0"
+description = "HexEn (Hexagon Neural Visual Enhancer): Real-time DLSS 5 Preset B & Preset A on Qualcomm Hexagon V81 NPU + Oryon ARM64 NEON"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26.0",
+    "Pillow>=10.0.0",
+    "scipy>=1.11.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "onnx",
+    "onnxruntime-qnn",
+    "psutil",
+]
+
+[project.scripts]
+hexen-onboard = "scripts.onboard_dlss5:main"
+hexen-convert = "scripts.convert_dlss5_weights:main"
+hexen-overlay = "scripts.run_universal_overlay:main"
+hexen-check = "scripts.check_dependencies:main"
+nrprobe = "nrprobe.cli:main"
+
+[tool.setuptools]
+packages = ["nrprobe", "scripts"]

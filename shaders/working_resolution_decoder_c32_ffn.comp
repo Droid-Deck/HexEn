@@ -1,0 +1,150 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#ifdef FFN_VECTOR_IO
+#extension GL_QCOM_cooperative_matrix_conversion : require
+#endif
+#pragma use_vulkan_memory_model
+#include "terminal_numeric.glsl"
+
+const uint M = 64, N = 32, K = 8, HIDDEN = 128;
+layout(local_size_x = 64) in;
+layout(set=0,binding=0,std430) readonly buffer Input { float input_e4[]; };
+layout(set=0,binding=1,std430) readonly buffer Residual { float residual[]; };
+layout(set=0,binding=2,std430) readonly buffer Weights { float weights[]; };
+layout(set=0,binding=3,std430) readonly buffer Gain { float gain[]; };
+layout(set=0,binding=4,std430) writeonly buffer RawOutput { float raw[]; };
+layout(set=0,binding=5,std430) writeonly buffer PublishedOutput { float published[]; };
+layout(set=0,binding=6,std430) readonly buffer Publication { float publication[]; };
+#ifdef FFN_CAPTURE
+layout(set=0,binding=7,std430) writeonly buffer HiddenCapture { float captured[]; };
+#endif
+layout(push_constant) uniform Parameters { uint rows; } p;
+
+#ifdef FFN_PACKED_VECTORS
+// E4 values are exact binary16 values. Give the contraction distinct scratch.
+shared uint hidden_pairs[M*HIDDEN/2];
+shared float local_values[M*N];
+#else
+// Reuse the expanded field for the contraction tile after its last read.
+shared float local_values[M*HIDDEN];
+#endif
+
+void main() {
+    uint row_base = gl_WorkGroupID.y*M;
+    for (uint column = 0; column < HIDDEN; column += N) {
+        coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> sum =
+            coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(0.0);
+        for (uint k = 0; k < N; k += K) {
+            coopmat<float, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a;
+            coopmat<float, gl_ScopeSubgroup, K, N, gl_MatrixUseB> b;
+            coopMatLoad(a, input_e4, row_base*N+k, N, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, weights, k*HIDDEN+column, HIDDEN, gl_CooperativeMatrixLayoutRowMajor);
+            sum = coopMatMulAdd(a, b, sum);
+        }
+#if defined(FFN_VECTOR_IO)
+        float dots[N];
+        coopmatToVectorQCOM(sum, dots);
+        uint row = gl_SubgroupInvocationID;
+#ifdef FFN_PACKED_VECTORS
+        for (uint i = 0; i < N; i += 2) {
+            uint dst = row*HIDDEN+column+i;
+            vec2 value = vec2(0.0);
+            if (row_base+row < p.rows)
+                value = vec2(publication[65536u+half_code(dots[i])],publication[65536u+half_code(dots[i+1])]);
+            hidden_pairs[dst/2] = packHalf2x16(value);
+#ifdef FFN_CAPTURE
+            captured[row_base*HIDDEN+dst] = value.x;
+            captured[row_base*HIDDEN+dst+1] = value.y;
+#endif
+        }
+#else
+        for (uint i = 0; i < N; ++i) {
+            uint dst = row*HIDDEN+column+i;
+            float value = row_base+row < p.rows ? publication[65536u+half_code(dots[i])] : 0.0;
+            local_values[dst] = value;
+#ifdef FFN_CAPTURE
+            captured[row_base*HIDDEN+dst] = value;
+#endif
+        }
+#endif
+#else
+#ifdef FFN_CONTIGUOUS_TILES
+        uint tile_base = column*M;
+        coopMatStore(sum, local_values, tile_base, N, gl_CooperativeMatrixLayoutRowMajor);
+#else
+        coopMatStore(sum, local_values, column, HIDDEN, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+        barrier();
+        for (uint i = gl_LocalInvocationIndex; i < M*N; i += 64) {
+            uint row = i/N;
+            uint dst = row*HIDDEN+column+i%N;
+#ifdef FFN_CONTIGUOUS_TILES
+            uint slot = tile_base+i;
+#else
+            uint slot = dst;
+#endif
+            float value = row_base+row < p.rows ? publication[65536u+half_code(local_values[slot])] : 0.0;
+            local_values[slot] = value;
+#ifdef FFN_CAPTURE
+            captured[row_base*HIDDEN+dst] = value;
+#endif
+        }
+        barrier();
+#endif
+    }
+#ifdef FFN_VECTOR_IO
+    barrier();
+#endif
+
+    coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> sum =
+        coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(0.0);
+    for (uint k = 0; k < HIDDEN; k += K) {
+        coopmat<float, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a;
+        coopmat<float, gl_ScopeSubgroup, K, N, gl_MatrixUseB> b;
+#if defined(FFN_VECTOR_IO)
+        float inputs[K];
+#ifdef FFN_PACKED_VECTORS
+        for (uint i = 0; i < K; i += 2) {
+            vec2 pair = unpackHalf2x16(hidden_pairs[(gl_SubgroupInvocationID*HIDDEN+k+i)/2]);
+            inputs[i] = pair.x;
+            inputs[i+1] = pair.y;
+        }
+#else
+        for (uint i = 0; i < K; ++i)
+            inputs[i] = local_values[gl_SubgroupInvocationID*HIDDEN+k+i];
+#endif
+        vectorToCoopmatQCOM(inputs,a);
+#elif defined(FFN_CONTIGUOUS_TILES)
+        uint tile = (k/N)*M*N+k%N;
+        coopMatLoad(a, local_values, tile, N, gl_CooperativeMatrixLayoutRowMajor);
+#else
+        coopMatLoad(a, local_values, k, HIDDEN, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+        coopMatLoad(b, weights, N*HIDDEN+k*N, N, gl_CooperativeMatrixLayoutRowMajor);
+        sum = coopMatMulAdd(a, b, sum);
+    }
+    barrier();
+#ifdef FFN_VECTOR_IO
+    float narrowed_dots[N];
+    coopmatToVectorQCOM(sum,narrowed_dots);
+    for (uint i = 0; i < N; ++i)
+        local_values[gl_SubgroupInvocationID*N+i] = narrowed_dots[i];
+#else
+    coopMatStore(sum, local_values, 0u, N, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+    barrier();
+    for (uint i = gl_LocalInvocationIndex; i < M*N; i += 64) {
+        uint dst = row_base*N+i;
+        float value = 0.0;
+        if (row_base+i/N < p.rows) {
+            precise float scaled = residual[dst]*gain[i%N];
+            precise float seeded = local_values[i]+h(scaled);
+            value = h(seeded);
+        }
+        raw[dst] = value;
+        published[dst] = publication[half_code(value)];
+    }
+}

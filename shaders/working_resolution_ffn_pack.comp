@@ -1,0 +1,16 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#include "terminal_numeric.glsl"
+
+layout(local_size_x = 256) in;
+layout(set=0,binding=0,std430) readonly buffer Source { float lifted[]; };
+layout(set=0,binding=4,std430) writeonly buffer Destination { uint16_t codes[]; };
+layout(set=0,binding=6,std430) readonly buffer Publication { uint16_t lookup[]; };
+layout(push_constant) uniform Range { uint count; } p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < p.count) codes[i] = lookup[half_code(lifted[i])];
+}

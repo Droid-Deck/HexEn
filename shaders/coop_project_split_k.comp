@@ -1,0 +1,36 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#pragma use_vulkan_memory_model
+
+layout(local_size_x = 64) in;
+layout(set=0,binding=1,std430) readonly buffer Planes { int8_t planes[]; };
+layout(set=0,binding=2,std430) readonly buffer Weights { int8_t weights[]; };
+layout(set=0,binding=5,std430) writeonly buffer PartialDots { int dots[]; };
+layout(push_constant) uniform Parameters {
+    uint rows, inner, columns, padded_rows;
+    int input_zero, output_zero;
+    float gain;
+} p;
+
+const uint M = 64, N = 64, K = 32, PARTS = 4;
+
+void main() {
+    uint row = gl_WorkGroupID.y*M;
+    uint column = gl_WorkGroupID.x*N;
+    uint slice = p.inner/PARTS;
+    uint first = gl_WorkGroupID.z*slice;
+    coopmat<int, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> sum =
+        coopmat<int, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(0);
+    for (uint k = first; k < first+slice; k += K) {
+        coopmat<int8_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a;
+        coopmat<int8_t, gl_ScopeSubgroup, K, N, gl_MatrixUseB> b;
+        coopMatLoad(a, planes, row*p.inner+k, p.inner, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b, weights, k*p.columns+column, p.columns, gl_CooperativeMatrixLayoutRowMajor);
+        sum = coopMatMulAdd(a, b, sum);
+    }
+    uint block = gl_WorkGroupID.z*2*p.padded_rows;
+    coopMatStore(sum, dots, (block+row)*p.columns+column, p.columns, gl_CooperativeMatrixLayoutRowMajor);
+}

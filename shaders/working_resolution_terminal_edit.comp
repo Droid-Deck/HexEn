@@ -1,0 +1,62 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_QCOM_cooperative_matrix_conversion : require
+#pragma use_vulkan_memory_model
+#include "terminal_numeric.glsl"
+
+layout(local_size_x = 64) in;
+layout(set=0,binding=0,std430) readonly buffer Context { float context[]; };
+layout(set=0,binding=1,std430) readonly buffer Residual { float residual[]; };
+layout(set=0,binding=2,std430) readonly buffer ProjectionWeights { float projection[]; };
+layout(set=0,binding=3,std430) readonly buffer Gain { float gain[]; };
+layout(set=0,binding=4,std430) writeonly buffer HeadOutput { float head[]; };
+layout(set=0,binding=5,std430) readonly buffer HeadWeights { vec4 head_weights[32]; };
+layout(set=0,binding=6,std430) readonly buffer Proxy { float proxy[]; };
+layout(set=0,binding=7,std430) writeonly buffer Edit { float edit[]; };
+#ifdef RAW_CAPTURE
+layout(set=0,binding=8,std430) writeonly buffer Capture { float raw_capture[]; };
+#endif
+layout(push_constant) uniform Shape { uint valid_pixels; } p;
+
+void main() {
+    const uint M = 64, N = 32, K = 8;
+    uint first = gl_WorkGroupID.y*M;
+    uint row = first+gl_SubgroupInvocationID;
+    coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> sum =
+        coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(0.0);
+    for (uint k = 0; k < N; k += K) {
+        coopmat<float, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a;
+        coopmat<float, gl_ScopeSubgroup, K, N, gl_MatrixUseB> b;
+        coopMatLoad(a, context, first*N+k, N, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b, projection, k*N, N, gl_CooperativeMatrixLayoutRowMajor);
+        sum = coopMatMulAdd(a, b, sum);
+    }
+    float dots[N];
+    coopmatToVectorQCOM(sum,dots);
+#ifndef RAW_CAPTURE
+    if (row >= p.valid_pixels) return;
+#endif
+    precise vec4 display_sum = vec4(0.0);
+    for (uint i = 0; i < N; ++i) {
+        precise float scaled = residual[row*N+i]*gain[i];
+        precise float seeded = dots[i]+h(scaled);
+        float value = h(seeded);
+#ifdef RAW_CAPTURE
+        raw_capture[row*N+i] = value;
+#endif
+        display_sum = display_sum + value*head_weights[i];
+    }
+    if (row >= p.valid_pixels) return;
+    for (uint channel = 0; channel < 3; ++channel) {
+        uint dst = row*3+channel;
+        float code = h(display_sum[channel]+0.0);
+        head[dst] = code;
+        precise float center = fma(proxy[dst],0.125,-0.0625);
+        precise float inner = fma(code,0.03125,center);
+        precise float raw = inner*8.0+0.5;
+        edit[dst] = raw-proxy[dst];
+    }
+}

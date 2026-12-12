@@ -1,0 +1,53 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_QCOM_cooperative_matrix_conversion : require
+#pragma use_vulkan_memory_model
+#include "terminal_numeric.glsl"
+
+const uint M = 64, N = 32, K = 8, HIDDEN = 128;
+layout(local_size_x = 64) in;
+layout(set=0,binding=0,std430) readonly buffer Hidden { u16vec4 hidden_groups[]; };
+layout(set=0,binding=1,std430) readonly buffer Residual { float lifted[]; };
+layout(set=0,binding=2,std430) readonly buffer Weight { float weights[]; };
+layout(set=0,binding=3,std430) readonly buffer Gain { float scales[]; };
+layout(set=0,binding=4,std430) writeonly buffer Output { float raw[]; };
+layout(push_constant) uniform Shape { uint rows; } p;
+
+vec4 decode_e4(uvec4 code) {
+    uvec4 exponent = (code >> 4) & 15u;
+    vec4 value = vec4(code & 15u) * uintBitsToFloat((exponent + 117u) << 23);
+    return mix(value, -value, notEqual(code & 256u, uvec4(0)));
+}
+
+void main() {
+    uint base = gl_WorkGroupID.y * M;
+    if (base + M > p.rows) return;
+    uint row = base + gl_SubgroupInvocationID;
+    coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> sum =
+        coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(0.0);
+    for (uint k = 0u; k < HIDDEN; k += K) {
+        uint at = (row * HIDDEN + k) / 4u;
+        vec4 lo = decode_e4(uvec4(hidden_groups[at]));
+        vec4 hi = decode_e4(uvec4(hidden_groups[at + 1u]));
+        float row_values[K] = float[K](lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w);
+        coopmat<float, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a;
+        coopmat<float, gl_ScopeSubgroup, K, N, gl_MatrixUseB> b;
+        vectorToCoopmatQCOM(row_values, a);
+        coopMatLoad(b, weights, k * N, N, gl_CooperativeMatrixLayoutRowMajor);
+        sum = coopMatMulAdd(a, b, sum);
+    }
+    float dots[N];
+    coopmatToVectorQCOM(sum, dots);
+    for (uint i = 0u; i < N; ++i) {
+        uint dst = row * N + i;
+        precise float seed = h(lifted[dst] * scales[i]);
+        precise float value = dots[i] + seed;
+        raw[dst] = h(value);
+    }
+}
+

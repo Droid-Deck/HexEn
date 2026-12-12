@@ -1,0 +1,39 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "terminal_numeric.glsl"
+
+layout(local_size_x = 128) in;
+layout(set=0,binding=0,std430) readonly buffer Source { u16vec4 input_groups[]; };
+layout(set=0,binding=2,std430) readonly buffer Matrix { u16vec4 weight_groups[]; };
+layout(set=0,binding=4,std430) writeonly buffer Destination { uint16_t cubic[]; };
+layout(set=0,binding=6,std430) readonly buffer Publication { uint16_t cubic_table[]; };
+layout(push_constant) uniform Shape { uint width; } p;
+
+vec4 products(uvec4 a, uvec4 b) {
+    uvec4 magnitude = (a & 15u) * (b & 15u);
+    uvec4 exp_sum = ((a >> 4) & 15u) + ((b >> 4) & 15u);
+    // Each product is exactly representable in binary32. The E4 words express
+    // magnitude * 2^(effective exponent - 10), with a separate sign bit.
+    vec4 value = vec4(magnitude) * uintBitsToFloat((exp_sum + 107u) << 23);
+    return mix(value, -value, notEqual((a ^ b) & 256u, uvec4(0)));
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID & 3u;
+    uint local_dot = gl_SubgroupID * 16u + gl_SubgroupInvocationID / 4u;
+    uint col = gl_WorkGroupID.x * 32u + local_dot;
+    uint row = gl_WorkGroupID.z * p.width + gl_WorkGroupID.y;
+    uint a = row * 8u + lane;
+    uint b = col * 8u + lane;
+    vec4 first = products(uvec4(input_groups[a]), uvec4(weight_groups[b]));
+    vec4 last = products(uvec4(input_groups[a+4u]), uvec4(weight_groups[b+4u]));
+    precise float sum = ((first.x + first.y) + (first.z + first.w)) +
+                        ((last.x + last.y) + (last.z + last.w));
+    sum += subgroupShuffleXor(sum, 2);
+    sum += subgroupShuffleXor(sum, 1);
+    if (lane == 0) cubic[row * 128u + col] = cubic_table[half_code(sum)];
+}

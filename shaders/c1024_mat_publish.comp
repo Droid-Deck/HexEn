@@ -1,0 +1,56 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_QCOM_cooperative_matrix_conversion : require
+#pragma use_vulkan_memory_model
+#include "terminal_numeric.glsl"
+
+layout(local_size_x = 64) in;
+layout(set=0,binding=0,std430) readonly buffer Input { float input_e4[]; };
+layout(set=0,binding=1,std430) readonly buffer ResidualInput { float residual_e4[]; };
+layout(set=0,binding=2,std430) readonly buffer Weights { float weights[]; };
+layout(set=0,binding=3,std430) readonly buffer Gain { float gain[]; };
+layout(set=0,binding=4,std430) writeonly buffer Output { float output_values[]; };
+layout(set=0,binding=6,std430) readonly buffer Publication { float publication[]; };
+layout(push_constant) uniform Parameters { uint inner, columns, rows, mode; } p;
+
+void main() {
+    const uint M = 64, N = 32, K = 8;
+    uint row_base = gl_WorkGroupID.y*M;
+    uint row = row_base+gl_SubgroupInvocationID;
+    uint column = gl_WorkGroupID.x*N;
+    coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> sum =
+        coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(0.0);
+    for (uint k = 0; k < p.inner; k += K) {
+        coopmat<float, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a;
+        coopmat<float, gl_ScopeSubgroup, K, N, gl_MatrixUseB> b;
+#ifdef DIRECT_A
+        coopMatLoad(a, input_e4, row_base*p.inner+k, p.inner, gl_CooperativeMatrixLayoutRowMajor);
+#else
+        float values[K];
+        for (uint i = 0; i < K; ++i) values[i] = input_e4[row*p.inner+k+i];
+        vectorToCoopmatQCOM(values, a);
+#endif
+        coopMatLoad(b, weights, k*p.columns+column, p.columns, gl_CooperativeMatrixLayoutRowMajor);
+        sum = coopMatMulAdd(a, b, sum);
+    }
+    float dots[N];
+    coopmatToVectorQCOM(sum, dots);
+    for (uint i = 0; i < N; ++i) {
+        float value = 0.0;
+        if (row < p.rows) {
+            if (p.mode == 0) {
+                value = publication[65536u+half_code(dots[i])];
+            } else if (p.mode == 1) {
+                precise float scaled = residual_e4[row*p.columns+column+i]*gain[column+i];
+                precise float seeded = dots[i]+h(scaled);
+                value = publication[half_code(seeded)];
+            } else {
+                value = h(dots[i]);
+            }
+        }
+        output_values[row*p.columns+column+i] = value;
+    }
+}

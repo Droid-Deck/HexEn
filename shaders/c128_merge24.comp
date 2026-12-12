@@ -1,0 +1,19 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "terminal_numeric.glsl"
+
+layout(local_size_x = 256) in;
+layout(set=0,binding=0,std430) readonly buffer Low { float low[]; };
+layout(set=0,binding=1,std430) readonly buffer Owners { float owners[]; };
+layout(set=0,binding=3,std430) readonly buffer Gain { float gain[]; };
+layout(set=0,binding=4,std430) writeonly buffer Merged { float merged[]; };
+layout(set=0,binding=6,std430) readonly buffer Publication { float publication[]; };
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    uint row = index/128;
+    uint channel = index%128;
+    uint parent = (row/72/2*36+(row%72)/2)*128+channel;
+    float skip = owners[32*36*256+index];
+    merged[index] = publication[half_code(fma(skip, gain[channel], low[parent]))];
+}

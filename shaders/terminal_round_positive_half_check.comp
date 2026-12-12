@@ -1,0 +1,13 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "terminal_round_positive_half.glsl"
+
+layout(local_size_x = 64) in;
+layout(set=0,binding=0,std430) readonly buffer Inputs { float inputs[]; };
+layout(set=0,binding=4,std430) writeonly buffer Outputs { uint results[]; };
+layout(push_constant) uniform Count { uint count; };
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index < count) results[index] = floatBitsToUint(round_positive_half_sum(inputs[index]));
+}

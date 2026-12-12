@@ -1,0 +1,45 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#include "terminal_numeric.glsl"
+
+layout(local_size_x = 64) in;
+layout(set=0,binding=1,std430) readonly buffer Projected { float projected[]; };
+layout(set=0,binding=2,std430) readonly buffer Temperature { float temp[]; };
+layout(set=0,binding=4,std430) writeonly buffer Packed { float packed_values[]; };
+layout(set=0,binding=6,std430) readonly buffer Numeric { float tables[]; };
+
+float inverse_norm(float value, uint channel, uint token_lane) {
+    float partner = subgroupShuffleXor(value, 16);
+    float low = channel < 16 ? value : partner;
+    float high = channel < 16 ? partner : value;
+    precise float low_square = low*low;
+    float sum = h(low_square+h(high*high));
+    for (uint stride = 8; stride > 0; stride >>= 1)
+        sum = h(sum+subgroupShuffleXor(sum, stride));
+    return tables[NORM_TABLE+half_code(subgroupShuffle(sum, token_lane))];
+}
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint channel = lane%32;
+    uint token = gl_WorkGroupID.y*2+lane/32;
+    uint dst = head*3*128*32+token*32+channel;
+    float q = 0.0, k = 0.0, v = 0.0;
+    if (token < 96) {
+        uint src = token*3072+head*96+channel;
+        q = projected[src];
+        k = projected[src+32];
+        float qi = inverse_norm(q, channel, lane-channel);
+        float ki = inverse_norm(k, channel, lane-channel);
+        q = tables[half_code(h(h(q*qi)*5.65625)*temp[head])];
+        k = tables[half_code(k*ki)];
+        v = tables[half_code(projected[src+64])];
+    }
+    packed_values[dst] = q;
+    packed_values[dst+128*32] = k;
+    packed_values[dst+2*128*32] = v;
+}

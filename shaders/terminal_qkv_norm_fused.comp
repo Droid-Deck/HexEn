@@ -1,0 +1,83 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_QCOM_cooperative_matrix_conversion : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#pragma use_vulkan_memory_model
+#include "terminal_numeric.glsl"
+
+layout(local_size_x = 256) in;
+layout(set=0,binding=0,std430) readonly buffer Ffn { uint16_t ffn[]; };
+layout(set=0,binding=2,std430) readonly buffer Weights { float weights[]; };
+layout(set=0,binding=3,std430) readonly buffer Controls { float temperature; };
+layout(set=0,binding=4,std430) writeonly buffer Packed { uint16_t packed_codes[]; };
+layout(set=0,binding=6,std430) readonly buffer Numeric { uint tables[]; };
+
+// Matrix lanes write one token each, then normalization lanes read consecutive
+// channels. Padding the token stride separates adjacent channel pairs in LDS.
+shared uint projected[3][16][65];
+
+float inverse_norm(float value, uint channel, uint token_lane) {
+    float partner = subgroupShuffleXor(value, 16);
+    float low = channel < 16 ? value : partner;
+    float high = channel < 16 ? partner : value;
+    precise float low_square = low*low;
+    float sum = h(low_square+h(high*high));
+    for (uint stride = 8; stride > 0; stride >>= 1)
+        sum = h(sum+subgroupShuffleXor(sum, stride));
+    return half_value(tables[NORM_TABLE+half_code(subgroupShuffle(sum, token_lane))]);
+}
+
+void main() {
+    const uint M=64, N=32, K=8;
+    uint window = gl_WorkGroupID.x;
+    uint lane = gl_SubgroupInvocationID;
+    uint plane = gl_SubgroupID;
+    int y = int(window/WINDOWS_X*8+lane/8)-4;
+    int x = int(window%WINDOWS_X*8+lane%8)-4;
+    bool valid = x >= 0 && x < int(WIDTH) && y >= 0 && y < int(HEIGHT);
+    uint row = valid ? uint(y)*WIDTH+uint(x) : 0;
+    if (plane < 3) {
+        coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> sum =
+            coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(0.0);
+        for (uint k = 0; k < 32; k += K) {
+            float inputs[K];
+            for (uint i = 0; i < K; ++i)
+                inputs[i] = valid ? half_value(tables[uint(ffn[row*32+k+i])]) : 0.0;
+            coopmat<float, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a;
+            coopmat<float, gl_ScopeSubgroup, K, N, gl_MatrixUseB> b;
+            vectorToCoopmatQCOM(inputs, a);
+            coopMatLoad(b, weights, k*96+plane*N, 96, gl_CooperativeMatrixLayoutRowMajor);
+            sum = coopMatMulAdd(a, b, sum);
+        }
+        float values[N];
+        coopmatToVectorQCOM(sum, values);
+        for (uint c = 0; c < N; c += 2)
+            projected[plane][c/2][lane] = valid ? half_code(values[c]) | (half_code(values[c+1]) << 16) : 0;
+    }
+    barrier();
+
+    uint channel = lane%32;
+    uint token_lane = lane-channel;
+    uint shift = (channel&1u)*16;
+    for (uint start = 0; start < 64; start += 8) {
+        uint token = start+plane*2+lane/32;
+        uint physical = (token&32u)|((token&4u)<<2)|((token&24u)>>1)|(token&3u);
+        uint query = (window*64+token)*32+channel;
+        uint key = (TOKENS+window*64+physical)*32+channel;
+        uint value = key+TOKENS*32;
+        float q = half_value((projected[0][channel/2][token] >> shift)&65535u);
+        float k = half_value((projected[1][channel/2][token] >> shift)&65535u);
+        uint v = (projected[2][channel/2][token] >> shift)&65535u;
+        float qi = inverse_norm(q, channel, token_lane);
+        float ki = inverse_norm(k, channel, token_lane);
+        packed_codes[query] = uint16_t(tables[half_code(h(q*qi)*temperature)]);
+        packed_codes[key] = uint16_t(tables[half_code(k*ki)]);
+        packed_codes[value] = uint16_t(tables[v]);
+    }
+}

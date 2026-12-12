@@ -1,0 +1,20 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "terminal_numeric.glsl"
+
+layout(local_size_x = 128) in;
+layout(set=0,binding=0,std430) readonly buffer TerminalState { float raw[]; };
+layout(set=0,binding=2,std430) readonly buffer HeadWeights { vec4 weights[32]; };
+layout(set=0,binding=4,std430) writeonly buffer ValidHead { float rgb[]; };
+layout(push_constant) uniform Shape { uint width, height, stride; } p;
+
+void main() {
+    uint pixel = gl_GlobalInvocationID.x;
+    if (pixel >= p.width*p.height) return;
+    uint start = (pixel/p.width*p.stride + pixel%p.width)*32;
+    precise vec4 sum = vec4(0.0);
+    for (uint k = 0; k < 32; ++k) sum = sum + raw[start+k]*weights[k];
+    rgb[pixel*3] = h(sum.x+0.0);
+    rgb[pixel*3+1] = h(sum.y+0.0);
+    rgb[pixel*3+2] = h(sum.z+0.0);
+}

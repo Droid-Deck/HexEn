@@ -1,0 +1,233 @@
+# HexEn — Build, Onboarding, Key Findings, & Public Publishing Guide
+
+This document explains how to build **HexEn** (*Hex*agon Neural Visual *En*hancer) from a clean checkout, how end users onboard their own local NVIDIA DLSS 5 weights (with **zero proprietary NVIDIA assets** shipped in this repository), the most important silicon & mathematical findings preserved in the repo, and the step-by-step pre-release audit and publishing checklist for making the repository public.
+
+---
+
+## 1. Repository Structure
+
+```text
+HexEn/
+├── README.md                          # Project overview, live V81 benchmarks, quickstart, hotkeys
+├── QUICKSTART.md                      # 1-page zero-installer user guide (copy anywhere -> onboard -> play)
+├── AGENTS.md                          # AI coding agent & automation runbook (CLI contracts, exit codes, invariants)
+├── BUILD_AND_PUBLISHING.md            # This guide: build, portable dist, BYO onboarding, findings, & release runbook
+├── HexEn.cmd / HexEn.ps1              # 1-click launchers + automatic first-run .venv bootstrap & BYO onboarding
+├── Onboard-DLSS5.cmd / Check-System.cmd # Double-clickable DLSS 5 file-picker onboarding & driver readiness checkers
+├── LICENSE / NOTICE                   # MIT License & third-party attributions (OpenDLSS-NR, nlohmann/json, etc.)
+├── pyproject.toml / requirements.txt  # Minimal Python package metadata (numpy, Pillow, scipy)
+├── .gitignore                         # Strict guard excluding all weights, DLLs, bins, dist/, captures, & local SDKs
+│
+├── models/                            # User-onboarded Hexagon V81 bundles (gitignored except models/README.md)
+│   └── README.md                      # Explains automatic Model Family tab discovery in the Insert HUD
+│
+├── scripts/                           # Core HexEn CLI entrypoints & V3.6 algebraic Hexagon V81 shapers
+│   ├── build_portable_dist.py         # Builds zero-installer dist/HexEn-Portable (+ .zip) with prebuilt bin/*.exe
+│   ├── onboard_dlss5.py               # Interactive file-picker / CLI BYO weight onboarding wizard
+│   ├── convert_dlss5_weights.py       # Public BYO converter & multi-graph QNN HTP V81 compiler (Preset B / A / both)
+│   ├── run_universal_overlay.py       # Self-building click-through DirectComposition + Hexagon V81 overlay launcher
+│   ├── check_dependencies.py          # Windows 11 ARM64 / Hexagon V81 / Adreno / QAIRT / Clang++ preflight auditor
+│   ├── verify_project_health.py       # Repo hygiene, PE32+ parser, >143 dB FP32 equivalence, & bundle verifier
+│   ├── export_teacher_v35_exact.py    # Preset B (31-blk) V3.6 Split-Alpha SmoothQuant + Gelu + W4-MSE shaper
+│   ├── export_teacher_v35_preseta.py  # Preset A (71-blk) V3.6 ALL-71 U16 + M4_bprep_win1 + V_h convex-hull shaper
+│   ├── export_teacher_*.py            # Base QNN HTP V81 builders & pyramid/CLE fusion primitives
+│   └── archive/                       # Historical silicon probes, ablation scripts, & student experiments
+│
+├── native/                            # Self-contained ARM64 NEON + QNN HTP V81 + DirectComposition C++17 engine
+│   ├── universal_hexagon_overlay.cpp  # Self-healing WGC/DXGI capture + Hexagon V81 + w×(h+2) DComp overlay
+│   ├── unified_overlay_panel.hpp      # Floating Insert HUD (1x+2x ladder, Preset B/A tabs, Split-Screen A/B wipe)
+│   ├── universal_teacher_engine.hpp   # Oryon ARM64 FP16 NEON W_lift, vld4q_u16 decoder, Surface-Match & 4-Tap JBU
+│   ├── teacher_v35_unified_bench.cpp  # Multi-graph QNN HTP V81 compiler, latency bencher, & live PSNR verifier
+│   ├── qnn_ion_shm.hpp                # Zero-copy FastRPC cached ION shared memory (libcdsprpc.dll heap 25)
+│   ├── qnn_dep_check.hpp              # Native Win32 driver/SDK auditor & portable QAIRT SDK directory resolver
+│   ├── third_party/json.hpp           # Vendored nlohmann/json single-header (MIT — zero external header setup)
+│   └── archive/                       # Historical OpenCL, Vulkan, & block-level Hexagon probe C++ sources
+│
+├── nrprobe/                           # Python core library: data-only PE32+ parser, DLSS 5 layouts, dep auditor
+├── docs/                              # Architecture & SOTA engineering docs + preserved research chronicle
+│   ├── images/                        # Official banner (`hexen_logo.png`), wordmark (`hexen_logo_wordmark.png`), & `1280x640` Social Preview (`hexen_social_preview.png`)
+│   ├── SNAPDRAGON_X2_EE_SILICON_REVIEW.md # Full Snapdragon X2 Elite Extreme hardware review & scorecard (Antigravity & NEON)
+│   ├── HEXEN_PROJECT_BRIEF.md         # Official HexEn project brief, software requirements, & X2 EE review
+│   ├── BYO_DLSS5_GUIDE.md             # User guide for converting nvngx_dlssnr.dll & custom calibration
+│   ├── HEXAGON_V81_X2EE_DLSS5_SOTA.md # Living Hexagon V81 & Snapdragon X2 EE optimization playbook
+│   ├── OPTISCALER_NR_RESOLUTION.md    # OptiScaler dynamic Tensor Core scaling vs Hexagon multi-graph ladders
+│   └── research/                      # All 28 preserved historical silicon studies + provenance locks (see README)
+├── tests/                             # Automated unit tests (passes on clean zero-weight clones & dev machines)
+├── licenses/                          # Third-party open-source licenses (including nlohmann-json-MIT.txt)
+├── shaders/                           # Historical Adreno WGSL/GLSL compute shader experiments
+└── capture/                           # Standalone x64 capture reference documentation
+```
+
+Gitignored local-only folders created on a user/developer machine (never committed):
+- `.venv/` — local Python virtual environment
+- `tooling/` — optional local QAIRT SDK (`tooling/sdk/qairt/<ver>`) & `llvm-mingw` ARM64 toolchain (`tooling/native_toolchain/`)
+- `models/*` *(except `models/README.md`)* — locally compiled Hexagon V81 multi-graph bundles (`context.bin`, `weights_g_*.bin`)
+- `results/` — compiled host `.exe` build outputs (`results/universal_hexagon_overlay/`, `results/teacher_hexagon_v35/`) & local benchmark logs
+- `dist/`, `bin/` — locally staged zero-installer portable distribution (`dist/HexEn-Portable`, `dist/HexEn-Portable-win-arm64.zip`)
+- `assets/`, `exports/`, `upstream/`, `docs/source-snapshots/` — local-only development inputs and reference snapshots
+
+---
+
+## 2. Building HexEn From Source (Clean Windows 11 ARM64 Machine)
+
+### 2.1 System & Toolchain Prerequisites
+1. **Hardware**: Qualcomm Snapdragon X2 Elite or X2 Elite Extreme (Hexagon V81 NPU + Oryon ARM64 CPU + Adreno GPU).
+2. **OS & Drivers**:
+   - **Windows 11 ARM64** build `22621+` (`26100+` / `28000+` recommended).
+   - **Qualcomm Hexagon V81 NPU Driver**: `30.0.230.10000+` (plus OS `QnnHtpV81StubDrv.dll` `2.44+` & `libcdsprpc.dll` FastRPC ION) via [Qualcomm Software Center](https://softwarecenter.qualcomm.com/).
+   - **Qualcomm Adreno WDDM Graphics Driver**: `32.0.181.0+`.
+3. **Qualcomm AI Runtime SDK (QAIRT)**:
+   - Install **QAIRT `2.53.0.261127+`** (`2.51.40+` minimum) from the [Qualcomm QAIRT Portal](https://www.qualcomm.com/developer/software/qualcomm-ai-runtime-sdk-qairt).
+   - Either set the `QAIRT_SDK_ROOT` environment variable (e.g. `C:\Qualcomm\AIStack\QAIRT\2.53.0.261127`) **or** extract it under `tooling\sdk\qairt\<version>\`.
+4. **Native ARM64 C++17 Compiler (`llvm-mingw`)**:
+   - Download `llvm-mingw-*-ucrt-aarch64.zip` (Clang 19+ recommended) from [mstorsjo/llvm-mingw Releases](https://github.com/mstorsjo/llvm-mingw/releases).
+   - Either add its `bin\` directory (`aarch64-w64-mingw32-clang++.exe`) to `PATH`, set `HEXEN_CXX`, or extract it under `tooling\native_toolchain\`.
+5. **Python 3.12+** (`3.11+` minimum):
+   ```powershell
+   python -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+   ```
+   *(Optional dev/ONNX test extras: `pip install -e ".[dev]"`.)*
+
+### 2.2 Verify Your Environment
+```powershell
+.\.venv\Scripts\python.exe -m scripts.check_dependencies
+```
+Every outdated or missing driver, SDK, compiler, or Python package prints a direct remedy link.
+
+### 2.3 Build Native ARM64 Binaries
+`nlohmann/json` is vendored in `native/third_party/json.hpp` (MIT), so no third-party header download is required.
+
+1. **Build the Universal Click-Through Overlay (`universal_hexagon_overlay.exe`)**:
+   ```powershell
+   .\.venv\Scripts\python.exe -m scripts.run_universal_overlay --rebuild --build-only
+   ```
+   Compiles `native/universal_hexagon_overlay.cpp` with `-std=c++17 -O3 -ffp-contract=off -static -municode -Wl,--stack,8388608 -march=armv8.6-a+fp16+dotprod+i8mm` into `results\universal_hexagon_overlay\universal_hexagon_overlay.exe` (`8 MB` PE thread stack reserve).
+
+2. **Build the Multi-Graph Hexagon V81 Compiler/Bencher (`teacher_v35_unified_bench.exe`)**:
+   Compiled automatically on first run of `scripts.convert_dlss5_weights`, or explicitly via:
+   ```powershell
+   .\.venv\Scripts\python.exe -c "from scripts.convert_dlss5_weights import discover_qnn_sdk, ensure_unified_compiler; print(ensure_unified_compiler(discover_qnn_sdk(), force=True))"
+   ```
+
+3. **Build the Zero-Installer Copy-and-Run Portable Package (`dist\HexEn-Portable`)**:
+   ```powershell
+   .\.venv\Scripts\python.exe -m scripts.build_portable_dist --zip
+   ```
+   Produces a clean, audited **`dist\HexEn-Portable\`** folder (and `dist\HexEn-Portable-win-arm64.zip`) containing prebuilt MIT native ARM64 binaries in `bin\`, double-clickable `.cmd`/`.ps1` launchers, `QUICKSTART.md`, `AGENTS.md`, `docs\`, and zero proprietary NVIDIA weights or personal paths. End users simply copy the folder into any working directory — no installer and no C++ compiler required.
+
+---
+
+## 3. User Onboarding: Bring Your Own DLSS 5 Weights (Zero Bundled NVIDIA Assets)
+
+HexEn ships **no** NVIDIA weights, DLLs, compiled `context.bin` files, or copyrighted game screenshots. Users supply their own local `nvngx_dlssnr.dll` (note: `310.9.16.0+` contains **both** Preset B and Preset A inside one file; `310.8.0` contains Preset A).
+
+- **Safety Guarantee**: `nrprobe/dlss5_extractor.py` parses `nvngx_dlssnr.dll` strictly as **static PE32+ resource data** (`WEIGHTS_CC_SMALL_FP8` / `WEIGHTS_HT`) — the DLL is never loaded or executed.
+- **Zero-Copyright Calibration**: SmoothQuant `D_k` and activation ranges calibrate cleanly using built-in procedural 3D-lit / HDR / fractal synthetic frames (optionally augmented with user screenshots via `--calib-dir`).
+- **Portable Bundles**: Compiled bundles under `models\<name>\` store relative graph paths (`graphs/g_*`) and dynamically resolve `QnnHtp.dll` via `QAIRT_SDK_ROOT` / `tooling/sdk/qairt` / `C:\Qualcomm\AIStack\QAIRT` at runtime.
+
+### Option 1 — 1-Click Interactive Onboarding (`HexEn.ps1` / Windows File Picker)
+```powershell
+.\HexEn.ps1
+```
+On a fresh clone with no bundles in `models\`, `HexEn.ps1` automatically launches `scripts.onboard_dlss5`, opens a native Windows file picker to select `nvngx_dlssnr.dll`, detects whether Preset B, Preset A, or **both** are inside, compiles into `models\dlss5_presetb_unified` (and/or `models\dlss5_preseta_unified`), and launches the live overlay.
+
+### Option 2 — Direct CLI Conversion (Single or Dual Preset)
+```powershell
+# Convert BOTH Preset B (5-res unified ladder) & Preset A (3-res flicker-free ladder) from one 310.9.16+ DLL:
+.\.venv\Scripts\python.exe -m scripts.convert_dlss5_weights `
+  --weights "C:\path\to\nvngx_dlssnr.dll" `
+  --preset both
+
+# Or convert Preset B only (fastest ~9 min with --profile fast, or full 12-preset --profile unified):
+.\.venv\Scripts\python.exe -m scripts.convert_dlss5_weights `
+  --weights "C:\path\to\nvngx_dlssnr.dll" `
+  --preset preset-b --profile unified
+```
+Once compiled into `models\`, launching is simply:
+```powershell
+.\HexEn.ps1
+# or: .\.venv\Scripts\python.exe -m scripts.run_universal_overlay --sync --threads 8
+```
+All bundles under `models\*` automatically appear as clickable **Model Family** tabs in the floating **`Insert`** HUD (`Ctrl+Alt+F5` to live hot-swap).
+
+---
+
+## 4. Key Engineering Findings Preserved in This Repository
+
+Everything discovered across hundreds of live Snapdragon X2 Elite Extreme silicon experiments is documented in full in [`docs/HEXAGON_V81_X2EE_DLSS5_SOTA.md`](docs/HEXAGON_V81_X2EE_DLSS5_SOTA.md), [`docs/HEXEN_PROJECT_BRIEF.md`](docs/HEXEN_PROJECT_BRIEF.md), [`docs/OPTISCALER_NR_RESOLUTION.md`](docs/OPTISCALER_NR_RESOLUTION.md), and the 28 chronological studies indexed in [`docs/research/README.md`](docs/research/README.md). Highlights:
+
+1. **Zero-GPU-Contention Architecture Is Mandatory for Live Gaming**:
+   When games saturate Adreno X2-90 at 98–100%, GPU neural shaders starve game render queues (`docs/research/NATIVE_DENSE.md`). Moving 100% of neural inference onto Hexagon V81 via zero-copy FastRPC ION (`libcdsprpc.dll` heap 25) leaves Adreno GPU neural compute at **0%**.
+2. **Depth vs. Activation Bitwidth Law (Preset B vs. Preset A)**:
+   - **31-block Preset B (`114.14M`)** thrives in mixed `U8 + U8-skip` (`b03..b30` + `b00` FFN/Attn in `U8`, only early `b01..b02` outlier FFNs + `b00` skip wire in `U16`) — **`6.11 ms` (`163.6 Hz`, `0.00 MB` spill)** at `320×192` and **`8.31 ms` (`120.3 Hz`)** at `384×224` (`40.4–43.6 dB` unseen-scene PSNR).
+   - **71-block Preset A (`145.76M`, 142 residual stages + 10 high-beta `C=32` 1-head softmaxes)** suffers a quantization staircase in `U8` (`±1 LSB` dither `p99 = 8.53/255`). Promoting **all 71 blocks to `U16` (`W8A16` + `W4A16-MSE` ViT, `10%` margin)** eliminates flicker (`p99 = 0.31–0.52/255` — **`16.4×` cleaner**, `4.4×` cleaner than Preset B!) at `19.80 ms` (`50.5 Hz`) `320×192` and `27.25 ms` (`36.7 Hz`) `384×224`.
+3. **Algebraic Graph Shaping (`>143 dB` FP32 Equivalence, Zero Extra Ops)**:
+   - **Split-Alpha Per-Tensor SmoothQuant `D_k`** (`alpha_w8=0.65`, `alpha_vit=0.0`) absorbs `12–30×` channel outliers without runtime scale ops.
+   - **Full-Resolution `m30`/`m70` `sc_in` Folding** deletes full-res `[1, fh, fw, 32]` multiply ops while preserving `b00`'s tight skip precision.
+   - **Per-Head `Q_h/K_h` Dynamic-Range Equilibration** + **Per-Head `V_h` Convex-Hull Attention Bounds** prevent unseen-scene attention clipping with zero runtime cost.
+   - **`M4_bprep_win1` Channel-Wide Window Packing** on `C>=256` slashes 71-block Preset A from `12,844 → 6,795` QNN nodes, staying safely below HTP `O=3`'s `>8,000`-node sequencer spill cliff.
+4. **QNN HTP V81 Silicon Pitfalls & Wins**:
+   - **Single-op `Gelu(0.61400·x)·2.91784`** on `U8` FFN blocks gains **`+4.05 dB`** over 2-op `Sigmoid+Mul` matching native `cubic_silu`; **never** use QNN HTP's `U16 Gelu` kernel (loses `-1.69 to -4.05 dB` with zero speedup — keep `Sigmoid+Mul` on all `U16` FFNs).
+   - **`W4-MSE` (`BW_AXIS_SCALE_OFFSET`, `bitwidth=4`)** on the `100.7M`-param `C=1024` ViT accelerates the bottleneck **`1.86×`** and saves `~51 MB` per graph.
+   - **`QAIRT 2.53.0` Tuning**: Per-graph `ENABLE_DLBC` on spill-bearing resolutions (`384..640`, off on `0 MB`-spill `320`), `HMX_TIMEOUT_INTERVAL_US = 30000`, `sleepLatency = 10`, and `rpc_polling_us = 9999` + `BURST` DCVS.
+   - **Always batch-1 per head (`[1, n_win, 64, head_dim]`)** in Swin attention (batch `>1` triggers QNN HTP `optim_extfunc.cc` `bad concat`).
+5. **Oryon ARM64 NEON vs. SME / SVE2**:
+   HexEn uses 8-wide FP16 ARM64 NEON (`armv8.6-a+fp16+dotprod+i8mm`) across 4–8 `BELOW_NORMAL` threads (`0.42 ms` lift + `1.41 ms` compose at `2880×1800`). Shared SME units do not help here (streaming-mode transition tax on tiny `32×16` tiles, and Windows 11 ARM64 build `28000` does not expose `ID_AA64PFR1_EL1.SME` to user-mode), and SVE2's `128-bit` vector width matches NEON.
+6. **Flicker-Free Windows 11 DirectComposition Overlay**:
+   - Allocating the swapchain at **`w × (h + 2)`** permanently disqualifies full-screen DWM MPO/Independent-Flip promotion, eliminating `WDA_EXCLUDEFROMCAPTURE` feedback flicker while letting `UpdateSubresource` copy in `0.70 ms` without tearing (`88.6 FPS` full-panel `2880×1800` `--sync` lockstep!).
+   - A `±1 LSB` hysteresis **Still-Frame Quiescence Gate** drives NPU calls to **0** on static desktops.
+   - Why **OptiScaler** can resize DLSS 5 dynamically on NVIDIA Tensor Cores while Hexagon V81 uses static VTCM-scheduled multi-graph unified ladders (`0.0 ms` live preset switching) is detailed in [`docs/OPTISCALER_NR_RESOLUTION.md`](docs/OPTISCALER_NR_RESOLUTION.md).
+
+---
+
+## 5. Pre-Publish Audit & GitHub Publishing Runbook (Not Yet Published)
+
+Run these checks from the repository root (your local `HexEn` directory) **before** creating any public commit or pushing to GitHub.
+
+### 5.1 Automated Verification & Zero-Proprietary-Asset Audit
+```powershell
+# 1. Verify environment & drivers
+.\.venv\Scripts\python.exe -m scripts.check_dependencies
+
+# 2. Verify repo hygiene, zero weight/DLL/EXE leaks, zero personal paths, PE32+ parser, & >143 dB equivalence
+.\.venv\Scripts\python.exe -m scripts.verify_project_health
+
+# 3. Run full unit test suite (including public zero-weight onboarding tests)
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+
+# 4. Run live Hexagon V81 + DirectComposition self-test (if a local bundle is compiled)
+.\.venv\Scripts\python.exe -m scripts.run_universal_overlay --sync --threads 8 --self-test
+```
+
+### 5.2 Manual Dry-Run Inspection of What Git Would Publish
+Make sure Git is installed (`winget install Git.Git` if not already on `PATH`), then inspect the exact file list **before** committing:
+
+```powershell
+# Confirm zero proprietary weights, DLLs, context.bin, or local results appear untracked:
+git status --short --untracked-files=all
+
+# Double-check every sensitive directory is strictly ignored:
+git check-ignore -v assets models\dlss5_presetb_unified results tooling exports upstream docs\source-snapshots .venv
+
+# Double-check zero binary/weight extensions (outside public docs/images/) would be staged:
+git ls-files --others --exclude-standard | Where-Object { $_ -notmatch '^docs[\\/]images[\\/]' -and $_ -match '\.(dll|exe|bin|npz|npy|onnx|zip|pdb|dmp|png|jpg|jpeg)$' }
+```
+The final command **must return zero lines** (empty output).
+
+### 5.3 Publishing Checklist (Run Only When Ready to Go Public)
+1. Confirm `LICENSE` and `NOTICE` copyright lines reflect your intended public attribution.
+2. Confirm no proprietary files or personal paths appear in `git status --short --untracked-files=all`.
+3. Create the initial clean commit on `main`:
+   ```powershell
+   git add .
+   git status --short
+   git commit -m "Initial public release of HexEn (Hexagon Neural Visual Enhancer) for Snapdragon X2 / Hexagon V81"
+   ```
+4. Create a public GitHub repository (via GitHub Web UI or `gh repo create HexEn --public --source=. --remote=origin`) and push:
+   ```powershell
+   git push -u origin main
+   ```
+   - *(Optional)* Upload [`docs/images/hexen_social_preview.png`](docs/images/hexen_social_preview.png) (`1280×640`) under GitHub **Settings → General → Social preview** so link previews display the HexEn banner cleanly.
+5. *(Optional)* Tag `v1.0.0` (`git tag -a v1.0.0 -m "HexEn v1.0.0" ; git push origin v1.0.0`).
+   - **Never** attach compiled `context.bin`, `weights_g_*.bin`, `cpu_front_back_weights.bin`, or `nvngx_dlssnr.dll` to any GitHub Release — those contain or derive from NVIDIA's proprietary DLSS 5 weights. Users generate their own `models\*` bundles locally in one step via `.\HexEn.ps1` / `scripts.onboard_dlss5`.

@@ -1,0 +1,23 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+layout(local_size_x = 128) in;
+layout(set=0,binding=0,std430) readonly buffer InputCodes { uint16_t codes[]; };
+layout(set=0,binding=1,std430) writeonly buffer Planes { int8_t planes[]; };
+layout(push_constant) uniform Parameters {
+    uint rows, inner, columns, padded_rows;
+    int input_zero, output_zero;
+    float gain;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.rows*p.inner) return;
+    int code = int(codes[i]);
+    uint row = i/p.inner;
+    uint target = (row/32*64+row%32)*p.inner+i%p.inner;
+    planes[target] = int8_t((code & 255)-128);
+    planes[target+32*p.inner] = int8_t((code >> 8)-128);
+}

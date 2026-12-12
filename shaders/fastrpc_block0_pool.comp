@@ -1,0 +1,64 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "terminal_numeric.glsl"
+
+layout(local_size_x = 128) in;
+layout(set=0,binding=0,std430) readonly buffer Source { uint codes[]; };
+layout(set=0,binding=1,std430) buffer Outputs { float values[]; };
+layout(push_constant) uniform Parameters {
+    int zero_point;
+    float scale;
+    uint width, height, channels;
+    uint scratch, pool, adapter, publication;
+} p;
+
+vec2 decode_pair(uint index) {
+    uint packed = codes[index/2];
+    ivec2 delta = ivec2(packed & 0xffffu, packed >> 16) - p.zero_point;
+    return vec2(delta) * p.scale;
+}
+
+vec2 load_pair(uint index) {
+#if MODE == 1
+    return vec2(values[p.scratch+index], values[p.scratch+index+1]);
+#else
+    return decode_pair(index);
+#endif
+}
+
+void publish_pair(uint offset, vec2 value) {
+    values[offset] = values[p.publication+half_code(value.x)];
+    values[offset+1] = values[p.publication+half_code(value.y)];
+}
+
+vec2 half_round(vec2 v) {
+    return vec2(h(v.x), h(v.y));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint count = p.width*p.height*p.channels;
+#if MODE == 0
+    if (2*i >= count) return;
+    vec2 decoded = decode_pair(2*i);
+    values[p.scratch+2*i] = decoded.x;
+    values[p.scratch+2*i+1] = decoded.y;
+#else
+    if (8*i >= count) return;
+    uint channel = (2*i)%p.channels;
+    uint pixel = (2*i)/p.channels;
+    uint col = pixel%(p.width/2), row = pixel/(p.width/2);
+    uint start = (2*row*p.width+2*col)*p.channels+channel;
+    uint lower = start+p.width*p.channels;
+    vec2 a = load_pair(start);
+    vec2 b = load_pair(start+p.channels);
+    vec2 c = load_pair(lower);
+    vec2 d = load_pair(lower+p.channels);
+    vec2 top = half_round(a+b), bottom = half_round(c+d);
+    publish_pair(p.pool+2*i, half_round(half_round(top+bottom)*0.25));
+    publish_pair(p.adapter+start, a);
+    publish_pair(p.adapter+start+p.channels, b);
+    publish_pair(p.adapter+lower, c);
+    publish_pair(p.adapter+lower+p.channels, d);
+#endif
+}

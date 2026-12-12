@@ -1,0 +1,102 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#pragma use_vulkan_memory_model
+
+layout(local_size_x = 64) in;
+layout(set=0,binding=0,std430) readonly buffer InputAndRaw { uint16_t input_and_raw[]; };
+layout(set=0,binding=2,std430) readonly buffer Weights { int8_t weights[]; };
+layout(set=0,binding=3,std430) readonly buffer Correction { int correction[]; };
+layout(set=0,binding=4,std430) writeonly buffer Published { uint16_t codes[]; };
+layout(set=0,binding=5,std430) readonly buffer Cubic { uint16_t cubic[]; };
+layout(set=0,binding=6,std430) readonly buffer DequantAndScale { uint dequant_and_scale[]; };
+layout(push_constant) uniform Parameters {
+    uint rows, inner, columns, padded_rows;
+    int input_zero, expand_zero;
+    float expand_gain;
+    int contract_zero;
+    float contract_gain;
+} p;
+
+const uint M = 64, N = 64, K = 32, PIXELS = 32, HIDDEN = 128;
+shared int partial[M*N];
+shared int8_t local_input[M*K];
+shared int8_t local_hidden[M*HIDDEN];
+
+uint half_code(float value) {
+    uint bits = floatBitsToUint(value);
+    uint sign = (bits >> 16) & 32768u;
+    uint magnitude = bits & 0x7fffffffu;
+    uint exponent = magnitude >> 23;
+    if (exponent < 102u) return sign;
+    if (exponent < 113u) {
+        uint shift = 126u-exponent;
+        uint significand = (magnitude & 0x7fffffu) | 0x800000u;
+        uint midpoint = 1u << (shift-1u);
+        return sign | ((significand+midpoint-1u+((significand >> shift)&1u)) >> shift);
+    }
+    if (exponent > 142u) return sign | (magnitude > 0x7f800000u ? 0x7e00u : 0x7c00u);
+    uint rebased = magnitude-0x38000000u;
+    return sign | ((rebased+4095u+((rebased >> 13)&1u)) >> 13);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint base = gl_WorkGroupID.x*PIXELS*K;
+    for (uint i = lane; i < PIXELS*K; i += 64) {
+        int code = int(input_and_raw[base+i]);
+        local_input[i] = int8_t((code & 255)-128);
+        local_input[PIXELS*K+i] = int8_t((code >> 8)-128);
+    }
+    barrier();
+    for (uint column_base = 0; column_base < HIDDEN; column_base += N) {
+        coopmat<int8_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a;
+        coopmat<int8_t, gl_ScopeSubgroup, K, N, gl_MatrixUseB> b;
+        coopmat<int, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> sum =
+            coopmat<int, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(0);
+        coopMatLoad(a, local_input, 0u, K, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b, weights, column_base, HIDDEN, gl_CooperativeMatrixLayoutRowMajor);
+        sum = coopMatMulAdd(a, b, sum);
+        coopMatStore(sum, partial, 0u, N, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        for (uint i = lane; i < PIXELS*N; i += 64) {
+            uint column = column_base+i%N;
+            int dot = partial[i]+256*partial[PIXELS*N+i]+correction[column];
+            precise float expanded = float(dot)*p.expand_gain;
+            uint code = uint(clamp(int(roundEven(expanded))+p.expand_zero, 0, 65535));
+            int activated = int(cubic[code]);
+            uint target = i/N*HIDDEN+column;
+            local_hidden[target] = int8_t((activated & 255)-128);
+            local_hidden[PIXELS*HIDDEN+target] = int8_t((activated >> 8)-128);
+        }
+        barrier();
+    }
+
+    coopmat<int, gl_ScopeSubgroup, M, K, gl_MatrixUseAccumulator> sum =
+        coopmat<int, gl_ScopeSubgroup, M, K, gl_MatrixUseAccumulator>(0);
+    for (uint k = 0; k < HIDDEN; k += K) {
+        coopmat<int8_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a;
+        coopmat<int8_t, gl_ScopeSubgroup, K, K, gl_MatrixUseB> b;
+        coopMatLoad(a, local_hidden, k, HIDDEN, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b, weights, K*HIDDEN+k*K, K, gl_CooperativeMatrixLayoutRowMajor);
+        sum = coopMatMulAdd(a, b, sum);
+    }
+    coopMatStore(sum, partial, 0u, K, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint i = lane; i < PIXELS*K; i += 64) {
+        uint channel = i%K;
+        int dot = partial[i]+256*partial[PIXELS*K+i]+correction[HIDDEN+channel];
+        precise float scaled = float(dot)*p.contract_gain;
+        uint code = uint(clamp(int(roundEven(scaled))+p.contract_zero, 0, 65535));
+        float value = uintBitsToFloat(dequant_and_scale[code]);
+        float raw = unpackHalf2x16(uint(input_and_raw[p.rows*K+base+i])).x;
+        float gain = unpackHalf2x16(dequant_and_scale[65536+channel]).x;
+        precise float product = raw*gain;
+        float seed = unpackHalf2x16(half_code(product)).x;
+        precise float ff = value+seed;
+        codes[base+i] = uint16_t(half_code(ff));
+    }
+}

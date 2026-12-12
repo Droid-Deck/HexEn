@@ -1,0 +1,49 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 128) in;
+layout(set=0,binding=0,std430) readonly buffer InputCodes { uint16_t input_codes[]; };
+layout(set=0,binding=3,std430) readonly buffer Correction { int correction[]; };
+layout(set=0,binding=4,std430) writeonly buffer Published { uint16_t codes[]; };
+layout(set=0,binding=5,std430) readonly buffer PartialDots { int dots[]; };
+layout(set=0,binding=6,std430) readonly buffer ResidualGain { int channel_gain[]; };
+#ifndef DOT_PARTS
+#define DOT_PARTS 1
+#endif
+layout(push_constant) uniform Parameters {
+    uint rows, inner, columns, padded_rows;
+    int input_zero, contract_zero;
+    float contract_gain;
+    int residual_input_zero, residual_zero, output_zero;
+    float residual_gain, main_to_output, residual_to_output;
+} p;
+
+int publish_code(float value, int zero) {
+    return clamp(int(roundEven(value))+zero, 0, 65535);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.rows*p.columns) return;
+    uint channel = i%p.columns;
+#if DOT_PARTS == 1
+    int64_t sum = int64_t(dots[i])+int64_t(256)*int64_t(dots[p.padded_rows*p.columns+i])
+                  +int64_t(correction[channel]);
+#else
+    uint plane_size = p.padded_rows*p.columns;
+    int low = 0, high = 0;
+    for (uint part = 0; part < DOT_PARTS; ++part) {
+        uint offset = part*2*plane_size+i;
+        low += dots[offset];
+        high += dots[offset+plane_size];
+    }
+    int64_t sum = int64_t(low)+int64_t(256)*int64_t(high)+int64_t(correction[channel]);
+#endif
+    int contract = publish_code(float(sum)*p.contract_gain, p.contract_zero);
+    int64_t product = int64_t(int(input_codes[i])-p.residual_input_zero)*int64_t(channel_gain[channel]);
+    int residual = publish_code(float(product)*p.residual_gain, p.residual_zero);
+    precise float main = float(contract-p.contract_zero)*p.main_to_output;
+    precise float skip = float(residual-p.residual_zero)*p.residual_to_output;
+    codes[i] = uint16_t(publish_code(main+skip, p.output_zero));
+}

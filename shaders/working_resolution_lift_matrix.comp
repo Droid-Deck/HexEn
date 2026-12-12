@@ -1,0 +1,33 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "terminal_numeric.glsl"
+
+layout(local_size_x = 256) in;
+layout(set=0,binding=0,std430) readonly buffer Features { float features[]; };
+layout(set=0,binding=2,std430) readonly buffer Weights { float weights[]; };
+layout(set=0,binding=4,std430) writeonly buffer Lift { float lifted[]; };
+layout(push_constant) uniform Range { uint count, width, all_even_odd; } p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.count) return;
+    uint row = i/32, col = i%32;
+    uint x = row%p.width;
+    // The retained 640-wide CPU projection mixes a serial sum with two
+    // interleaved sums on the outer channel groups and the four-pixel tail.
+    bool split = p.all_even_odd != 0 || x>=636 || (x%12<6 && (col<8 || col>=24));
+    precise float sum = 0.0;
+    if (split) {
+        precise float even_sum = 0.0;
+        precise float odd_sum = 0.0;
+        for (uint k = 0; k < 16; k += 2) {
+            even_sum = even_sum + features[row*16+k]*weights[k*32+col];
+            odd_sum = odd_sum + features[row*16+k+1]*weights[(k+1)*32+col];
+        }
+        sum = even_sum+odd_sum;
+    } else {
+        for (uint k = 0; k < 16; ++k)
+            sum = sum + features[row*16+k]*weights[k*32+col];
+    }
+    lifted[i] = h(sum);
+}
