@@ -82,8 +82,7 @@ struct UnifiedRuntime {
     Qnn_BackendHandle_t backend = nullptr;
 
     explicit UnifiedRuntime(const fs::path& sdk) {
-        SetDllDirectoryA(sdk.string().c_str());
-        auto dll = LoadLibraryA((sdk / "QnnHtp.dll").string().c_str());
+        auto dll = qnn_dep_check::load_runtime(sdk, L"QnnHtp.dll");
         if (!dll) throw std::runtime_error("load QnnHtp.dll from " + sdk.string());
         auto get = reinterpret_cast<decltype(&QnnInterface_getProviders)>(GetProcAddress(dll, "QnnInterface_getProviders"));
         const QnnInterface_t** p = nullptr;
@@ -101,7 +100,7 @@ struct UnifiedRuntime {
         if (!found) throw std::runtime_error("core API mismatch");
         qcheck(api.backendCreate(nullptr, nullptr, &backend), "backendCreate");
 
-        auto sdll = LoadLibraryA((sdk / "QnnSystem.dll").string().c_str());
+        auto sdll = qnn_dep_check::load_runtime(sdk, L"QnnSystem.dll");
         if (!sdll) throw std::runtime_error("load QnnSystem.dll");
         auto sg = reinterpret_cast<decltype(&QnnSystemInterface_getProviders)>(GetProcAddress(sdll, "QnnSystemInterface_getProviders"));
         const QnnSystemInterface_t** sp = nullptr;
@@ -557,7 +556,7 @@ int wmain(int argc, wchar_t** argv) {
         const fs::path shared_dir = cfg.contains("shared_weights") ? fs::path(cfg.at("shared_weights").get<std::string>()) : fs::path();
         const Json graphs_cfg = cfg.at("graphs");
 
-        const fs::path sdk_dir = qnn_dep_check::resolve_qnn_sdk_dir(cfg.value("sdk", std::string("")), home);
+        const fs::path sdk_dir = qnn_dep_check::resolve_qnn_sdk_dir();
         UnifiedRuntime rt(sdk_dir);
 
         auto resolve_graph_folder = [&](const std::string& gname, const std::string& raw_g) -> fs::path {

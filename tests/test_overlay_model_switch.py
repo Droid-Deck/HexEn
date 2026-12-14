@@ -67,3 +67,40 @@ class ModelSwitchTests(unittest.TestCase):
                 row = result[mode]
                 self.assertTrue(row["byte_identical"])
                 self.assertEqual(row["executed_calls"] + row["reused_calls"], 24)
+
+    def test_switch_and_double_failure(self):
+        source = Path(os.environ["HEXEN_TEST_SWITCH_BUNDLE"]).resolve()
+        manifest = json.loads((source / "unified_manifest.json").read_bytes())
+        self.assertIn("1x_320", [p["id"] for p in manifest["presets"]])
+        sdk, _ = resolve_runtime_sdk(bundle_dir=source)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "switch_test.exe"
+            cmd = overlay.overlay_compile_command(overlay.COMPILER, overlay.ROOT / "tests/overlay_model_switch.cpp", exe)
+            subprocess.run(cmd, cwd=overlay.ROOT, check=True, timeout=180)
+            # A session hint, cwd, bundle ancestor and PATH must never redirect QNN.
+            decoy = root / "qairt" / "99" / "lib" / "aarch64-windows-msvc"
+            decoy.mkdir(parents=True)
+            for name in ("QnnHtp.dll", "QnnSystem.dll", "libcdsprpc.dll"):
+                (decoy / name).write_bytes(b"not a library")
+                (root / name).write_bytes(b"not a library")
+            (root / "metadata").mkdir()
+            (root / "metadata/unified_manifest.json").write_text("{", encoding="utf-8")
+            for name in ("good", "other", "weights", "rollback"):
+                dest = root / name
+                (dest / "context").mkdir(parents=True)
+                for rel in ("unified_manifest.json", "context/context.bin"):
+                    shutil.copyfile(source / rel, dest / rel)
+                if name != "rollback":
+                    session = json.loads((source / "session.json").read_bytes())
+                    session["sdk"] = str(decoy)
+                    (dest / "session.json").write_text(json.dumps(session), encoding="utf-8")
+                if name != "weights":
+                    for graph in manifest["graphs"]:
+                        file = graph["weights_file"]
+                        self.assertEqual(Path(file).name, file)
+                        shutil.copyfile(source / file, dest / file)
+            env = sdk_htp_environment(sdk)
+            env["PATH"] = str(decoy) + os.pathsep + env["PATH"]
+            subprocess.run([exe, root], cwd=root, env=env,
+                           check=True, timeout=150)

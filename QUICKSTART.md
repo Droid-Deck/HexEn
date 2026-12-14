@@ -40,13 +40,13 @@ After onboarding, add `--bundle-dir models\dlss5_presetb_unified` to either live
 
 ---
 
-### Step 2 — Onboard Your Own `nvngx_dlssnr.dll`
-Double-click **`Onboard-DLSS5.cmd`** (or simply double-click **`HexEn.cmd`** on a fresh folder — it starts the onboarding wizard automatically when `models\` is empty).
+### Step 2 - Import weights from the tray
 
-1. A standard Windows file picker opens — select your local **`nvngx_dlssnr.dll`** (or a `.zip` containing it).
-   - *Tip*: `nvngx_dlssnr.dll` `310.9.16.0+` contains **both** **Preset B** (31 blocks, `114.1M`, fastest `120–164 Hz` NPU) and **Preset A** (71 blocks, `145.8M`, deeper flicker-free `ALL-71 U16`). You can convert one or both and hot-swap between them live in-game!
-2. Choose **Preset B** (`~18 min`, 5-res 12-preset ladder), **Preset A** (full 5-res 12-preset flicker-free parity ladder), **Both**, or **`[4]` Full Suite** (adds Studio **`4K` `3840×2160`** Still-Image Reference ladders `Preset B 4K` & `Preset A 4K`).
-3. Compiled Hexagon V81 bundles are saved cleanly inside `models\dlss5_presetb_unified\`, `models\dlss5_preseta_unified\`, `models\dlss5_presetb_4k_ref\`, and/or `models\dlss5_preseta_4k_ref\`.
+1. Double-click **HexEn-Tray.cmd**. On first run, choose **Yes** to open the file picker. To come back later, right-click the red crystalline X near the clock and choose **Import weights...**. Check the hidden icons menu if the X isn't visible.
+2. Select your own **nvngx_dlssnr.dll** or a ZIP containing it. The wizard checks which presets are available. When both are offered, press **Enter** for Preset B, choose **2** for A or **3** for both.
+3. Keep the setup console open until compilation finishes. HexEn stages each new preset separately and keeps existing model folders intact. A first-time import starts the tray paused. If you added another model to an already running overlay, exit and reopen the tray to pick it.
+
+Canceling the picker leaves the X available. Use **Onboard-DLSS5.cmd** for advanced options such as the Studio 4K still-image profiles.
 
 **Prefer the command line?**
 ```powershell
@@ -63,15 +63,20 @@ Double-click **`Onboard-DLSS5.cmd`** (or simply double-click **`HexEn.cmd`** on 
 
 ---
 
-### Step 3 — Launch & Play
-1. Double-click **`HexEn.cmd`** (or run `.\HexEn.ps1`). By default it enhances your whole primary monitor in `0-lag --sync` mode (`--threads 8`).
-   - To lock onto a specific game window: `.\HexEn.ps1 --title "Returnal" --sync --threads 8`
-   - To open an interactive window/monitor picker: `.\HexEn.ps1 --pick --sync --threads 8`
-2. Set your game to **Borderless Windowed** mode.
-3. Press **`Insert`** (or **`Ctrl+Alt+M`**) in-game to open the floating **HexEn Control Panel** (`1×`/`2×` presets, `2×2` Model Family tabs for Preset B / Preset A / `4K` Ref, drawn **`[✓] Sync`** checkbox, Split/Loupe/X-Ray, Snapshots, and live `TOPS` + `NPU/SoC Watts` telemetry).
-   - *Still-Image `4K` Tip*: Check **`[✓] Sync`**, pick **`Preset B 4K`** or **`Preset A 4K`**, and click **`1x 4K`** (`2.3 s` / `7.1 s`) or **`2x 4K`** (`4.6 s` / `16.1 s`) on any paused game or image viewer — Hexagon V81 computes once, returns to `0%` NPU idle, and lets you inspect with Split, Loupe, X-Ray, and `[Snap PNG]` at 120 Hz!
+### Step 3 - Launch and play
 
----
+Set your game to borderless windowed mode. Click the X or press **Insert** to open the panel. Start with **Preset B, 1x, 384** and use **Ctrl+Alt+F8** to enable enhancement. Try Split or Loupe to compare the same scene.
+
+For a foreground launch on the primary monitor, use **HexEn.cmd**. To choose a window, run `.\HexEn.ps1 --pick --sync --threads 8`.
+
+## Tray mode
+
+Double-click **HexEn.exe** in a built development folder or **HexEn-Tray.cmd** in the portable folder. The native overlay executable in `bin` also starts in tray mode when opened directly. To build the desktop executable from source with LLVM-MinGW installed, run `.\HexEn.ps1 --build-tray`.
+
+- Tray startup loads the selected model once and starts with enhancement paused. Click the tray icon or press **Insert** for controls. Open **Model** to change families or **Tools** for HUD, Auto, X-Ray, snapshots and per-app settings.
+- Press **Ctrl+Alt+F8** to enable or pause enhancement. Use **Ctrl+Alt+N** for the compact view. Closing the panel hides it. Choose **Exit HexEn** or press **Ctrl+Alt+F12** to stop the worker.
+- Launching tray mode again opens the existing panel. This does not install a Windows service or enable login startup. Use a normal unlocked desktop with Windows Explorer running.
+- For immediate enhancement use `.\HexEn.ps1 --tray --start-on`. The regular foreground command remains `.\HexEn.ps1`.
 
 ## Completing Preset A
 

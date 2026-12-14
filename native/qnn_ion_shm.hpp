@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 
 namespace qnn_ion_shm {
@@ -38,9 +39,19 @@ public:
         ctx_ = ctx;
         if (!api_.memRegister || !api_.memDeRegister || !ctx_) return false;
 
-        HMODULE rpc = GetModuleHandleA("libcdsprpc.dll");
-        if (!rpc) rpc = LoadLibraryA("libcdsprpc.dll");
+        // Only bind the driver already loaded by QNN. No search or fallback DLL.
+        HMODULE rpc = GetModuleHandleW(L"libcdsprpc.dll");
         if (!rpc) return false;
+        wchar_t module[32768], system[32768];
+        DWORD m = GetModuleFileNameW(rpc, module, std::size(module));
+        UINT n = GetSystemDirectoryW(system, std::size(system));
+        if (!m || m >= std::size(module) || !n || n >= std::size(system)) return false;
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        auto path = fs::canonical(module, ec);
+        if (ec || _wcsicmp(path.filename().c_str(), L"libcdsprpc.dll")) return false;
+        const auto store = fs::path(system) / "DriverStore" / "FileRepository";
+        if (!fs::equivalent(path.parent_path().parent_path(), store, ec)) return false;
 
         rpcmem_init_   = reinterpret_cast<fn_init_t>(GetProcAddress(rpc, "rpcmem_init"));
         rpcmem_alloc_  = reinterpret_cast<fn_alloc_t>(GetProcAddress(rpc, "rpcmem_alloc"));

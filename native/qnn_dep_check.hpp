@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -117,11 +118,13 @@ inline bool query_best_class_driver(const wchar_t* class_guid, const char* needl
     return found;
 }
 
-inline std::filesystem::path resolve_qnn_sdk_dir(const std::string& cfg_sdk, const std::filesystem::path& bundle_dir) {
+// Runtime selection belongs to the installation, never to a model or working directory.
+inline std::filesystem::path find_qnn_sdk_dir() {
     namespace fs = std::filesystem;
     std::error_code ec;
     auto is_valid_sdk = [&](const fs::path& p) -> bool {
-        return !p.empty() && fs::exists(p / "QnnHtp.dll", ec) && fs::exists(p / "QnnSystem.dll", ec);
+        return p.is_absolute() && fs::is_regular_file(p / "QnnHtp.dll", ec)
+            && fs::is_regular_file(p / "QnnSystem.dll", ec);
     };
     auto scan_qairt_root = [&](const fs::path& qairt_root) -> fs::path {
         if (!fs::is_directory(qairt_root, ec)) return {};
@@ -139,43 +142,57 @@ inline std::filesystem::path resolve_qnn_sdk_dir(const std::string& cfg_sdk, con
         return {};
     };
 
-    // 1. Explicit SDK path recorded in session.json (if present on disk)
-    if (!cfg_sdk.empty()) {
-        fs::path p = fs::path(cfg_sdk);
-        if (is_valid_sdk(p)) return fs::absolute(p, ec);
-        if (is_valid_sdk(p / "lib" / "aarch64-windows-msvc")) return fs::absolute(p / "lib" / "aarch64-windows-msvc", ec);
+    for (auto key : {L"QAIRT_SDK_ROOT", L"QNN_SDK_ROOT"}) {
+        wchar_t env[32768];
+        DWORD n = GetEnvironmentVariableW(key, env, std::size(env));
+        if (!n || n >= std::size(env)) continue;
+        const fs::path root(env);
+        if (is_valid_sdk(root)) return root;
+        const auto lib = root / "lib" / "aarch64-windows-msvc";
+        if (is_valid_sdk(lib)) return lib;
     }
-
-    // 2. Environment variables QAIRT_SDK_ROOT / QNN_SDK_ROOT
-    for (const char* env_k : {"QAIRT_SDK_ROOT", "QNN_SDK_ROOT"}) {
-        if (const char* ev = std::getenv(env_k); ev && ev[0]) {
-            fs::path ep(ev);
-            if (is_valid_sdk(ep / "lib" / "aarch64-windows-msvc")) return fs::absolute(ep / "lib" / "aarch64-windows-msvc", ec);
-            if (is_valid_sdk(ep)) return fs::absolute(ep, ec);
-        }
+    // Recognize the portable bin/ and the two development executable layouts only.
+    wchar_t image[32768];
+    DWORD n = GetModuleFileNameW(nullptr, image, std::size(image));
+    if (n && n < std::size(image)) {
+        fs::path root = fs::path(image).parent_path();
+        if (root.filename() == "bin") root = root.parent_path();
+        else if (root.parent_path().filename() == "results" &&
+                 (root.filename() == "teacher_hexagon_v35" || root.filename() == "universal_hexagon_overlay"))
+            root = root.parent_path().parent_path();
+        if (auto dir = scan_qairt_root(root / "qairt"); !dir.empty()) return dir;
+        if (auto dir = scan_qairt_root(root / "tooling" / "sdk" / "qairt"); !dir.empty()) return dir;
     }
-
-    // 3. Walk upward from bundle_dir and current working directory checking qairt/<ver> and tooling/sdk/qairt/<ver>
-    std::vector<fs::path> seeds;
-    if (!bundle_dir.empty()) seeds.push_back(fs::absolute(bundle_dir, ec));
-    seeds.push_back(fs::current_path(ec));
-    for (fs::path cur : seeds) {
-        for (int depth = 0; depth < 8 && !cur.empty(); ++depth) {
-            if (fs::path found = scan_qairt_root(cur / "qairt"); !found.empty()) return found;
-            if (fs::path found = scan_qairt_root(cur / "tooling" / "sdk" / "qairt"); !found.empty()) return found;
-            fs::path parent = cur.parent_path();
-            if (parent == cur) break;
-            cur = parent;
-        }
-    }
-
     // 4. Standard Qualcomm Windows SDK install roots
     for (const char* std_root : {"C:\\Qualcomm\\AIStack\\QAIRT", "C:\\Program Files\\Qualcomm\\AIStack\\QAIRT"}) {
         fs::path found = scan_qairt_root(fs::path(std_root));
         if (!found.empty()) return found;
     }
 
-    return cfg_sdk.empty() ? fs::path{} : fs::absolute(fs::path(cfg_sdk), ec);
+    throw std::runtime_error("QAIRT runtime missing. Set QAIRT_SDK_ROOT to an absolute SDK path.");
+}
+
+inline const std::filesystem::path& resolve_qnn_sdk_dir() {
+    static const auto sdk = std::filesystem::canonical(find_qnn_sdk_dir());
+    return sdk;
+}
+
+// QNN also late-loads sibling libraries. Pin exactly one SDK directory for the
+// process lifetime and exclude the app directory, cwd and PATH from those loads.
+inline HMODULE load_runtime(const std::filesystem::path& dir, const wchar_t* name) {
+    namespace fs = std::filesystem;
+    if (!dir.is_absolute()) throw std::runtime_error("Expected an absolute QAIRT runtime path");
+    const auto sdk = fs::canonical(dir);
+    static const auto pinned = [&] {
+        if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_USER_DIRS)
+            || !AddDllDirectory(sdk.c_str()))
+            throw std::runtime_error("Could not restrict QAIRT DLL search");
+        return sdk;
+    }();
+    if (sdk != pinned) throw std::runtime_error("Cannot change QAIRT runtime in a running process");
+    const auto path = fs::canonical(sdk / name);
+    if (path.parent_path() != sdk) throw std::runtime_error("QAIRT DLL outside selected SDK");
+    return LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
 }
 
 inline void audit_runtime_once(const std::filesystem::path& qnn_htp_dll, bool zero_copy_ion_active, bool quiet = false) {

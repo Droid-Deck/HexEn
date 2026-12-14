@@ -13,7 +13,7 @@ struct QT {std::string name,file;int role,bits,sign,zp;float scale;std::vector<u
 struct QuantQnn {
  QNN_INTERFACE_VER_TYPE api{};Qnn_BackendHandle_t backend=nullptr;Qnn_ContextHandle_t context=nullptr;Qnn_GraphHandle_t graph=nullptr;HMODULE dll=nullptr;Meta meta;std::vector<std::unique_ptr<QT>>ts;fs::path outputPath;std::ofstream trace;int objectIndex=0;
  QuantQnn(fs::path sdk,fs::path folder,fs::path out){
-  outputPath=out;trace.open(out/"events.tsv");architecture(meta);double start=now_ms();SetDllDirectoryA(sdk.string().c_str());dll=LoadLibraryA((sdk/"QnnHtp.dll").string().c_str());if(!dll)throw std::runtime_error("QnnHtp load "+std::to_string(GetLastError()));
+  outputPath=out;trace.open(out/"events.tsv");architecture(meta);double start=now_ms();dll=qnn_dep_check::load_runtime(fs::absolute(sdk),L"QnnHtp.dll");if(!dll)throw std::runtime_error("QnnHtp load "+std::to_string(GetLastError()));
   auto get=(decltype(&QnnInterface_getProviders))GetProcAddress(dll,"QnnInterface_getProviders");const QnnInterface_t**p=nullptr;uint32_t count=0;qcheck(get(&p,&count),"providers");bool found=false;
   for(uint32_t i=0;i<count;i++)if(p[i]->apiVersion.coreApiVersion.major==QNN_API_VERSION_MAJOR&&p[i]->apiVersion.coreApiVersion.minor>=QNN_API_VERSION_MINOR){api=p[i]->QNN_INTERFACE_VER_NAME;found=true;break;}if(!found)throw std::runtime_error("API mismatch");
   qcheck(api.backendCreate(nullptr,nullptr,&backend),"backendCreate");const char*build=nullptr;if(api.backendGetBuildId(&build)==QNN_SUCCESS)meta.text("build",build);qcheck(api.contextCreate(backend,nullptr,nullptr,&context),"contextCreate");qcheck(api.graphCreate(context,"adapted_quant_ffn",nullptr,&graph),"graphCreate");meta.number("backend_context_ms",now_ms()-start);

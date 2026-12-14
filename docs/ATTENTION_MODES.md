@@ -2,7 +2,7 @@
 
 ## In games
 
-Use one command from the HexEn root. Omit `--sdk-htp` to use the system HTP runtime. The Sync deadline and the opt-in temporal filter work independently of attention.
+Use one command from the HexEn root. The launcher respects an existing DSP path and otherwise prefers a matched QAIRT V81 SDK when available. Force `--system-htp` for the system runtime or `--sdk-htp` for the SDK. The Sync deadline and the opt-in temporal filter work independently of attention.
 
 ```powershell
 .\HexEn.ps1 --sdk-htp --sync --threads 8 --attention narrow --preset 1x_384
@@ -48,7 +48,20 @@ The local Preset B study used 20 frame-derived inputs from four scenes, common r
 
 For the first game trial, try **narrow at B 384**. It added no graph operators and limited the worst observed drop to 0.30 dB at 384 and 0.24 dB at 320. Clipped had the higher mean at 320, with worst drops of 0.43 dB at 320 and 0.67 dB at 384. Stock remains the default.
 
-These results do not establish visual superiority in motion or quantify Preset A image quality. See the [attention arithmetic study](ATTENTION_AND_TEMPORAL.md) for the separate sampled weight errors and temporal tests.
+The Preset A follow-up ran the same 20 inputs through the local CPU reference with the A topology, including the 512-channel split FFNs and eight global attention blocks. Both variants beat stock on 15 of 20 frames at each resolution. These figures compare the two-resolution arithmetic trials to the installed stock model. They do not establish visual superiority in motion.
+
+| Preset A | Stock PSNR | Clipped PSNR | Narrow PSNR | Largest narrow loss on one frame |
+| --- | ---: | ---: | ---: | ---: |
+| 320 | 38.67 dB | 39.43 dB | 39.43 dB | 0.68 dB |
+| 384 | 38.79 dB | 39.29 dB | 39.29 dB | 1.82 dB |
+
+Keep stock as the default. Narrow is worth trying on A, especially at 320. Inspect the worst cases before changing the default. Reproduce with the matching local stage data and BGRA list.
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.check_attention_fidelity --preset preset-a --resolution 320 --frames-list results/npu_main/unique.txt --sdk-htp
+```
+
+See the [attention arithmetic study](ATTENTION_AND_TEMPORAL.md) for the separate sampled weight errors and temporal tests.
 
 ## Full model execution
 

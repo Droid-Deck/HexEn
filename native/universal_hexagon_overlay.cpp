@@ -61,6 +61,7 @@ using Json = nlohmann::json;
 #include "universal_teacher_engine.hpp"
 #include "unified_overlay_panel.hpp"
 #include "overlay_extras.hpp"
+#include "overlay_tray.hpp"
 #include "overlay_idle.hpp"
 
 #include <algorithm>
@@ -239,9 +240,10 @@ void qcheck(Qnn_ErrorHandle_t e, const char* label) {
     }
 }
 
+bool restricted_desktop_session();
+
 QNN_INTERFACE_VER_TYPE load_htp_api(const fs::path& sdk) {
-    SetDllDirectoryW(sdk.c_str());
-    auto dll = LoadLibraryW((sdk / "QnnHtp.dll").c_str());
+    auto dll = qnn_dep_check::load_runtime(sdk, L"QnnHtp.dll");
     if (!dll) throw std::runtime_error("Failed to load QnnHtp.dll from " + sdk.string());
     auto get = reinterpret_cast<decltype(&QnnInterface_getProviders)>(GetProcAddress(dll, "QnnInterface_getProviders"));
     if (!get) throw std::runtime_error("QnnInterface_getProviders unavailable");
@@ -266,8 +268,10 @@ int probe_htp(const fs::path& sdk) {
         Sleep(1000);
         meter.sample(now_ms(), npu, soc, true);
     }
+    std::cerr << "[desktop] appcontainer=" << restricted_desktop_session() << std::endl;
+    std::cerr << "[rails] npu=" << (npu >= 0) << " soc=" << (soc >= 0)
+              << " status=0x" << std::hex << meter.status() << std::dec << std::endl;
     meter.close();
-    std::cerr << "[rails] npu=" << (npu >= 0) << " soc=" << (soc >= 0) << std::endl;
     std::cerr << "[htp] load" << std::endl;
     auto api = load_htp_api(sdk);
     if (!api.logCreate || !api.deviceCreate || !api.deviceFree || !api.logFree)
@@ -482,19 +486,31 @@ struct HexagonSession {
     std::vector<unified_panel::LadderPreset> unified_presets;
     int default_preset_idx = 0;
 
+private:
+    // Delegation makes the destructor run even when setup fails after
+    // acquiring the backend, performance vote, or graph context.
+    HexagonSession() = default;
+    struct SystemContext {
+        QNN_SYSTEM_INTERFACE_VER_TYPE& api;
+        QnnSystemContext_Handle_t handle = nullptr;
+        ~SystemContext() { if (handle) api.systemContextFree(handle); }
+    };
+
+public:
     explicit HexagonSession(const fs::path& hexagon_dir,
                             int override_rpc_polling_us = -1,
-                            int override_rpc_control_latency_us = -1) : model_dir(hexagon_dir) {
+                            int override_rpc_control_latency_us = -1) : HexagonSession() {
+        model_dir = hexagon_dir;
         const double t0 = now_ms();
         const Json cfg = read_json(hexagon_dir / "session.json");
-        const fs::path sdk = qnn_dep_check::resolve_qnn_sdk_dir(cfg.value("sdk", std::string("")), hexagon_dir);
+        const fs::path sdk = qnn_dep_check::resolve_qnn_sdk_dir();
         const fs::path ctx_bin = hexagon_dir / "context" / "context.bin";
         const Json opts = cfg.value("graph_options", Json::object());
 
         api = load_htp_api(sdk);
         qcheck(api.backendCreate(nullptr, nullptr, &backend), "backendCreate");
 
-        auto sdll = LoadLibraryA((sdk / "QnnSystem.dll").string().c_str());
+        auto sdll = qnn_dep_check::load_runtime(sdk, L"QnnSystem.dll");
         if (!sdll) throw std::runtime_error("Failed to load QnnSystem.dll");
         auto sget = reinterpret_cast<decltype(&QnnSystemInterface_getProviders)>(GetProcAddress(sdll, "QnnSystemInterface_getProviders"));
         const QnnSystemInterface_t** sprov = nullptr;
@@ -616,8 +632,9 @@ struct HexagonSession {
 
             auto bin = read_bytes(ctx_bin);
             {
-                QnnSystemContext_Handle_t h = nullptr;
-                qcheck(sys.systemContextCreate(&h), "systemContextCreate");
+                SystemContext binary_info{sys};
+                qcheck(sys.systemContextCreate(&binary_info.handle), "systemContextCreate");
+                const auto h = binary_info.handle;
                 const QnnSystemContext_BinaryInfo_t* info = nullptr;
                 Qnn_ContextBinarySize_t sz = 0;
                 qcheck(sys.systemContextGetBinaryInfo(h, bin.data(), bin.size(), &info, &sz), "systemContextGetBinaryInfo");
@@ -663,7 +680,6 @@ struct HexagonSession {
                         bind_one(gouts, nouts, slot.out_name, slot.q_out);
                     }
                 }
-                sys.systemContextFree(h);
             }
 
             qcheck(api.contextCreateFromBinary(backend, nullptr, nullptr, bin.data(), bin.size(), &context, nullptr),
@@ -819,8 +835,9 @@ struct HexagonSession {
         // Inspect context binary: auto-discover graph name & bind exact tensor IDs
         auto bin = read_bytes(ctx_bin);
         {
-            QnnSystemContext_Handle_t h = nullptr;
-            qcheck(sys.systemContextCreate(&h), "systemContextCreate");
+            SystemContext binary_info{sys};
+            qcheck(sys.systemContextCreate(&binary_info.handle), "systemContextCreate");
+            const auto h = binary_info.handle;
             const QnnSystemContext_BinaryInfo_t* info = nullptr;
             Qnn_ContextBinarySize_t sz = 0;
             qcheck(sys.systemContextGetBinaryInfo(h, bin.data(), bin.size(), &info, &sz), "systemContextGetBinaryInfo");
@@ -852,7 +869,6 @@ struct HexagonSession {
                 bind_ids(g->graphInfoV1.graphInputs, g->graphInfoV1.numGraphInputs, inputs);
                 bind_ids(g->graphInfoV1.graphOutputs, g->graphInfoV1.numGraphOutputs, outputs);
             }
-            sys.systemContextFree(h);
         }
         if (graph_name.empty()) throw std::runtime_error("Empty graph name in context.bin");
 
@@ -2475,6 +2491,7 @@ struct ModelFamilyEntry {
 
 struct OverlayState {
     std::atomic<bool> stop{false};
+    HexEnTray tray;
     std::atomic<bool> enabled{true};
     std::atomic<bool> overlay_visible{false};
     std::atomic<bool> should_capture{false};
@@ -2551,8 +2568,10 @@ struct OverlayState {
     std::atomic<double> live_npu_ms{0.0};
     std::atomic<double> live_npu_hz{0.0};
     std::atomic<double> live_total_ms{0.0};
+    std::atomic<int> live_hwinfo_sources{0};
     std::atomic<double> live_npu_watts{-1.0};
     std::atomic<double> live_soc_watts{-1.0};
+    std::atomic<int> live_ac{-1}, live_battery{-1};
     std::atomic<double> fallback_gop{0.0};
     std::atomic<bool> live_is_dxgi{false};
     std::atomic<bool> live_zero_copy_ion{false};
@@ -2637,6 +2656,7 @@ struct OverlayState {
     std::vector<FrameSample> samples;
     std::string worker_error;
     std::string last_attach_error;
+    std::atomic<bool> capture_denied{false};
 };
 
 std::atomic<OverlayState*> g_winevent_state{nullptr};
@@ -3338,6 +3358,7 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case HK_TOGGLE: {
                     const bool next = !st->enabled.load();
                     st->enabled.store(next, std::memory_order_release);
+                    st->tray.refresh();
                     sync_overlay_window(*st);
                     st->notify_worker();
                     log_status(*st, next ? "Enabled (Ctrl+Alt+F8)" : "Bypassed - NPU paused (Ctrl+Alt+F8)");
@@ -4540,6 +4561,82 @@ struct SessionTelemetry {
 // -----------------------------------------------------------------------------
 // Worker Thread: WGC Capture -> ARM64 Pack -> Hexagon V81 QNN -> NEON Compose -> DXGI Flip Present
 // -----------------------------------------------------------------------------
+// The engine holds a reference to the session. Publish and destroy the pair
+// together, with the engine destroyed first, including on configure failure.
+struct WorkerModel {
+    HexagonSession hex;
+    AnyStudentEngine engine;
+
+    WorkerModel(const fs::path& dir, const OverlayState& st, int w, int h)
+        : hex(dir, st.rpc_polling_us, st.rpc_control_latency_us), engine(hex) {
+        engine.set_temporal_sigmoid_skip(st.temporal_sigmoid_skip.load(std::memory_order_relaxed));
+        engine.set_fast_host_pipeline(st.fast_host_pipeline.load(std::memory_order_relaxed));
+        engine.set_fast_npu_lift(st.fast_npu_lift.load(std::memory_order_relaxed));
+        engine.set_temporal_reprojection(st.temporal_reprojection);
+        if (w > 0 && h > 0) engine.configure(w, h);
+    }
+};
+
+// Called only after the async worker has released all model references.
+bool switch_worker_model(OverlayState& st, std::unique_ptr<WorkerModel>& model,
+                         int& loaded_family_idx, int requested, int w, int h) {
+    struct Switching {
+        OverlayState& st;
+        ~Switching() { st.family_switching.store(false, std::memory_order_release); }
+    } switching{st};
+    st.family_switching.store(true, std::memory_order_release);
+    if (st.panel_ptr) st.panel_ptr->repaint();
+
+    const auto previous_dir = model->hex.model_dir;
+    const auto& next_dir = st.families.at(size_t(requested)).dir;
+    std::string preset_id;
+    {
+        std::lock_guard<std::mutex> g(st.lock);
+        const int idx = st.active_preset_idx.load(std::memory_order_relaxed);
+        if (idx >= 0 && idx < int(st.presets.size())) preset_id = st.presets[size_t(idx)].id;
+    }
+
+    HWND hwnd = nullptr;
+    try {
+        std::vector<unified_panel::LadderPreset> presets;
+        std::string header, title;
+        int selected = 0;
+        // Reject bad metadata while the current model is still usable.
+        load_presets_metadata(next_dir, preset_id, presets, selected, header, title);
+        // Keep only one HTP context resident during a family switch.
+        model.reset();
+        auto next = std::make_unique<WorkerModel>(next_dir, st, w, h);
+        if (!next->hex.is_unified) header = next->hex.model_label();
+        {
+            std::lock_guard<std::mutex> g(st.lock);
+            model = std::move(next);
+            loaded_family_idx = requested;
+            st.presets.swap(presets);
+            st.panel_header_title.swap(header);
+            st.model_title.swap(title);
+            st.num_presets.store(int(st.presets.size()), std::memory_order_release);
+            st.active_preset_idx.store(selected, std::memory_order_release);
+            hwnd = st.overlay_hwnd;
+        }
+    } catch (const std::exception& failed) {
+        // Don't clobber a newer selection made while this load was in flight.
+        st.active_family_idx.compare_exchange_strong(requested, loaded_family_idx, std::memory_order_acq_rel);
+        if (!model) {
+            try {
+                model = std::make_unique<WorkerModel>(previous_dir, st, w, h);
+            } catch (const std::exception& rollback) {
+                throw std::runtime_error(std::string("Model switch failed: ") + failed.what() +
+                                         ". Restoring previous model failed: " + rollback.what());
+            }
+        }
+        std::fprintf(stderr, "[overlay] Model switch failed (%s). Keeping previous model.\n", failed.what());
+        st.set_toast("Switch failed. Previous model active.");
+        return false;
+    }
+    if (hwnd) PostMessageW(hwnd, WM_OVERLAY_REBUILD_PANEL, 0, 0);
+    return true;
+}
+
 void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool quiet_logs) {
     // Keep CPU worker below game render/simulation priority so live games stay butter-smooth.
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -4549,16 +4646,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 
         returnal_fast::ThreadPool pool(threads);
         int loaded_family_idx = st.active_family_idx.load(std::memory_order_acquire);
-        auto hex_ptr = std::make_unique<HexagonSession>(hexagon_dir, st.rpc_polling_us, st.rpc_control_latency_us);
-        auto eng_ptr = std::make_unique<AnyStudentEngine>(*hex_ptr);
-        eng_ptr->set_temporal_sigmoid_skip(st.temporal_sigmoid_skip.load(std::memory_order_relaxed));
-        eng_ptr->set_fast_host_pipeline(st.fast_host_pipeline.load(std::memory_order_relaxed));
-        eng_ptr->set_fast_npu_lift(st.fast_npu_lift.load(std::memory_order_relaxed));
-        eng_ptr->set_temporal_reprojection(st.temporal_reprojection);
-        st.live_zero_copy_ion.store(hex_ptr->zero_copy_ion_active, std::memory_order_relaxed);
-        if (hex_ptr->is_unified && st.num_presets.load(std::memory_order_relaxed) == 0) {
-            st.num_presets.store(int(hex_ptr->unified_presets.size()), std::memory_order_release);
-            st.active_preset_idx.store(hex_ptr->default_preset_idx, std::memory_order_release);
+        auto model = std::make_unique<WorkerModel>(hexagon_dir, st, 0, 0);
+        st.live_zero_copy_ion.store(model->hex.zero_copy_ion_active, std::memory_order_relaxed);
+        if (model->hex.is_unified && st.num_presets.load(std::memory_order_relaxed) == 0) {
+            st.num_presets.store(int(model->hex.unified_presets.size()), std::memory_order_release);
+            st.active_preset_idx.store(model->hex.default_preset_idx, std::memory_order_release);
         }
         auto update_fallback_gop = [&](const HexagonSession& h, const AnyStudentEngine& e) {
             double fgop = 0.0;
@@ -4573,7 +4665,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
             }
             st.fallback_gop.store(fgop, std::memory_order_relaxed);
         };
-        update_fallback_gop(*hex_ptr, *eng_ptr);
+        update_fallback_gop(model->hex, model->engine);
         overlay_extras::AutoPresetGovernor auto_gov;
         bool prev_auto_preset_state = st.auto_preset.load(std::memory_order_relaxed);
         auto launch_snapshot_trio = [&](const uint8_t* raw_p, int raw_pitch,
@@ -4671,7 +4763,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
             }
             std::fflush(stderr);
         };
-        log_hex_ready(*hex_ptr, *eng_ptr);
+        log_hex_ready(model->hex, model->engine);
 
         SessionTelemetry sess_tel;
         const bool sess_enabled = !st.session_log_path.empty();
@@ -4773,8 +4865,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 auto note_npu_idle = [&]() {
                     if (!st.relax_idle_power.load(std::memory_order_relaxed)) return;
                     const bool outstanding = pipe.started && pipe.has_pending_or_undisplayed();
-                    if (!idle_timer.ready(now_ms(), outstanding) || hex_ptr->is_idle_power_relaxed()) return;
-                    if (hex_ptr->set_idle_power_relaxed(true)) {
+                    if (!idle_timer.ready(now_ms(), outstanding) || model->hex.is_idle_power_relaxed()) return;
+                    if (model->hex.set_idle_power_relaxed(true)) {
                         st.deadline_state.store(overlay_extras::DeadlineState::Idle, std::memory_order_relaxed);
                         st.idle_relax_transitions.fetch_add(1, std::memory_order_relaxed);
                     } else {
@@ -4818,7 +4910,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     // to ov_hwnd (w x h) while Height = h+2 permanently disqualifies full-screen DWM MPO/Independent-Flip
                     // promotion (which conflicts with WDA_EXCLUDEFROMCAPTURE) and lets UpdateSubresource use pDstBox=nullptr!
                     dst_bgra.assign(size_t(w) * size_t(h + 2) * 4, 0);
-                    eng_ptr->configure(w, h);
+                    model->engine.configure(w, h);
                     last_sync_out_gidx = -1;
 
                     staging.Reset();
@@ -4867,79 +4959,24 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     const int want_fam = st.active_family_idx.load(std::memory_order_acquire);
                     if (want_fam != loaded_family_idx && want_fam >= 0 && want_fam < int(st.families.size())) {
                         pipe.shutdown();
-                        st.family_switching.store(true, std::memory_order_release);
-                        if (st.panel_ptr) st.panel_ptr->repaint();
-
-                        std::string prev_preset_id;
-                        {
-                            std::lock_guard<std::mutex> g(st.lock);
-                            const int cur_p = st.active_preset_idx.load(std::memory_order_relaxed);
-                            if (cur_p >= 0 && cur_p < int(st.presets.size())) {
-                                prev_preset_id = st.presets[size_t(cur_p)].id;
-                            }
-                        }
-
-                        const fs::path next_dir = st.families[size_t(want_fam)].dir;
-                        try {
-                            eng_ptr.reset();
-                            hex_ptr.reset();
-                            hex_ptr = std::make_unique<HexagonSession>(next_dir, st.rpc_polling_us, st.rpc_control_latency_us);
-                            eng_ptr = std::make_unique<AnyStudentEngine>(*hex_ptr);
-                            eng_ptr->set_temporal_sigmoid_skip(st.temporal_sigmoid_skip.load(std::memory_order_relaxed));
-                            eng_ptr->set_fast_host_pipeline(st.fast_host_pipeline.load(std::memory_order_relaxed));
-                            eng_ptr->set_fast_npu_lift(st.fast_npu_lift.load(std::memory_order_relaxed));
-                            eng_ptr->set_temporal_reprojection(st.temporal_reprojection);
-                            if (cur_w > 0 && cur_h > 0) eng_ptr->configure(cur_w, cur_h);
-                            loaded_family_idx = want_fam;
-                            st.live_zero_copy_ion.store(hex_ptr->zero_copy_ion_active, std::memory_order_relaxed);
-                            update_fallback_gop(*hex_ptr, *eng_ptr);
-                            auto_gov.reset();
-
-                            std::vector<unified_panel::LadderPreset> new_pr;
-                            int new_sel = 0;
-                            std::string new_hdr, new_title;
-                            load_presets_metadata(next_dir, prev_preset_id, new_pr, new_sel, new_hdr, new_title);
-                            if (!hex_ptr->is_unified) {
-                                new_hdr = hex_ptr->model_label();
-                            }
-                            HWND ov_hw = nullptr;
-                            {
-                                std::lock_guard<std::mutex> g(st.lock);
-                                st.presets = std::move(new_pr);
-                                st.panel_header_title = new_hdr;
-                                st.model_title = new_title;
-                                st.num_presets.store(int(st.presets.size()), std::memory_order_release);
-                                st.active_preset_idx.store(new_sel, std::memory_order_release);
-                                ov_hw = st.overlay_hwnd;
-                            }
-                            log_hex_ready(*hex_ptr, *eng_ptr);
-                            if (ov_hw) PostMessageW(ov_hw, WM_OVERLAY_REBUILD_PANEL, 0, 0);
-                            last_log_ms = now_ms();
-                            log_frames = 0;
-                            sum_pack = sum_qnn = sum_dec = sum_comp = sum_pres = sum_tot = 0.0;
-                        } catch (const std::exception& fex) {
-                            std::fprintf(stderr, "[overlay] Model family switch failed (%s); reverting...\n", fex.what());
-                            std::fflush(stderr);
-                            st.active_family_idx.store(loaded_family_idx, std::memory_order_release);
-                            if (!hex_ptr) {
-                                hex_ptr = std::make_unique<HexagonSession>(st.families[size_t(loaded_family_idx)].dir, st.rpc_polling_us, st.rpc_control_latency_us);
-                                eng_ptr = std::make_unique<AnyStudentEngine>(*hex_ptr);
-                                eng_ptr->set_temporal_sigmoid_skip(st.temporal_sigmoid_skip.load(std::memory_order_relaxed));
-                                eng_ptr->set_fast_host_pipeline(st.fast_host_pipeline.load(std::memory_order_relaxed));
-                                eng_ptr->set_fast_npu_lift(st.fast_npu_lift.load(std::memory_order_relaxed));
-                                eng_ptr->set_temporal_reprojection(st.temporal_reprojection);
-                                if (cur_w > 0 && cur_h > 0) eng_ptr->configure(cur_w, cur_h);
-                            }
-                        }
-                        st.family_switching.store(false, std::memory_order_release);
+                        const bool changed = switch_worker_model(st, model, loaded_family_idx, want_fam, cur_w, cur_h);
+                        st.live_zero_copy_ion.store(model->hex.zero_copy_ion_active, std::memory_order_relaxed);
+                        update_fallback_gop(model->hex, model->engine);
+                        auto_gov.reset();
+                        idle_timer.reset();
+                        st.deadline_state.store(overlay_extras::DeadlineState::Burst, std::memory_order_relaxed);
+                        if (changed) log_hex_ready(model->hex, model->engine);
+                        last_log_ms = now_ms();
+                        log_frames = 0;
+                        sum_pack = sum_qnn = sum_dec = sum_comp = sum_pres = sum_tot = 0.0;
                         prev_src_sig.clear();
                         identical_streak = 0;
                         last_sync_out_gidx = -1;
                         if (st.panel_ptr) st.panel_ptr->repaint();
                     }
 
-                    auto& hex = *hex_ptr;
-                    auto& engine = *eng_ptr;
+                    auto& hex = model->hex;
+                    auto& engine = model->engine;
 
                     // A paused capture may never deliver another frame. Release
                     // duty as soon as the user suspends or retargets the guard.
@@ -5152,6 +5189,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                             attached_gen = gen;
                             attached_cap_mode = want_cap_mode;
+                            st.capture_denied.store(false, std::memory_order_relaxed);
                             last_frame_ms = now_ms();
                             prev_src_sig.clear();
                             identical_streak = 0;
@@ -5162,11 +5200,18 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 std::lock_guard<std::mutex> g(st.sample_lock);
                                 st.last_attach_error = ex.what();
                             }
-                            if (!quiet_logs) {
+                            const bool denied = std::strstr(ex.what(), "0x80070005") != nullptr;
+                            const bool already_denied = st.capture_denied.exchange(denied, std::memory_order_relaxed);
+                            if (!quiet_logs && !(denied && already_denied)) {
                                 std::fprintf(stderr, "[overlay] Waiting to attach capture: %s\n", ex.what());
+                                if (denied) {
+                                    std::fprintf(stderr, restricted_desktop_session()
+                                        ? "[overlay] AppContainer session. Launch HexEn.ps1 from PowerShell on the game desktop.\n"
+                                        : "[overlay] Use the unlocked game desktop and allow Windows screen capture.\n");
+                                }
                                 std::fflush(stderr);
                             }
-                            Sleep(100);
+                            Sleep(denied && already_denied ? 500 : 100);
                             continue;
                         }
                     }
@@ -6197,8 +6242,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     }
                 }
             } catch (const std::exception& rec_ex) {
-                pipe.flush();
                 st.dcomp_ready.store(false, std::memory_order_release);
+                // Display recovery reuses the current model. A double load
+                // failure must go straight to the outer worker shutdown path.
+                if (!model) throw;
+                pipe.flush();
                 if (st.stop.load(std::memory_order_acquire)) break;
                 ++consecutive_recoveries;
                 st.recovery_events.fetch_add(1, std::memory_order_relaxed);
@@ -6218,8 +6266,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
         const Json worker_async_stats = pipe.telemetry_json();
         pipe.shutdown();
         st.join_snapshot_thread();
-        if (sess_enabled && hex_ptr) {
-            sess_tel.write_report(st.session_log_path, st, *hex_ptr, last_known_w, last_known_h, &worker_async_stats);
+        if (sess_enabled && model) {
+            sess_tel.write_report(st.session_log_path, st, model->hex, last_known_w, last_known_h, &worker_async_stats);
             if (!quiet_logs) {
                 std::fprintf(stderr, "[overlay] Wrote sustained session log -> %s (%.1f s)\n",
                              st.session_log_path.string().c_str(), sess_tel.elapsed_s());
@@ -11295,6 +11343,81 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
 
 } // namespace
 
+// Direct double-click startup. Resolve from the executable, even when a
+// Windows shortcut has an unrelated "Start in" directory.
+static fs::path tray_root() {
+    wchar_t path[32768]{};
+    DWORD n = GetModuleFileNameW(nullptr,path,std::size(path));
+    if (!n || n>=std::size(path)) throw std::runtime_error("Cannot resolve HexEn.exe");
+    auto root = fs::path(path).parent_path();
+    if (root.filename()=="bin") root=root.parent_path();
+    else if (root.filename()=="universal_hexagon_overlay" && root.parent_path().filename()=="results")
+        root=root.parent_path().parent_path();
+    return root;
+}
+
+static fs::path tray_default_bundle() {
+    const auto root=tray_root();
+    fs::current_path(root);
+    fs::path bundle;
+    for (auto relative : {L"models/dlss5_presetb_unified", L"models/dlss5_preseta_unified",
+                          L"results/teacher_hexagon_v35/v35_unified_ladder",
+                          L"results/teacher_hexagon_v35_preseta/v35_preseta_unified_ladder"}) {
+        auto candidate = root/relative;
+        if (fs::is_regular_file(candidate/"context/context.bin") &&
+            fs::is_regular_file(candidate/"unified_manifest.json") && fs::is_regular_file(candidate/"session.json")) {
+            bundle=candidate;
+            break;
+        }
+    }
+    if (bundle.empty()) return {};
+    if (!GetEnvironmentVariableW(L"ADSP_LIBRARY_PATH",nullptr,0)) {
+        const auto& sdk = qnn_dep_check::resolve_qnn_sdk_dir();
+        const auto dir = sdk.parent_path()/"hexagon-v81"/"unsigned";
+        if (fs::is_regular_file(dir/"libQnnHtpV81Skel.so") && fs::is_regular_file(dir/"libqnnhtpv81.cat")) {
+            if (!SetEnvironmentVariableW(L"ADSP_LIBRARY_PATH",dir.c_str()))
+                throw std::runtime_error("Could not select the V81 runtime.");
+        }
+    }
+    return bundle;
+}
+
+// A clean installation has no model to open yet. Keep a minimal tray
+// available even after a canceled file picker or a failed conversion.
+static fs::path tray_first_run() {
+    HexEnTray tray;
+    if (!tray.claim()) {
+        std::fprintf(stderr,"[tray] existing instance requested\n");
+        return {};
+    }
+    std::atomic<bool> paused{false};
+    bool done=false;
+    fs::path ready;
+    tray.start(paused,[&](HexEnTray::Action action) {
+        if (action==HexEnTray::Exit) done=true;
+        else if (action==HexEnTray::Imported) {
+            ready=tray_default_bundle();
+            done=!ready.empty();
+            if (!done) MessageBoxW(nullptr,L"Import a real-time Preset A or B to start enhancement.",
+                                   L"HexEn",MB_ICONINFORMATION);
+        } else tray.import_weights(tray_root());
+    },true);
+    std::fprintf(stderr,"[tray] waiting for weights\n");
+    std::fflush(stderr);
+    if (MessageBoxW(nullptr,L"HexEn needs your local weights before it can enhance a game.\n\n"
+                            L"Choose nvngx_dlssnr.dll or its ZIP. HexEn reads it locally and builds a model for this PC. "
+                            L"Start with Preset B for speed.\n\n"
+                            L"Import now? You can also right-click the X and choose Import weights later.",
+                    L"Welcome to HexEn",MB_YESNO|MB_ICONINFORMATION)==IDYES && !done)
+        tray.import_weights(tray_root());
+    MSG msg{};
+    while (!done && GetMessageW(&msg,nullptr,0,0)>0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return ready;
+}
+
 int wmain(int argc, wchar_t** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
@@ -11355,9 +11478,10 @@ int wmain(int argc, wchar_t** argv) {
     bool has_native_arg = false;
     bool sync_mode = false;
     bool has_sync_arg = false;
-    bool start_on = true;
+    bool start_on = argc != 1;
     bool always_visible = false;
-    bool show_menu = true;
+    bool show_menu = argc != 1;
+    bool tray_mode = argc == 1;
     bool mini_panel = false;
     bool has_mini_arg = false;
     bool hud_guard = false;
@@ -11481,6 +11605,11 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--session-log") session_log_path = need();
             else if (arg == L"--session-seconds") session_seconds = std::max(0, std::stoi(need()));
             else if (arg == L"--start-off" || arg == L"--start-bypass") start_on = false;
+            else if (arg == L"--tray") {
+                tray_mode = true;
+                start_on = false;
+                show_menu = false;
+            }
             else if (arg == L"--start-on") start_on = true;
             else if (arg == L"--always-visible") always_visible = true;
             else if (arg == L"--hide-menu" || arg == L"--no-menu") show_menu = false;
@@ -11551,6 +11680,15 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
 
+        if (tray_mode && hexagon_dir.empty()) {
+            if (argc == 1) FreeConsole();
+            hexagon_dir = tray_default_bundle();
+            if (hexagon_dir.empty()) {
+                hexagon_dir=tray_first_run();
+                if (hexagon_dir.empty()) return 0;
+            }
+            threads = 8;
+        }
         if (hexagon_dir.empty()) {
             throw std::runtime_error("Required: --config <hexagon_worker_dir>");
         }
@@ -11629,6 +11767,10 @@ int wmain(int argc, wchar_t** argv) {
         RegisterClassExW(&wc);
 
         OverlayState st;
+        if (tray_mode && !st.tray.claim()) {
+            std::fprintf(stderr, "[tray] existing instance requested\n");
+            return 0;
+        }
         if (!has_sync_arg) sync_mode = true;
         st.deadline_override = explicit_deadline;
         st.explicit_family = explicit_family;
@@ -11744,6 +11886,7 @@ int wmain(int argc, wchar_t** argv) {
             hooks.get_enabled = [&st]() { return st.enabled.load(std::memory_order_relaxed); };
             hooks.set_enabled = [&st](bool v) {
                 st.enabled.store(v, std::memory_order_release);
+                st.tray.refresh();
                 sync_overlay_window(st);
                 st.notify_worker();
                 log_status(st, v ? "Enabled (UI)" : "Bypassed - NPU paused (UI)");
@@ -11831,11 +11974,20 @@ int wmain(int argc, wchar_t** argv) {
             hooks.toggle_pin_app = [&st]() {
                 toggle_pin_current_app(st);
             };
-            hooks.on_visible_tick = [&st]() {
+            hooks.on_visible_tick = [&st, last_poll = 0.0]() mutable {
+                const double tick = now_ms();
+                if (last_poll > 0 && tick - last_poll < 950) return;
+                last_poll = tick;
                 double nw = -1.0, sw = -1.0;
-                if (st.power_meter.sample(now_ms(), nw, sw)) {
-                    st.live_npu_watts.store(nw, std::memory_order_relaxed);
-                    st.live_soc_watts.store(sw, std::memory_order_relaxed);
+                st.power_meter.sample(tick, nw, sw);
+                st.live_hwinfo_sources.store(st.power_meter.hwinfo_sources(), std::memory_order_relaxed);
+                st.live_npu_watts.store(nw, std::memory_order_relaxed);
+                st.live_soc_watts.store(sw, std::memory_order_relaxed);
+                if (nw < 0 && sw < 0) {
+                    SYSTEM_POWER_STATUS status{};
+                    const bool ok = GetSystemPowerStatus(&status) != FALSE;
+                    st.live_ac.store(ok && status.ACLineStatus <= 1 ? int(status.ACLineStatus) : -1);
+                    st.live_battery.store(ok && status.BatteryLifePercent <= 100 ? int(status.BatteryLifePercent) : -1);
                 }
             };
             hooks.get_family = [&st]() { return st.active_family_idx.load(std::memory_order_relaxed); };
@@ -11873,11 +12025,15 @@ int wmain(int argc, wchar_t** argv) {
                 t.npu_hz = st.live_npu_hz.load(std::memory_order_relaxed);
                 t.deadline_state = st.deadline_state.load(std::memory_order_relaxed);
                 t.total_ms = st.live_total_ms.load(std::memory_order_relaxed);
+                t.hwinfo_sources = st.live_hwinfo_sources.load(std::memory_order_relaxed);
                 t.npu_watts = st.live_npu_watts.load(std::memory_order_relaxed);
                 t.soc_watts = st.live_soc_watts.load(std::memory_order_relaxed);
+                t.ac = st.live_ac.load(std::memory_order_relaxed);
+                t.battery = st.live_battery.load(std::memory_order_relaxed);
                 t.is_dxgi = st.live_is_dxgi.load(std::memory_order_relaxed);
                 t.zero_copy_ion = st.live_zero_copy_ion.load(std::memory_order_relaxed);
                 t.family_switching = st.family_switching.load(std::memory_order_relaxed);
+                t.capture_denied = st.capture_denied.load(std::memory_order_relaxed);
                 double gop = st.fallback_gop.load(std::memory_order_relaxed);
                 {
                     std::lock_guard<std::mutex> g(st.lock);
@@ -11901,6 +12057,34 @@ int wmain(int argc, wchar_t** argv) {
             control_panel.create(wc.hInstance, st.presets, fam_tabs, std::move(hooks), show_menu,
                                  st.panel_pos_x.load(), st.panel_pos_y.load(), ov_hwnd, park_bypass, mini_panel);
             st.panel_ptr = &control_panel;
+        }
+
+        if (tray_mode) {
+            st.tray.start(st.enabled, [&st,ov_hwnd](HexEnTray::Action action) {
+                int key = 0;
+                switch (action) {
+                    case HexEnTray::Reveal:
+                        if (st.panel_ptr) {
+                            st.panel_ptr->show(true);
+                            st.show_panel.store(true);
+                        }
+                        return;
+                    case HexEnTray::Panel: key = HK_TOGGLE_PANEL_M; break;
+                    case HexEnTray::Toggle: key = HK_TOGGLE; break;
+                    case HexEnTray::Mini: key = HK_MINI_PANEL; break;
+                    case HexEnTray::Previous: key = HK_PRESET_PREV; break;
+                    case HexEnTray::Next: key = HK_PRESET_NEXT; break;
+                    case HexEnTray::Import:
+                        st.tray.import_weights(tray_root());
+                        return;
+                    case HexEnTray::Imported:
+                        MessageBoxW(nullptr,L"Your new weights are ready. Exit HexEn and reopen the tray to refresh the model list.",
+                                    L"HexEn",MB_ICONINFORMATION);
+                        return;
+                    case HexEnTray::Exit: key = HK_EXIT; break;
+                }
+                PostMessageW(ov_hwnd, WM_HOTKEY, key, 0);
+            });
         }
 
         HWINEVENTHOOK h_fg_hook = nullptr;
@@ -11948,7 +12132,7 @@ int wmain(int argc, wchar_t** argv) {
             : (target_hwnd ? ("Window \"" + window_title_utf8(target_hwnd) + "\"")
                            : ("Waiting for window matching \"" + title_match + "\"..."));
         const char* cap_label = (capture_backend == CaptureBackend::Dxgi) ? "dxgi"
-                              : (capture_backend == CaptureBackend::Wgc) ? "wgc" : "auto (WGC -> DXGI fallback)";
+                              : (capture_backend == CaptureBackend::Wgc) ? "wgc" : "auto (WGC, monitor retry for windows)";
         std::fprintf(stderr,
                      "=== HexEn: Hexagon Neural Visual Enhancer (CPU + Hexagon V81 Overlay) ===\n"
                      "Target : %s\n"
@@ -11986,6 +12170,7 @@ int wmain(int argc, wchar_t** argv) {
             DispatchMessageW(&msg);
         }
 
+        st.tray.close();
         save_overlay_prefs(st);
         st.stop.store(true, std::memory_order_release);
         st.notify_worker();
@@ -12054,8 +12239,12 @@ int wmain(int argc, wchar_t** argv) {
         st.panel_ptr = nullptr;
         control_panel.destroy();
         DestroyWindow(ov_hwnd);
+        if (argc == 1 && !st.worker_error.empty())
+            MessageBoxW(nullptr, L"Enhancement stopped. Run HexEn.ps1 --check --live from the game desktop for diagnostics.",
+                        L"HexEn", MB_ICONERROR | MB_OK);
         return st.worker_error.empty() ? 0 : 1;
     } catch (const std::exception& ex) {
+        if (argc == 1) MessageBoxA(nullptr,ex.what(),"HexEn",MB_ICONERROR|MB_OK);
         std::fprintf(stderr, "[overlay] Fatal: %s\n", ex.what());
         return 1;
     }

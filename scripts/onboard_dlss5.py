@@ -27,6 +27,7 @@ from ctypes import wintypes
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -177,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--skip-bench", action="store_true", help="Skip post-compile Hexagon V81 benchmark.")
     ap.add_argument("--skip-dep-check", action="store_true", help="Skip driver/SDK dependency check.")
     ap.add_argument("--launch", action="store_true", help="Automatically launch the HexEn overlay once conversion completes.")
+    ap.add_argument("--tray-import", action="store_true", help="Import missing real-time models from the tray")
     ap.add_argument("--no-launch", action="store_true", help="Exit after conversion without launching the overlay.")
     args = ap.parse_args(argv)
 
@@ -191,6 +193,10 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     weights_path = args.weights
+    if args.tray_import and weights_path is None and not args.no_dialog:
+        weights_path = pick_weights_file_windows()
+        if weights_path is None:
+            return 3  # Picker canceled. Keep the tray available for another try.
     if weights_path is None:
         weights_path = _prompt_weights_path(use_dialog=not args.no_dialog)
         if weights_path is None:
@@ -209,17 +215,29 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"[HexEn] Verified '{weights_path.name}' -> available preset(s): {', '.join(avail)}", flush=True)
 
+    if args.tray_import:
+        missing=[]
+        for tag in avail:
+            dest=ROOT/"models"/("dlss5_"+tag.replace("-","")+"_unified")
+            if not dest.exists():
+                missing.append(tag)
+        if not missing:
+            return 4
+        avail=missing
+        print("Importing new real-time models only. Existing model folders will be kept.",flush=True)
+
     preset_choice = args.preset
     build_jobs: list[tuple[str, str]] = []
     if preset_choice == "auto":
         if len(avail) > 1 and sys.stdin.isatty():
             print("\nThis DLL contains BOTH DLSS 5 neural rendering architectures:")
-            print("  [1] Preset B only (31 blocks, 114.1M — fastest 120-164 Hz NPU, 5-res 320..640) [Recommended]")
-            print("  [2] Preset A only (71 blocks, 145.8M — deeper flicker-free ALL-U16, full 5-res 320..640 parity)")
-            print("  [3] BOTH Preset B + Preset A (5-res parity ladders, live-switchable via Ctrl+Alt+F5)")
-            print("  [4] FULL SUITE: Preset B + Preset A + Studio 4K (3840x2160) Still-Image Reference bundles")
-            sel = input("Choose [1/2/3/4] (default 1): ").strip()
-            if sel == "4":
+            print("  [1] Preset B  |  Faster. Recommended for a first game.")
+            print("  [2] Preset A  |  Deeper model. Takes longer to build and run.")
+            print("  [3] Both real-time presets")
+            if not args.tray_import:
+                print("  [4] Both real-time presets and Studio 4K still-image models")
+            sel = input("Choose a number or press Enter for B: ").strip()
+            if sel == "4" and not args.tray_import:
                 build_jobs = [("preset-b", args.profile or "unified"), ("preset-a", args.profile or "unified"),
                               ("preset-b", "ref4k"), ("preset-a", "ref4k")]
             else:
@@ -258,7 +276,22 @@ def main(argv: list[str] | None = None) -> int:
         if args.skip_bench:
             cmd.append("--skip-bench")
         print(f"\n[HexEn] Converting {ptag} (profile={prof}) -> {out_dir.relative_to(ROOT)}...", flush=True)
-        subprocess.run(cmd, check=True, cwd=str(ROOT))
+        if args.tray_import:
+            # A failed conversion must never expose a half-written model to the tray.
+            out_dir.parent.mkdir(parents=True,exist_ok=True)
+            if out_dir.exists():
+                return 4
+            with tempfile.TemporaryDirectory(dir=ROOT,prefix="hexen-import-") as work:
+                staged=Path(work)/"model"
+                cmd[cmd.index("--output")+1]=str(staged)
+                subprocess.run(cmd,check=True,cwd=str(ROOT))
+                if not all((staged/f).is_file() for f in ("session.json","unified_manifest.json","context/context.bin")):
+                    print("The compiler did not produce a complete real-time model.",file=sys.stderr)
+                    return 1
+                # On Windows rename fails if another importer already created the destination.
+                staged.rename(out_dir)
+        else:
+            subprocess.run(cmd, check=True, cwd=str(ROOT))
         built_dirs.append(out_dir)
 
     print("\n=== HexEn Onboarding Complete ===", flush=True)
@@ -269,6 +302,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f'\nLaunch with .\\HexEn.ps1 --config "{primary.relative_to(ROOT)}"{selection} --sync --threads 8',
           flush=True)
 
+    if args.tray_import:
+        return 0
     should_launch = args.launch
     if not should_launch and not args.no_launch and sys.stdin.isatty():
         ans = input("\nLaunch HexEn overlay on whole screen now? [Y/n]: ").strip().lower()

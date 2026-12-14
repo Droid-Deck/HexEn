@@ -25,6 +25,8 @@ class TestPortableDistribution(unittest.TestCase):
                 run_smoke_test=True,
             )
             self.assertEqual(res["audit"]["exes"], [])
+            self.assertEqual(res["smoke"]["nrprobe"], "ok")
+            self.assertFalse(list(out_dir.rglob("*.pyc")))
             self.assertIsNotNone(res["zip_path"])
             self.assertTrue(Path(res["zip_path"]).is_file())
             for rel in (
@@ -42,6 +44,54 @@ class TestPortableDistribution(unittest.TestCase):
                 "native/third_party/json.hpp",
             ):
                 self.assertTrue((out_dir / rel).is_file(), f"Missing staged file: {rel}")
+
+    def test_release_builder_preserves_existing_install_and_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest=Path(tmp)/"installed"
+            dest.mkdir()
+            keep=dest/"personal.txt"
+            keep.write_bytes(b"keep")
+            with self.assertRaises(FileExistsError):
+                dist_mod.stage_portable_dist(dest,include_native_binaries=False)
+            self.assertEqual(keep.read_bytes(),b"keep")
+            archive=Path(tmp)/"release.zip"
+            archive.write_bytes(b"original")
+            with self.assertRaises(FileExistsError):
+                dist_mod.create_portable_zip(dest,archive)
+            self.assertEqual(archive.read_bytes(),b"original")
+
+    def test_system_detection_needs_only_stdlib(self) -> None:
+        # The checker must work even when it is reporting missing packages.
+        probe = (
+            "import os,sys; sys.path.insert(0, os.getcwd()); "
+            "from nrprobe.dependency_check import is_arm_windows; "
+            "assert isinstance(is_arm_windows(), bool)"
+        )
+        subprocess.run([sys.executable, "-I", "-B", "-S", "-c", probe], cwd=ROOT, check=True)
+
+    def test_smoke_test_hides_developer_packages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "HexEn-Portable"
+            dist_mod.stage_portable_dist(out, include_native_binaries=False, run_smoke_test=False)
+            # Even a locally importable ONNX package must not hide a regression.
+            (out / "onnx.py").write_text("", encoding="utf-8")
+            with (out / "scripts/__init__.py").open("a", encoding="utf-8") as f:
+                f.write("\nimport onnx\n")
+            with self.assertRaisesRegex(RuntimeError, "onnx"):
+                dist_mod.smoke_test_staged_package(out, expect_prebuilt_exes=False)
+
+    def test_optional_research_commands(self) -> None:
+        def run(*args):
+            return subprocess.run(dist_mod._smoke_command("-m", "nrprobe.cli", *args),
+                                  cwd=ROOT, capture_output=True, text=True)
+
+        geometry = run("geometry", "320", "192")
+        self.assertEqual(geometry.returncode, 0, geometry.stderr)
+        self.assertIn("levels", json.loads(geometry.stdout))
+        export = run("probes")
+        self.assertEqual(export.returncode, 2)
+        self.assertIn("optional package onnx", export.stderr)
+        self.assertNotIn("Traceback", export.stderr)
 
     def test_portable_prebuilt_bin_resolution_without_clang(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -98,6 +148,27 @@ class TestPortableDistribution(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, f"Portable probe failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}")
             self.assertTrue(json.loads(proc.stdout)["ok"])
+
+            # ZIP extractors can write bin/ first and give native/ later mtimes.
+            native = out_dir / "native"
+            info = {
+                "source_sha256": {p.relative_to(out_dir).as_posix(): dist_mod._sha256_file(p)
+                                  for p in native.rglob("*") if p.is_file()},
+                "binaries": {p.relative_to(out_dir).as_posix(): {"sha256": dist_mod._sha256_file(p)}
+                             for p in (ov_exe, bn_exe)},
+            }
+            (bin_dir / "BUILD_INFO.json").write_text(json.dumps(info), encoding="utf-8")
+            shared_header = native / "qnn_ion_shm.hpp"
+            os.utime(shared_header, (future_ts + 10, future_ts + 10))
+            result = dist_mod.smoke_test_staged_package(out_dir, expect_prebuilt_exes=True)
+            self.assertEqual(result["prebuilt_bin_resolution"], "ok")
+
+            from nrprobe.dependency_check import matches_portable_build
+            self.assertTrue(matches_portable_build(ov_exe, [shared_header]))
+            bn_exe.write_bytes(b"changed")
+            self.assertFalse(matches_portable_build(bn_exe, [shared_header]))
+            shared_header.write_text("// edited header", encoding="utf-8")
+            self.assertFalse(matches_portable_build(ov_exe, [shared_header]))
 
 
 if __name__ == "__main__":

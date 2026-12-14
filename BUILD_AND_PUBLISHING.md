@@ -4,6 +4,14 @@ This document explains how to build **HexEn** (*Hex*agon Neural Visual *En*hance
 
 ---
 
+## GitHub landing page and release handoff
+
+- Use the existing wide logo for the README and upload [the 1280 by 640 social preview](docs/images/hexen_social_preview.png) in repository settings.
+- Lead with the tray import and default B384 setup. Test the first launch from an extracted ZIP on a machine with no models. Cancel the picker, open Import weights from the X, and verify the app starts paused after conversion.
+- Put the audited Windows ARM64 ZIP at the top of the release notes, alongside its SHA-256 and the tested QAIRT version. Keep the source-build instructions separate from the player instructions. Extract before running.
+- If you add a visual comparison, capture an original test scene you can distribute. Match the camera, exposure and crop. Label the model, grid, pass count and whether the image is a live capture. Keep game footage and downloadable weights out of the repository.
+- Keep the agents' short hardware anecdotes next to their measurements. Link out to long diagnostics. For future performance updates record the backend, device, warm-up count and whether the timer includes frame presentation.
+
 ## 1. Repository Structure
 
 ```text

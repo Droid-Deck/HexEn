@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import asdict, dataclass
+from hashlib import sha256
 import importlib.metadata as importlib_metadata
 import json
 import os
@@ -28,8 +29,6 @@ import shutil
 import subprocess
 import sys
 from typing import Any
-
-from nrprobe.runtime import is_arm_windows
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -48,6 +47,35 @@ URL_PYPI_ORT_QNN = "https://pypi.org/project/onnxruntime-qnn/"
 # Registry device class GUIDs (zero-WMI fast driver inspection, works inside sandboxes)
 GUID_DISPLAY_CLASS = "{4d36e968-e325-11ce-bfc1-08002be10318}"
 GUID_COMPUTE_ACCEL_CLASS = "{f01a9d53-3ff6-48d2-9f97-c8a7004be10c}"
+
+
+def matches_portable_build(exe: Path, sources) -> bool:
+    """Resolve ambiguous extraction timestamps using the original build inputs."""
+    root = exe.parent.parent
+    try:
+        info = json.loads((exe.parent / "BUILD_INFO.json").read_bytes())
+        expected = info["source_sha256"]
+        binary = info["binaries"][exe.relative_to(root).as_posix()]
+        return (binary["sha256"] == sha256(exe.read_bytes()).hexdigest()
+                and all(expected[p.relative_to(root).as_posix()] == sha256(p.read_bytes()).hexdigest()
+                        for p in sources))
+    except (OSError, ValueError, KeyError, TypeError):
+        # Older packages have no source hashes. Keep the normal rebuild path.
+        return False
+
+
+def is_arm_windows() -> bool:
+    """Detect the native OS architecture even under x64 Python, before packages are installed."""
+    if os.name != "nt":
+        return False
+    from ctypes import wintypes
+    kernel = ctypes.windll.kernel32
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.IsWow64Process2.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_ushort),
+                                      ctypes.POINTER(ctypes.c_ushort)]
+    process, native = ctypes.c_ushort(), ctypes.c_ushort()
+    ok = kernel.IsWow64Process2(kernel.GetCurrentProcess(), ctypes.byref(process), ctypes.byref(native))
+    return bool(ok and native.value == 0xAA64)
 
 
 def parse_version_tuple(raw: str | None) -> tuple[int, ...]:
@@ -187,7 +215,7 @@ def _discover_qairt_sdk_info(explicit_sdk: str | Path | None = None) -> tuple[Pa
         candidates.extend([p, p / "lib" / "aarch64-windows-msvc"])
     for env_k in ("QAIRT_SDK_ROOT", "QNN_SDK_ROOT"):
         v = os.environ.get(env_k)
-        if v:
+        if v and Path(v).is_absolute():
             p = Path(v).resolve()
             candidates.extend([p, p / "lib" / "aarch64-windows-msvc"])
     for local_sdk_root in (ROOT / "qairt", ROOT / "tooling" / "sdk" / "qairt"):
@@ -219,17 +247,7 @@ def _discover_qairt_sdk_info(explicit_sdk: str | Path | None = None) -> tuple[Pa
 
 
 def resolve_runtime_sdk(qnn_sdk=None, bundle_dir=None) -> tuple[Path | None, str | None]:
-    """Match the native launcher when a bundle records a usable SDK."""
-    if bundle_dir is not None:
-        try:
-            cfg = json.loads((Path(bundle_dir) / "session.json").read_text(encoding="utf-8"))
-            recorded = cfg.get("sdk") if isinstance(cfg, dict) else None
-            if isinstance(recorded, str) and recorded:
-                for path in (Path(recorded), Path(recorded) / "lib" / "aarch64-windows-msvc"):
-                    if (path / "QnnHtp.dll").is_file() and (path / "QnnSystem.dll").is_file():
-                        return _discover_qairt_sdk_info(path)
-        except (OSError, ValueError):
-            pass
+    """A bundle is data only. Ignore its location and any legacy session SDK field."""
     return _discover_qairt_sdk_info(qnn_sdk)
 
 
@@ -242,7 +260,7 @@ def sdk_htp_environment(lib_dir: Path) -> dict[str, str]:
         if not (folder / name).is_file():
             raise FileNotFoundError(f"Missing {name} in the selected QAIRT V81 runtime. "
                                     "Install the complete SDK including its Windows catalog.")
-    return {**os.environ, "ADSP_LIBRARY_PATH": str(folder)}
+    return {**os.environ, "QAIRT_SDK_ROOT": str(lib_dir.resolve()), "ADSP_LIBRARY_PATH": str(folder)}
 
 
 def _discover_clang_info() -> tuple[Path | None, str | None]:

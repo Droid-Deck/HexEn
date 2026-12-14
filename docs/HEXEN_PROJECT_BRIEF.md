@@ -61,6 +61,9 @@ All host dependencies are automatically audited at startup (with direct remedy U
    Unified 5 spatial tiers (`320×192` through `640×360`) and 7 coarse-to-fine chained `2×` two-pass presets (`320→320`, `320→384` at **61+ FPS**, `384→384` at **60 Hz**, up to `512→640`) inside **one multi-graph `context.bin`** (`0.0 ms` live HUD switching), built the static PE32+ BYO converter, and upgraded to `QAIRT 2.53.0.261127`.
 4. **Phase 4 — 71-Block Preset A (`145.76M`), Oryon ISA Shootouts, & Total Flicker Elimination**:
    Brought the 2.3× deeper 71-block **Preset A** (`WEIGHTS_HT`) online (`scripts/export_teacher_v35_preseta.py`), ran head-to-head Oryon **NEON vs. SVE2 vs. SME** benchmarks (`native/teacher_sme_probe.cpp`, `native/teacher_sme_b00_bench.cpp`), eliminated Windows 11 DWM / Adreno WDDM presentation flicker on full-screen capture, and uncovered the **Depth vs. Activation Bitwidth Law** that eliminated Preset A's quantization-staircase flicker (`16.4×` lower `±1 LSB` jump — `4.4×` more stable than Preset B).
+5. **December 12, 2026 — scheduling, fidelity and recovery.**
+   The [session change log](CHANGELOG.md) distinguishes the default deadline guard and exact input reuse from opt-in attention and temporal modes. A fresh A 320 stock control matched all 24 outputs and reduced median inference time by 11.4%. B 384 narrow improved mean proxy RGB agreement by 1.09 dB across 20 inputs. The session also added safe model rollback and clean-install checks. The [silicon review](SNAPDRAGON_X2_EE_SILICON_REVIEW.md) explains what these results establish for each processor.
+
 
 ---
 

@@ -1,5 +1,6 @@
 #pragma once
 #include "probe_common.hpp"
+#include "qnn_dep_check.hpp"
 #include <QnnInterface.h>
 #include <HTP/QnnHtpGraph.h>
 #include <deque>
@@ -12,7 +13,7 @@ struct GateQnn {
  QNN_INTERFACE_VER_TYPE api{};Qnn_BackendHandle_t backend=nullptr;Qnn_ContextHandle_t context=nullptr;Qnn_GraphHandle_t graph=nullptr;HMODULE dll;Meta meta;
  std::vector<std::unique_ptr<GateTensor>> tensors;
  GateQnn(const fs::path&sdk,const char*name){
-  architecture(meta);double start=now_ms();SetDllDirectoryA(sdk.string().c_str());dll=LoadLibraryA((sdk/"QnnHtp.dll").string().c_str());if(!dll)throw std::runtime_error("QnnHtp load "+std::to_string(GetLastError()));
+  architecture(meta);double start=now_ms();dll=qnn_dep_check::load_runtime(fs::absolute(sdk),L"QnnHtp.dll");if(!dll)throw std::runtime_error("QnnHtp load "+std::to_string(GetLastError()));
   auto get=(decltype(&QnnInterface_getProviders))GetProcAddress(dll,"QnnInterface_getProviders");if(!get)throw std::runtime_error("QNN providers missing");
   const QnnInterface_t** providers=nullptr;uint32_t count=0;qcheck(get(&providers,&count),"providers");bool found=false;
   for(uint32_t i=0;i<count;i++)if(providers[i]->apiVersion.coreApiVersion.major==QNN_API_VERSION_MAJOR&&providers[i]->apiVersion.coreApiVersion.minor>=QNN_API_VERSION_MINOR){api=providers[i]->QNN_INTERFACE_VER_NAME;meta.number("backend_id",providers[i]->backendId);meta.text("provider",providers[i]->providerName?providers[i]->providerName:"");found=true;break;}

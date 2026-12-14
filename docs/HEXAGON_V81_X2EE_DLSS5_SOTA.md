@@ -4,15 +4,17 @@
 >
 > **Verified Environment**: Windows 11 ARM64 · Snapdragon X2 Elite Extreme (18 Oryon 3rd-gen CPU cores + 2 shared SME units + Hexagon V81 NPU, `8.0 MB` physical VTCM, 8 HVX threads) · Qualcomm QAIRT `2.53.0.261127` (Windows OS NPU Driver V81 skel + FastRPC `libcdsprpc.dll` ION shared memory) · Real DLSS 5 `preset-b` (`114.14M` params, 31 blocks) & `preset-a` (`145.76M` params, 71 blocks, `WEIGHTS_HT`).
 
+Start with the [project change log](CHANGELOG.md) for shipped defaults, opt-in experiments and validation limits. The December 12 measurements below used the QAIRT 2.53 SDK HTP runtime on the X2 Elite Extreme. Keep those results separate from older system-runtime and game measurements.
+
 ---
 
 ## 1. Hexagon V81 NPU — Standalone SOTA Playbook
 
 ### 1.1 Memory Hierarchy, VTCM (`8.0 MB`), & Bandwidth Discipline
-- **Physical VTCM is `8.0 MB` (`8,388,608` bytes)** — confirmed via `QNN_HTP_GRAPH_CONFIG_OPTION_VTCM_SIZE_IN_MB = 0` (`MAX`). Always compile with `vtcm_mb = 8` and `opt_level = 3`.
+- Use `vtcm_mb = 8` (8,388,608 bytes). Use `opt_level = 3` through 640 on Preset B and 512 on Preset A. The higher-resolution graphs described in §1.3 use per-graph `opt_level = 2`.
 - **Keep all 8 HVX hardware threads active (default)**: Do not reduce `NUM_HVX_THREADS`. Silicon scaling on identical `320×192` (`0.00 MB` spill): `hvx=8` = `6.21 ms` (1.00×), `hvx=6` = `7.10 ms` (+14.3%), `hvx=4` = `9.30 ms` (+49.7%).
 - **Tight spatial fields beat padded fields**: Avoid arbitrary bottom/right padding when a tighter multiple-of-32 field reaches the same bottleneck pyramid.
-  - `320×192` tight field hits **`0.000 MB` VTCM spill** on Preset B (`6.11 ms` / `163.6 Hz`) and `4.06 MB` spill on `ALL-71 U16` Preset A (`19.80 ms` / `50.5 Hz`).
+  - The earlier `320×192` B and A builds measured 6.11 and 19.80 ms, with 0 and 4.06 MiB of spill allocation respectively. A subsequent A 320 rebuild allocated 10.94 MiB. Record the compiled context with the result because the field dimensions alone do not predict the allocation.
   - `384×224` tight field shares the exact same `(16,24) → (8,12) → (4,8)` bottleneck as `384×256` while cutting `-12.5%` high-res pixels and slashing spill **2×** (`10.4 → 5.06 MB`, `8.31 ms` on Preset B; `6.19 MB` spill, `27.25 ms` on flicker-free `ALL-71 U16` Preset A).
   - `512×288` (`-10%` px vs `512×320`) and `640×360` (`-6.2%` px vs `640×384`, `22.22 ms`) eliminate wasted padding rows on heavy `C=32` stages.
 - **HMX `32×32` crouton alignment**: Keep channel widths multiples of 32/64 (`32/64/128/256/512/1024`) and attention `head_dim` in `{32, 64}`. At `C=1024` (`b11..b18` / `b31..b38`), HMX saturates deeply: `100.7M` params execute in only **`0.76 ms`** (`W4`) at `384×224` and **`0.95 ms`** at `640×360`.
@@ -88,7 +90,7 @@ The [reference comparison](ATTENTION_MODES.md#reference-fidelity) covered 20 fra
     - On **`C = 32 / 64 / 128`** (larger spatial maps), keep per-head crouton-native `[1, h, w, 32]` layout — flat `[1, h*w, heads, 32]` destroys 2D `8×8×32` crouton tiling (`1.78×–2.98×` slower).
     - On **`C = 256 / 512`** (`8–16` heads at `16×24` / `8×12`), **`M4_bprep_win1`** (1 batched `L2Norm` + 1 `Pad` + 1 channel-wide window-pack transpose `[nh, 8, nw, 8*C] → [1, n_win, 64, C]` + exact per-head batch-1 `MatMul/Softmax(beta=temp_h)/MatMul` + 1 unpack transpose + 1 unpad) matches per-head speed (`107 vs 106 µs`), preserves exact per-head `Softmax` temperatures, and slashes 71-block `preset-a` from **`12,844 → 6,747` QNN nodes** — keeping VTCM spill identical to 31-block `preset-b` (`0.00 MB` @ 320, `5.06 MB` @ 384, `13.75 MB` @ 512).
   - On high-res `C=32` blocks (`nh * nw > 256`), chunk window rows cleanly to avoid both HTP `O=3` VTCM spills and strip-concat fragmentation:
-    - **Preset B (`U8`)**: exact divisors with `nh_chunk <= 192 // nw`.
+    - **Preset B (U8)** uses two full-resolution window rows for new W4 320 builds. For the standard B 384 encoder keep four rows and use three in the decoder. Retain the existing high-resolution strip limits below.
     - **Preset A (`ALL-71 U16`, 71 blocks)**: use **`c32_strip_max_win = 384` + `balanced_strips = True`** (`coarse384`, keeping `C=64` at `320`). Matched 4-section `384×224 → 512×288` profiling proved `s3_mid_enc_128_256` (`1.57×`, `0.00 MB`) and `s4_deep_512_vit` (`1.63×`, `0.00 MB`) scale sub-linearly while `s1_enc_hi` (`1.87×`, `48.62 MB`) and `s2_dec_hi` (`1.78×`, `49.56 MB`) owned 100% of the spill cliff. Switching `192 → 384` with balanced prime-row strips (`b00`: `12→6` strips, shifted prime `nh=37` `b70`: `19→8` strips) cut `s1_enc_hi` `15.55 → 14.05 ms` (`48.62 → 1.81 MB`), `s2_dec_hi` `15.48 → 15.11 ms` (`49.56 → 17.25 MB`), and full 71-block `g_512` from `7,345 → 6,680` nodes, **`48.88 → 17.25 MiB` spill (`-64.7%`)**, and **`53.85 → 51.63 ms` standalone (`52.33 ms` in 3-graph ladder; `2x_512`: `108.19 → 105.62 ms`)** with **100% bit-exact SHA-256 (`7e84a0fe...`)**.
 - **Per-Head Convex-Hull `V_h` Attention Bound (Use on 71-Block Preset A; Omit on 31-Block Preset B)**:
   - Because `at_h = Softmax(lg_h) @ V_h` is a convex combination of `V_h`, deep 71-block `preset-a` otherwise suffers unseen-scene `at_h` clipping (`+162%` overflow). Setting `range(at_h) = union(range(at_h), range(V_h))` per head (`b{bi}_vh{hi}`) eliminates overflows while tightening quiet heads `3.0×–4.5×` vs whole-block `range(v_all)` (`+3.8–5.3 dB` on Preset A, `0` ops).
@@ -132,7 +134,7 @@ The [reference comparison](ATTENTION_MODES.md#reference-fidelity) covered 20 fra
 ## 2. Snapdragon X2 Elite Extreme Platform — Standalone SOTA Playbook
 
 ### 2.1 Oryon ARM64 CPU & Zero-Contention Game Coexistence
-- **0% Adreno GPU Compute Contention**: Running neural inference 100% on Hexagon V81 + ARM64 NEON keeps Adreno GPU utilization at 0% overhead for games pinned at 98–100% GPU load.
+- **Keep neural work off Adreno.** Hexagon executes the network and Oryon handles the pixel kernels. The overlay still uses capture, shared memory, texture upload and DirectComposition. Measure game frame times and presentation separately before claiming an overhead figure.
 - **Game-Friendly CPU Scheduling**: Run overlay capture/worker/NPU-bridge threads at **`THREAD_PRIORITY_BELOW_NORMAL`** using **`4–8` Oryon cores** (leaving `10–14` of the 18 Oryon cores completely free for game simulation/render threads; `<3–5%` total CPU).
 - **x64-Emulated Python OpenBLAS Thread Guard**: When running calibration / weight export under x64 Python on Windows ARM64, cap `OPENBLAS_NUM_THREADS=4` (`OMP_NUM_THREADS=4`, `MKL_NUM_THREADS=4`) — default 18-thread OpenBLAS causes severe user-space spinlock thrashing on small `[H*W, 32..512]` GEMMs.
 - **Compiler Flags**: Build native ARM64 binaries with `aarch64-w64-mingw32-clang++ -std=c++17 -O3 -ffp-contract=off -static -march=armv8.6-a+fp16+dotprod+i8mm`.
@@ -143,6 +145,8 @@ The [reference comparison](ATTENTION_MODES.md#reference-fidelity) covered 20 fra
   - **8-Wide FP16 Rolling-2-Row NEON 4-Tap 3-Channel RGB Joint Bilateral Upsample (RGB-JBU)**: Preserves razor-sharp isoluminant edges with zero color halos in **`1.80–1.88 ms` @ `2880×1800`** (down from `3.48–3.72 ms` — **faster than the previous Fast bilinear mode!**).
   - **Cached-Axis + 0-ULP Bit-Exact FP32 NEON Mixed-Res `2×` Delta Bridge (`apply_delta_and_lift_pass2`)**: Caches `(x0*3, x1*3, wx, wx0)` and `(y0, y1, wy, wy0)` once per preset switch (`BridgeAxisCache`) and runs strict IEEE-754 `-ffp-contract=off` 4-pixel NEON bilinear interpolation + `[0, 1]` clamp, cutting `2x_320_384` `bridge_interp_ms` at `2880×1800` moving frames **`0.157 → 0.080 ms` (`1.97×`)**, `p95` **`0.265 → 0.113 ms` (`2.35×`)**, and `bridge_total_ms` **`0.595 → 0.485 ms`** with `0`-bit FNV-1a delta vs scalar.
   - **1D Row/Col High-Pass Luma-Gradient Pan Alignment + 2D Sparse SAD Verification**: Tracks global camera pan between async NPU updates in **`~0.06 ms`**.
+- **NEON composition.** Reuse horizontal indices, use contiguous loads with table lookups when the source span permits, and retain the general gather at wider spans. Round the signed correction before saturating the sum with the original pixel. In the [paired compositor test](COMPOSITOR.md), eight threads at 2880×1800 with a 384×224 grid reduced Surface Match median / p95 from 0.766 / 0.943 to 0.670 / 0.824 ms. The worst textured-scene channel error was one 8-bit level. Four threads used fewer aggregate CPU cycles. Choose by the frame budget and verify power separately.
+
 - **Oryon ARM SVE2 & SME Silicon Ground Truth (Keep Overlay CPU Paths on Per-Core FP16 NEON!)**:
   - **Hardware ISA (`IsProcessorFeaturePresent` + `RDVL`/`RDSVL`)**: `SVE2 = YES`, `SVE_I8MM = YES`, `SVE_F64MM = YES`, **`SVE VL = 128-bit (16 B)`**; `SME = YES`, **`SME SVL = 512-bit (64 B)`**, `SME2 = NO`, `SME_FA64 = NO`, `SME_F16F16 = NO`, `SME_F32F32 = NO`.
   - **Shared SME Coprocessor Topology**: Dense FP32 `[245760×32×128]` SME `FMOPA` scales `1T: 0.73 TFLOPS` → **`18T: 1.46 TFLOPS` = exact `2.0×` of `1T`** (`INT8` `SMOPA`: `1.42 → 1.83 TOPS`). The 18 Oryon cores share **2 SME coprocessor units** (`~0.73 TFLOPS` FP32 each).
@@ -155,6 +159,13 @@ The [reference comparison](ATTENTION_MODES.md#reference-fidelity) covered 20 fra
     | `W_lift + U16` (`384×224`) | **`0.263 ms`** (FP16 FMA) | — | — | `1.804 ms` (FP32 `FMOPA`) | **FP16 NEON** |
 
 ### 2.2 FastRPC, Power & Thermal Stability
+**Match the deadline to source cadence.** Real-time unified Sync starts in BURST with the [60 Hz deadline guard](NPU_DEADLINES.md) enabled by default. The guard qualifies on actual inference frames, requests duty cycling when there is headroom and returns to BURST on misses or timing regressions. Async and tiled modes suspend it. Idle relaxation after 500 ms remains independent. Use the Insert panel or `--npu-deadline-hz` to set the source rate and `--no-npu-deadline` for a BURST control.
+
+In B `2x_320` replay at 60 Hz, both policies delivered 60.00 fresh effects/s. Guarded processing p95 was 15.70 ms versus 15.79 ms for BURST. The guard stayed at BURST at 120 Hz. A successful duty vote is evidence of driver acceptance only. The NPU and SoC power rails were unavailable on December 12. Power figures from earlier runs below apply to those configurations alone.
+
+**Eliminate duplicate inference first.** Reuse requires a complete byte match of every required input grid, the same preset and valid graph history. Recompute temporal decoding and composition even on a cache hit. Count reused calls separately from executed calls. The 800 µs polling exception applies only to eligible B `2x_320` bundles with the two-row schedule. Otherwise use the 1,000 µs default unless explicitly overridden.
+
+
 - **Perf Config Ordering & Individual Submission Invariant (Never `#ifdef` Enum Values!)**:
   - Always call `deviceGetInfrastructure → createPowerConfigId → setPowerConfig` **AFTER** `contextCreateFromBinary` opens the DSP session. Setting it beforehand silently fails to stick.
   - **`QNN_HTP_PERF_INFRASTRUCTURE_POWER_CONFIGOPTION_HMX_TIMEOUT_INTERVAL_US` (`= 4`) is a C `enum` constant, NOT a `#define` macro** — guarding it with `#ifdef` silently compiled it out. Submit `RPC_POLLING_TIME (9999us)`, `DCVS_V3 (BURST/MAX/sleepDisable=1)`, and `HMX_TIMEOUT_INTERVAL_US (30000us)` **individually** and check/log each `Qnn_ErrorHandle_t` (`--audit-power`): on Snapdragon X2 EE (`QAIRT 2.53.0.261127`, driver `30.0.230.10000`), all three are **compiled, submitted, and accepted (`rc = 0`)**.
@@ -287,6 +298,11 @@ No proprietary NVIDIA weights or game assets are required in the public repo:
   python -m scripts.convert_dlss5_weights --weights "C:\path\to\nvngx_dlssnr.dll" --preset both --profile ref4k
   python -m scripts.run_universal_overlay --sync --threads 8
   ```
+
+### 3.6 Model switching and portable startup
+
+- Stop the async worker before releasing the active model. Validate incoming metadata first. Publish the session, engine and preset selection together after configuration. On failure, restore the previous pair. If restoration fails, propagate both errors and stop the worker. Display recovery requires a live model. The live regression in `tests/test_overlay_model_switch.py` exercises missing session data, missing CPU weights, invalid metadata, retry and terminal shutdown.
+- Keep platform detection usable with the standard library alone. The public Python paths require NumPy, Pillow and SciPy. Optional ONNX and profiling packages load only for research commands that need them. Test the extracted archive with no developer packages and no compiler. If extraction reordered file times, compare the executable and source hashes in `bin/BUILD_INFO.json` before rebuilding.
 
 ---
 

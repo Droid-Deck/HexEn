@@ -142,6 +142,13 @@ requires the full qualification window.
 
 Run `.\HexEn.ps1 --power-info` on the unlocked game desktop. The diagnostic reads power without opening a model or capturing the screen. Each available rail shows watts and its source. A null rail means unavailable. AC status and battery percentage are separate from power measurements.
 
+The panel checks Windows Energy Meter first. For missing rails, it checks the read-only HWiNFO SM2 feed. Start HWiNFO Sensors and turn on **Shared Memory Support** in HWiNFO settings. [HWiNFO's license table](https://www.hwinfo.com/licenses/) explains the 12-hour limit for non-Pro ARM64 and 64-bit versions. HexEn never enables sharing, starts a driver or changes the HWiNFO configuration.
+
+- A star after NPU or SoC means HWiNFO supplied that reading. The reader accepts W and mW, checks the timestamp and refuses ambiguous labels. It uses original English labels and ignores renamed display labels.
+- For an unfamiliar sensor, verify the group and rail in HWiNFO. Set `$env:HEXEN_HWINFO_NPU` or `$env:HEXEN_HWINFO_SOC` to the quoted sensor-instance-reading ID printed by `--power-info`, then repeat the diagnostic. An override selects a fallback reading only. Never assign battery, CPU package or system draw to the NPU.
+- Normal play samples at most about once a second while the panel is visible. A closed or busy HWiNFO mapping cannot block rendering. Cached watts expire on a failed read.
+- `0x80070005` means Windows denied capture. Check the unlocked session, Windows screen capture permissions and the desktop hosting the game. Auto mode tries window WGC and then monitor WGC for a window target. `--capture dxgi` explicitly selects Desktop Duplication. Windows may restrict both. Replay tests do not validate live capture.
+
 To use the same PDH and HWiNFO sources during a timed session, add `--native-power` to `--measure-energy`. This substitutes a low-frequency NPU/SoC sampler for CIM system and thermal collection. Per-correction energy uses the sensor's own poll time when available. Duplicate timestamps are counted once and a change of provider invalidates the affected rail for that run.
 
 ```powershell

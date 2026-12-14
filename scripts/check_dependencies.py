@@ -9,6 +9,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 from contextlib import redirect_stdout
 import re
 import subprocess
@@ -46,12 +47,23 @@ def _probe_results(code: int, output: str) -> list[CheckResult]:
     rails = re.search(r"\[rails\] npu=([01]) soc=([01])", output)
     if rails:
         available = [name for name, flag in zip(("NPU", "SoC"), rails.groups()) if flag == "1"]
+        code_match = re.search(r"\[rails\].*? status=(0x[0-9a-fA-F]+)", output)
+        detail = "Only readable counters are listed. A missing sample cannot establish zero power."
+        if code_match and int(code_match[1], 16) != 0:
+            detail += f" PDH returned {code_match[1]}."
+            if int(code_match[1], 16) == 0xC0000BC8:
+                detail += " Windows could not read the performance counter names."
         checks.append(CheckResult(
             "energy_meter_live", "Windows Energy Meter", "ok" if len(available) == 2 else "warn",
             ", ".join(available) or "unavailable", "optional", "NPU, SoC",
-            "Only readable counters are listed. A missing sample cannot establish zero power.",
+            detail,
             "Verify Energy Meter counters in the Windows session used for benchmarking." if len(available) < 2 else "",
         ))
+    if "[desktop] appcontainer=1" in output:
+        checks.append(CheckResult(
+            "windows_session", "Windows session", "warn", "AppContainer", "interactive", "interactive",
+            "This restricted process may lack access to game capture, PDH counters and driver discovery.",
+            "Launch HexEn.ps1 from a normal PowerShell terminal on the unlocked game desktop."))
     return checks
 
 
@@ -75,7 +87,7 @@ def _audit_bundle(exe: Path, bundle: Path, env: dict[str, str] | None) -> CheckR
     )
 
 
-def live_checks(qnn_sdk=None, bundle_dir=None, sdk_htp=False) -> list[CheckResult]:
+def live_checks(qnn_sdk=None, bundle_dir=None, sdk_htp=None) -> list[CheckResult]:
     from scripts.run_universal_overlay import build_overlay
 
     checks = []
@@ -83,13 +95,23 @@ def live_checks(qnn_sdk=None, bundle_dir=None, sdk_htp=False) -> list[CheckResul
         lib, _ = resolve_runtime_sdk(qnn_sdk, bundle_dir)
         if lib is None:
             raise RuntimeError("QAIRT runtime libraries were not found.")
-        env = sdk_htp_environment(lib) if sdk_htp else None
+        env = {**os.environ, "QAIRT_SDK_ROOT": str(lib.resolve())}
+        selected_sdk = False
+        if sdk_htp is True or (sdk_htp is None and not os.environ.get("ADSP_LIBRARY_PATH")):
+            try:
+                env = sdk_htp_environment(lib)
+                selected_sdk = True
+            except OSError:
+                if sdk_htp:
+                    raise
+        elif sdk_htp is False:
+            env.pop("ADSP_LIBRARY_PATH", None)
         with redirect_stdout(sys.stderr):
             exe = build_overlay()
         run = subprocess.run([str(exe), "--probe-htp", str(lib.resolve())],
                              cwd=ROOT, env=env, capture_output=True, timeout=30)
         checks = _probe_results(run.returncode, run.stderr.decode("utf-8", errors="replace"))
-        if sdk_htp:
+        if selected_sdk:
             checks[0].detail += " Selected the SDK V81 library for this check."
         elif checks[0].status == "error" and checks[0].detected == "deviceCreate":
             checks[0].remedy = ("Compare with Check-System.cmd --live --sdk-htp using the SDK catalog. "
@@ -109,10 +131,13 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Audit drivers, QAIRT runtime, toolchain, and Python dependencies.")
     ap.add_argument("--mode", choices=["full", "convert", "overlay"], default="full")
     ap.add_argument("--qnn-sdk", default=None, help="Explicit QAIRT SDK root or lib directory to validate.")
-    ap.add_argument("--bundle-dir", default=None, help="Optional compiled Hexagon bundle dir to check session.json SDK.")
+    ap.add_argument("--bundle-dir", default=None, help="Optional model for live inference. SDK selection is independent of the bundle.")
     ap.add_argument("--include-optional", action="store_true", help="Also check optional nrprobe packages (onnxruntime-qnn).")
     ap.add_argument("--json", action="store_true", help="Print machine-readable JSON report.")
-    ap.add_argument("--sdk-htp", action="store_true", help="Use the QAIRT V81 library and Windows catalog for a live check.")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--sdk-htp", dest="sdk_htp", action="store_true", help="Require the SDK V81 library and Windows catalog")
+    mode.add_argument("--system-htp", dest="sdk_htp", action="store_false", help="Test the system runtime instead of auto selection")
+    ap.set_defaults(sdk_htp=None)
     ap.add_argument("--live", action="store_true",
                     help="Probe the actual HTP device and power counters. Add --bundle-dir to also run synthetic inference.")
     ap.add_argument("--strict", action="store_true", help="Exit non-zero on warnings as well as errors.")
@@ -127,8 +152,6 @@ def main() -> int:
         ap.error("--sdk-htp requires --live")
     if args.live and args.simulate_outdated:
         ap.error("--live cannot be combined with --simulate-outdated")
-    if args.live and args.bundle_dir and args.qnn_sdk:
-        ap.error("For --live with a bundle, use its runtime SDK without --qnn-sdk")
     overrides = None
     if args.simulate_outdated:
         overrides = {

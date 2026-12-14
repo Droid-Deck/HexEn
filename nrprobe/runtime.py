@@ -1,5 +1,4 @@
 """Strict accelerator sessions, placement evidence and measured host-inclusive latency."""
-import ctypes
 import importlib.metadata
 import json
 import os
@@ -9,24 +8,10 @@ import statistics
 import threading
 import time
 import numpy as np
-import onnx
-import onnxruntime as ort
-import psutil
+from .dependency_check import is_arm_windows
 
 _dll_dirs = []
 _registered = False
-
-
-def is_arm_windows():
-    if os.name != "nt": return False
-    from ctypes import wintypes
-    kernel = ctypes.windll.kernel32
-    kernel.GetCurrentProcess.restype = wintypes.HANDLE
-    kernel.IsWow64Process2.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_ushort), ctypes.POINTER(ctypes.c_ushort)]
-    process, native = ctypes.c_ushort(), ctypes.c_ushort()
-    ok = kernel.IsWow64Process2(kernel.GetCurrentProcess(),
-                                              ctypes.byref(process), ctypes.byref(native))
-    return bool(ok and native.value == 0xAA64)
 
 
 def process_architecture():
@@ -42,6 +27,7 @@ def process_architecture():
 
 def register_qnn(library=None):
     global _registered
+    import onnxruntime as ort
     import onnxruntime_qnn as qnn
     if library:
         path = Path(library).resolve()
@@ -61,6 +47,7 @@ def register_qnn(library=None):
 
 
 def session(path, backend, profile_prefix=None, library=None, backend_path=None, options=None, allow_cpu=False, phase_callback=None, session_config=None, severity=2):
+    import onnxruntime as ort
     so = ort.SessionOptions()
     so.log_severity_level = severity
     def phase(name):
@@ -120,6 +107,7 @@ def diagnose(path,backend,out):
 
 
 def feed_for(path, seed=3108):
+    import onnx
     rng = np.random.default_rng(seed)
     model = onnx.load(path)
     constants = {v.name for v in model.graph.initializer}
@@ -164,6 +152,9 @@ def metrics(actual, expected, peak=None):
 
 
 def benchmark(path, backend, result_path, runs=30, warmup=5, seconds=0, feed=None, **kwargs):
+    import onnx
+    import onnxruntime as ort
+    import psutil
     if runs < 1 or warmup < 0 or seconds < 0: raise ValueError("invalid run counts/duration")
     result_path = Path(result_path)
     result_path.parent.mkdir(parents=True,exist_ok=True)

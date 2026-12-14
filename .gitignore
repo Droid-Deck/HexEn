@@ -21,6 +21,7 @@ results/
 dist/
 bin/
 models/*
+hexen-import-*/
 !models/README.md
 
 # Compiled binaries, crash dumps, & weight/tensor artifacts anywhere in tree
@@ -36,4 +37,5 @@ models/*
 *.f16
 *.f32
 *.onnx
+*.gguf
 overlay_prefs.json

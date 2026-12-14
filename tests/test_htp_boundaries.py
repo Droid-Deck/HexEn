@@ -1,9 +1,36 @@
-import unittest,json
+"""Hexagon block-zero and first encoder stage contracts."""
+import json
 from pathlib import Path
+import unittest
+
 import numpy as np
-from nrprobe.htp_encoder1 import pool,operation,independent_tail
-from nrprobe.htp_block0 import tensor_param,scalar
-from nrprobe.blocks import synthetic_weights,Spec,window_pack,window_unpack
+
+from nrprobe.blocks import Spec, synthetic_weights, window_pack, window_unpack
+from nrprobe.htp_block0 import operation as block_operation, scalar, tensor_param
+from nrprobe.htp_encoder1 import independent_tail, operation as encoder_operation, pool
+from nrprobe.quant_ffn import dequant, quant
+
+
+class AdaptedBlockBoundaries(unittest.TestCase):
+    def test_u8_to_u16_interface_keeps_all_256_codes(self):
+        root=Path(__file__).resolve().parents[1];p=root/'results/htp_block0/tail_encodings_v3_a16.json'
+        if not p.is_file(): self.skipTest('local results/htp_block0 artifact not present in clean checkout')
+        e=json.loads(p.read_text());q=np.arange(256,dtype=np.uint8);x=dequant(q,e['output']);wide=quant(x,e['interface_u16']);np.testing.assert_array_equal(wide,np.arange(256,dtype=np.uint16)*257)
+        np.testing.assert_allclose(dequant(wide,e['interface_u16']),x,rtol=1e-6,atol=1e-6)
+    def test_layout_preserves_spatial_window_membership_and_inverse(self):
+        # Four rows/cols of windows, channels contiguous. Coordinate impulses
+        # expose crossing an eight-pixel window boundary or mixing channels.
+        x=np.arange(16*16*3,dtype=np.float32).reshape(1,16,16,3);p=x.reshape(2,8,2,24).transpose(0,2,1,3).reshape(4,1,64,3)
+        np.testing.assert_array_equal(p[1,0].reshape(8,8,3),x[0,:8,8:16]);np.testing.assert_array_equal(p.reshape(2,2,8,24).transpose(0,2,1,3).reshape(x.shape),x)
+    def test_normalization_zero_is_finite_and_nonzero_vector_unit(self):
+        x=np.zeros((1,1,2,32),np.float32);x[0,0,1,:2]=[3,4];y=block_operation('L2Norm',[x],[]);self.assertTrue(np.isfinite(y).all());np.testing.assert_array_equal(y[0,0,0],0);np.testing.assert_allclose(y[0,0,1,:2],[.6,.8])
+    def test_softmax_uses_last_axis_and_retains_bias(self):
+        z=np.array([[[[0,0,2]]]],np.float32);p=block_operation('Softmax',[z],[scalar('axis',3)]);np.testing.assert_allclose(p.sum(-1),1);self.assertGreater(float(p[0,0,0,2]),.75)
+    def test_native_matmul_operand_encodings_match_driver_constraint(self):
+        root=Path(__file__).resolve().parents[1];p=root/'results/htp_block0/tail_encodings_v3_a16.json'
+        if not p.is_file(): self.skipTest('local results/htp_block0 artifact not present in clean checkout')
+        e=json.loads(p.read_text());self.assertEqual(e['v']['zero_point'],32768);self.assertEqual(e['k_normal']['zero_point'],32768)
+
 
 class EncoderStageBoundaries(unittest.TestCase):
     def test_pool_preserves_channels_and_averages_exact_four_positions(self):
@@ -11,7 +38,7 @@ class EncoderStageBoundaries(unittest.TestCase):
         for row in range(2):
             for col in range(3):np.testing.assert_array_equal(actual[0,row,col],x[0,row*2:row*2+2,col*2:col*2+2].mean((0,1)))
     def test_shift_padding_is_real_zero_not_repeated_border(self):
-        x=np.ones((1,8,8,96),np.float32);params=[scalar('scheme',0),tensor_param('pad_amount',[[0,0],[4,4],[4,4],[0,0]],[4,2]),scalar('pad_constant_value',0.,'float')];y=operation('Pad',[x],params)
+        x=np.ones((1,8,8,96),np.float32);params=[scalar('scheme',0),tensor_param('pad_amount',[[0,0],[4,4],[4,4],[0,0]],[4,2]),scalar('pad_constant_value',0.,'float')];y=encoder_operation('Pad',[x],params)
         np.testing.assert_array_equal(y[0,:4],0);np.testing.assert_array_equal(y[0,4:12,4:12],1);np.testing.assert_array_equal(y[0,12:],0)
         q=y.reshape(2,8,2,768).transpose(0,2,1,3).reshape(4,1,64,96)
         np.testing.assert_array_equal(q[0,0].reshape(8,8,96)[4:,4:],1);np.testing.assert_array_equal(q[0,0].reshape(8,8,96)[:4],0)
@@ -41,4 +68,6 @@ class EncoderStageBoundaries(unittest.TestCase):
         for scene in ('camera','chelsea','stk_night_whole'):
             for i in (0,1):self.assertEqual((root/(scene+'_stage_v1')/f'output{i}.bin').read_bytes(),(root/(scene+'_guarded')/f'output{i}.bin').read_bytes())
 
-if __name__=='__main__':unittest.main()
+
+if __name__ == "__main__":
+    unittest.main()

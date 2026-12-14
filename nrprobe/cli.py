@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 import numpy as np
 from .blocks import Spec, synthetic_weights, reference, geometry
-from .export import export_block, export_probes
 from .runtime import benchmark, metrics, feed_for
 
 
@@ -51,9 +50,21 @@ def main():
     direct.add_argument("--backend-library",required=True);direct.add_argument("--out",required=True)
     direct.add_argument("--converter-python"); direct.add_argument("--model-library")
     args=p.parse_args()
+    try:
+        run_command(args)
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"onnx", "onnxruntime", "onnxruntime_qnn", "psutil"}:
+            raise
+        p.error(f"{args.command} requires optional package {exc.name}. "
+                "Install the research dependencies with python -m pip install '.[dev]'")
+
+
+def run_command(args):
     if args.command=="probes":
+        from .export import export_probes
         print('\n'.join(str(p) for p in export_probes(args.out,args.dtype)))
     elif args.command=="export":
+        from .export import export_block
         s=Spec(args.channels,args.height,args.width,args.phase,args.global_attention)
         if args.weights:
             w=dict(np.load(args.weights,allow_pickle=False)); source="imported:"+str(Path(args.weights).resolve())

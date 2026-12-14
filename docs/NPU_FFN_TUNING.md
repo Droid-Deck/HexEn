@@ -52,6 +52,7 @@ All six schedules matched all 24 raw U16 probes. Six alternating rounds of 60 ca
 | 24 rows | 46.685 | 46.969 | 14.125 |
 | 32 rows | 46.617 | 46.875 | 14.625 |
 
+The [GGML probe](GENIEX_GGML.md) can show when the upstream V81 planner fuses a residual add or changes tile selection. Use the QNN figures above for the isolated production graph. A complete multi-graph context can have different timings.
 
 ## Running the original sweep
 

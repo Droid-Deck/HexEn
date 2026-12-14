@@ -13,6 +13,7 @@
 .EXAMPLE
     .\HexEn.ps1
     .\HexEn.ps1 --check
+    .\HexEn.ps1 --gguf-tune
     .\HexEn.ps1 --onboard
     .\HexEn.ps1 --onboard "C:\path\to\nvngx_dlssnr.dll" --preset both
     .\HexEn.ps1 --title "Returnal" --sync --threads 8
@@ -43,11 +44,8 @@ function Resolve-HexEnPython {
     param([string]$RootDir, [bool]$SkipBootstrap)
 
     $VenvPy = Join-Path $RootDir ".venv\Scripts\python.exe"
-    if (Test-Path $VenvPy) {
-        return ,@($VenvPy, @())
-    }
-
     $Candidates = @(
+        @($VenvPy, @()),
         @("py", @("-3.12")),
         @("py", @("-3")),
         @("python", @())
@@ -55,13 +53,25 @@ function Resolve-HexEnPython {
 
     $FoundExe = $null
     $FoundPrefix = @()
+    # Windows PowerShell 5.1 can treat an import traceback as a terminating
+    # error under Stop. Probe availability without importing native packages.
+    $Probe = @'
+import sys
+from importlib.util import find_spec
+if sys.version_info < (3, 11):
+    raise SystemExit(1)
+print('ready' if all(find_spec(p) for p in ('numpy', 'PIL', 'scipy')) else 'missing')
+'@
     foreach ($cand in $Candidates) {
         $exe = $cand[0]
         $prefix = $cand[1]
         if (-not (Get-Command $exe -ErrorAction SilentlyContinue)) { continue }
         try {
-            $verCheck = & $exe @prefix -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" 2>$null
+            $packageState = & $exe @prefix -c $Probe 2>$null
             if ($LASTEXITCODE -eq 0) {
+                if ($packageState -eq 'ready') {
+                    return ,@($exe, $prefix)
+                }
                 $FoundExe = $exe
                 $FoundPrefix = $prefix
                 break
@@ -76,12 +86,6 @@ function Resolve-HexEnPython {
         exit 1
     }
 
-    # If numpy, Pillow, and scipy are already available in the active Python, use it directly.
-    & $FoundExe @FoundPrefix -c "import numpy, PIL, scipy" 2>$null
-    if ($LASTEXITCODE -eq 0) {
-        return ,@($FoundExe, $FoundPrefix)
-    }
-
     if ($SkipBootstrap) {
         Write-Error "Required Python packages (numpy, Pillow, scipy) are not installed. Run: python -m venv .venv; .\.venv\Scripts\pip install -r requirements.txt"
         exit 1
@@ -93,18 +97,21 @@ function Resolve-HexEnPython {
         exit 1
     }
 
-    Write-Host "[HexEn] First-run setup: creating portable Python environment in .venv\ and installing requirements..." -ForegroundColor Cyan
-    & $FoundExe @FoundPrefix -m venv (Join-Path $RootDir ".venv")
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $VenvPy)) {
-        Write-Error "Failed to create .venv. Please create it manually: python -m venv .venv; .\.venv\Scripts\pip install -r requirements.txt"
-        exit 1
+    [Console]::Error.WriteLine("[HexEn] Installing requirements in .venv ...")
+    if ($FoundExe -ne $VenvPy) {
+        & $FoundExe @FoundPrefix -m venv (Join-Path $RootDir ".venv") | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $VenvPy)) {
+            Write-Error "Failed to create .venv. Please create it manually: python -m venv .venv; .\.venv\Scripts\pip install -r requirements.txt"
+            exit 1
+        }
     }
-    & $VenvPy -m pip install --disable-pip-version-check -r $ReqPath
+    # Keep pip output out of both the return tuple and --check --json.
+    & $VenvPy -m pip install --disable-pip-version-check --quiet -r $ReqPath | Out-Null
     if ($LASTEXITCODE -ne 0) {
         Write-Error "Failed to install Python packages from requirements.txt. Check internet connectivity or run: .\.venv\Scripts\pip install -r requirements.txt"
         exit 1
     }
-    Write-Host "[HexEn] Python environment ready (.venv\)." -ForegroundColor Green
+    [Console]::Error.WriteLine("[HexEn] Python environment ready (.venv).")
     return ,@($VenvPy, @())
 }
 
@@ -127,6 +134,26 @@ if ($CleanArgs.Length -gt 0) {
     if ($Cmd0 -eq "--finish-preseta") {
         $Rest = @($CleanArgs | Select-Object -Skip 1)
         & $Py @PyPrefix -m scripts.finish_preseta_ladder @Rest
+        exit $LASTEXITCODE
+    }
+    if ($Cmd0 -eq "--gguf-tune") {
+        $Rest = @($CleanArgs | Select-Object -Skip 1)
+        & $Py @PyPrefix -m scripts.gguf_autotune @Rest
+        exit $LASTEXITCODE
+    }
+    if ($Cmd0 -eq "--gguf") {
+        $Rest = @($CleanArgs | Select-Object -Skip 1)
+        & $Py @PyPrefix -m scripts.gguf_swin @Rest
+        exit $LASTEXITCODE
+    }
+    if ($Cmd0 -eq "--ggml-bench") {
+        $Rest = @($CleanArgs | Select-Object -Skip 1)
+        & $Py @PyPrefix -m scripts.benchmark_ggml @Rest
+        exit $LASTEXITCODE
+    }
+    if ($Cmd0 -eq "--ggml-probe") {
+        $Rest = @($CleanArgs | Select-Object -Skip 1)
+        & $Py @PyPrefix -m scripts.probe_geniex @Rest
         exit $LASTEXITCODE
     }
     if ($Cmd0 -eq "--dist" -or $Cmd0 -eq "dist") {
@@ -165,7 +192,7 @@ if (-not $HasBundle -and (Test-Path (Join-Path $RepoRoot "models"))) {
     if ($AnyModel) { $HasBundle = $true }
 }
 
-$SkipOnboardFlags = @("--build-only", "--list", "--help", "-h", "--config", "--model-dir", "--self-test")
+$SkipOnboardFlags = @("--tray", "--build-tray", "--power-info", "--build-only", "--list", "--help", "-h", "--config", "--model-dir", "--self-test")
 $HasSkipOnboard = $false
 foreach ($f in $SkipOnboardFlags) {
     if ($CleanArgs -contains $f) { $HasSkipOnboard = $true; break }

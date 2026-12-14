@@ -1,4 +1,4 @@
-"""Compare Preset B reset-frame proxy RGB to the local offline numerical reference."""
+"""Compare Preset A or B reset-frame proxy RGB to the local offline numerical reference."""
 import argparse
 from pathlib import Path
 import tempfile
@@ -18,7 +18,7 @@ from scripts.run_universal_overlay import resolve_default_bundle
 from scripts.tune_npu_strips import ROOT, read, require, save
 
 
-def head(features, weights):
+def head(features, weights, preset="preset-b"):
     """Rectangular equivalent of nrprobe.offline.run, without saving activations."""
     phases = [0] * 7
     levels = make_levels(features.shape[1], features.shape[0])
@@ -32,49 +32,66 @@ def head(features, weights):
     adapter, raw = block(0, n.publish(x), 6, x)
     state = o.pool(raw, levels[0][::-1])
     skips = []
-    for level in range(5):
-        i = 2 * level + 1
-        state, _ = block(i, state, level)
-        state, raw = block(i + 1, state, level)
+    if preset == "preset-a":
+        from scripts.export_teacher_v35_preseta import ENC_GROUPS, VIT_RANGE, DEC_MID_RANGE, DEC_GROUPS
+        encoder, vit, mid, decoder = ENC_GROUPS, VIT_RANGE, DEC_MID_RANGE, DEC_GROUPS
+        last = 70
+    else:
+        require(preset == "preset-b", "Unknown preset")
+        encoder = [(i, i+1, 32 << level) for level, i in enumerate(range(1, 11, 2))]
+        vit, mid = range(11, 19), range(20, 22)
+        decoder = [(i, i+1, 3-j, 256 >> j) for j, i in enumerate(range(22, 30, 2))]
+        last = 30
+    for level, (start, end, _) in enumerate(encoder):
+        for i in range(start, end + 1):
+            state, raw = block(i, state, level)
         skips.append(state)
         low = o.pool(raw, levels[level + 1][::-1])
         state = n.publish(o.mm(low, weights[f"down{level}"]))
-    for i in range(11, 19):
+    for i in vit:
         state, _ = block(i, state, 5)
-    up, scale = weights["up19"]
+    up, scale = weights[f"up{vit.stop}"]
     state, _ = o.merge(o.mm(state, up), skips[4], scale)
-    state, _ = block(20, state, 4)
-    state, _ = block(21, state, 4)
-    for level, i in enumerate(range(22, 30, 2)):
-        up, scale = weights[f"up{i}"]
-        state, raw = o.merge(o.mm(state, up), skips[3-level], scale)
-        state, _ = block(i, state, 3-level, raw if i == 28 else None)
-        state, _ = block(i + 1, state, 3-level)
-    state, raw = o.merge(state, adapter, *weights["up30"])
-    _, raw = block(30, state, 6, raw)
+    for i in mid:
+        state, _ = block(i, state, 4)
+    for start, end, level, _ in decoder:
+        up, scale = weights[f"up{start}"]
+        state, raw = o.merge(o.mm(state, up), skips[level], scale)
+        for i in range(start, end + 1):
+            state, _ = block(i, state, level, raw if i == start and level == 0 else None)
+    state, raw = o.merge(state, adapter, *weights[f"up{last}"])
+    _, raw = block(last, state, 6, raw)
     return o.mm(raw, weights["head"])
 
 
 def compare(args):
-    bundles = {mode: variant_path("unified", mode) for mode in MODES}
-    bundles["stock"] = resolve_default_bundle("unified")
+    is_a = args.preset == "preset-a"
+    model = "unified_preseta" if is_a else "unified"
+    bundles = {mode: variant_path(model, mode) for mode in MODES}
+    bundles["stock"] = resolve_default_bundle(model)
     sdk, _ = resolve_runtime_sdk(bundle_dir=bundles["stock"])
     exe = ensure_unified_compiler(sdk)
     env = sdk_htp_environment(sdk) if args.sdk_htp else None
     files = [args.frames_list.parent / line.strip()
              for line in args.frames_list.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
     require(files, "Empty input list")
-    weights = decode_all_presetb_weights()
-    logs = ROOT / "results/attention" / ("quality_" + args.resolution)
+    if is_a:
+        from scripts.export_teacher_v35_preseta import PRESETA_MODEL_DEFAULT, decode_all_preseta_weights
+        source = PRESETA_MODEL_DEFAULT
+        weights = decode_all_preseta_weights()
+    else:
+        source = o.MODEL
+        weights = decode_all_presetb_weights()
+    logs = ROOT / "results/attention" / (("quality_a_" if is_a else "quality_") + args.resolution)
     logs.mkdir(parents=True, exist_ok=True)
     key = "g_" + args.resolution
     info = {}
     matrices = {}
     for mode, bundle in bundles.items():
         manifest = read(bundle / "unified_manifest.json")
-        require(manifest.get("attention", "stock") == mode and manifest["preset"] == "preset-b"
-                and manifest["provenance"]["manifest_sha256"] == o.sha(o.MODEL / "manifest.json"),
-                "Reference requires matching local Preset B stage data")
+        require(manifest.get("attention", "stock") == mode and manifest["preset"] == args.preset
+                and manifest["provenance"]["manifest_sha256"] == o.sha(source / "manifest.json"),
+                "Reference requires matching local stage data")
         g, = [g for g in manifest["graphs"] if g["name"] == key]
         require(g["in_bits"] == g["out_bits"] == 16 and g["valid"] == g["field"], "Expected unpadded U16")
         info[mode] = g
@@ -100,7 +117,7 @@ def compare(args):
         for i in range(len(files)):
             proxy = np.fromfile(root / f"{i}.rgb", "<f4").reshape(h, w, 3)
             feats = np.fromfile(root / f"{i}.feat", "<f4").reshape(h, w, 16)
-            ref = o.compose(proxy, head(feats, weights))[1]
+            ref = o.compose(proxy, head(feats, weights, args.preset))[1]
             require(np.isfinite(ref).all(), "Invalid offline reference")
             for mode, g in info.items():
                 q = np.fromfile(outputs[mode][i], "<u2").reshape(h, w, 4)
@@ -117,5 +134,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--frames-list", type=Path, required=True)
     parser.add_argument("--sdk-htp", action="store_true")
-    parser.add_argument("--resolution", choices=("320", "384"), default="320")
+    parser.add_argument("--preset", choices=("preset-b", "preset-a"), default="preset-b")
+    parser.add_argument("--resolution", choices=("320", "384", "448", "512", "640"), default="320")
     compare(parser.parse_args())
