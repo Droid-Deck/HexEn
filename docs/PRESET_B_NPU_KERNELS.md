@@ -13,14 +13,50 @@ setting in `config.rpc_polling_us` and the driver's last accepted setting in
 `power_audit.current_rpc_polling_us` (zero when idle).
 
 The unified sync and async paths can reuse the last U16 result on a complete
-byte match of the RGB input grids. A mixed pair must match both grids. A
+byte match of the RGB input grids. To reuse a complete mixed pair both grids
+must match. If only the first grid matches, its independent raw U16 output
+is still valid. Rebuild the bridge from that output and the new high grid,
+then run pass two. A second-grid-only match never skips pass one. A
 different preset, intervening graph execution, or invalidated history forces
 inference. Temporal decoding and composition still run on each submitted
 frame. The 4K tiled and hybrid paths stay outside this optimization.
 Use `--no-fast-npu-lift` to compare against the original lift and bridge
 without this reuse. Look at `counters.npu_calls` and
 `counters.reused_graph_calls` separately. Reused calls are excluded from
-the QNN timing percentiles.
+the QNN timing percentiles. The subset `counters.reused_first_only`
+tracks partial hits. These cannot qualify the full pair for a lower power vote.
+
+### Returning to a repeated scene
+
+Real-time Sync on A and B can also retain one additional raw correction when
+leaving a repeated scene. This handles short interruptions such as a blinking
+HUD. The extra entry expires after four more misses or a reset. Its complete
+input must match byte for byte, including both grids for mixed passes. A hit
+reuses the raw U16 output and, for a pair, its matching bridge. The overlay
+recomputes temporal blending and composition on the current source. A stream
+of unique frames never populates this entry. Async keeps its existing policy.
+
+The native `return_equiv` test uses `A A B A B A | A B C C D C`, with a
+history reset at the divider. A and B both passed at `1x_320`, `2x_320` and
+`2x_320_384`. Against recomputing every input, Sync went from 12 to 6 graph
+calls for one pass and from 24 to 12 for two passes. Three of the six reused
+corrections came from the additional entry. BGRA bytes, edit and proxy hashes
+and source order matched in all six cases. `counters.returned_corrections`
+counts these hits once per correction, including two-pass hits.
+
+An eight-second B384 replay repeating `A A B A C D E F` delivered 480
+updates with 360 executions, 60 adjacent hits and 60 returns. The separate
+unique-frame replay had zero hits. These savings depend on the input sequence.
+
+### Partial mixed-pair reuse
+
+In the mixed 320 to 384 fixture, one changed pixel hit only the fine
+grid. Sync and Async each needed nine graph executions across eight
+frames, down from ten with whole-pair reuse and sixteen with reuse off.
+Output bytes, edit hashes and proxy hashes matched. The separate reset
+between identical inputs forced fresh inference. This demonstrates exact
+savings on that fixture. On the four distinct gameplay frames in the
+same repeat test there were no partial hits.
 
 The same-grid bridge clamps the first correction and forms the second input
 in one NEON loop, preserving FP32 subtraction and addition order. This

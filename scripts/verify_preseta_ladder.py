@@ -1,0 +1,155 @@
+"""Check all real-time A graphs, parity probes, renders and matched QNN timings locally."""
+import argparse
+from pathlib import Path
+import shutil
+import statistics
+import subprocess
+import tempfile
+
+from nrprobe.dependency_check import resolve_runtime_sdk, sdk_htp_environment
+from scripts.attention_modes import MODES, variant_path
+from scripts.convert_dlss5_weights import build_presets_for_graphs, ensure_unified_compiler
+from scripts.run_universal_overlay import build_overlay
+from scripts.tune_npu_strips import ROOT, digest, features, infer, invoke, read, require, save
+from scripts.verify_project_health import check_attention_bundle
+
+WIDTHS = ("320", "384", "448", "512", "640")
+
+
+def fingerprint(folder):
+    return {name: digest(folder / name) for name in
+            ("context/context.bin", "compile.json", "session.json", "unified_manifest.json",
+             "cpu_front_back_weights.bin", *(f"weights_g_{width}.bin" for width in WIDTHS))}
+
+
+def validate(folder, mode):
+    m = read(folder / "unified_manifest.json")
+    cfg = read(folder / "session.json")
+    require(m["preset"] == cfg["preset"] == "preset-a" and m.get("attention", "stock") == mode,
+            "Wrong model or attention mode")
+    graphs = {g["name"]: g for g in m["graphs"]}
+    names = {"g_" + w for w in WIDTHS}
+    require(set(graphs) == names and len(m["graphs"]) == len(cfg["graphs"]) == len(names)
+            and {g["name"] for g in cfg["graphs"]} == names, "Incomplete graph set")
+    expected = build_presets_for_graphs(list(WIDTHS))
+    def bindings(rows):
+        return sorted((p["id"], p["pass1"], p["pass2"], p["is_2x"]) for p in rows)
+    require(bindings(m["presets"]) == bindings(expected), "Incomplete pass bindings")
+    require(m["default_preset"] in {p["id"] for p in expected}, "Invalid default")
+    compiled = read(folder / "compile.json")
+    require(compiled["binary_bytes"] == (folder / "context/context.bin").stat().st_size,
+            "Truncated context")
+    for name, g in graphs.items():
+        require(g["weights_file"] == f"weights_{name}.bin" and g["in_bits"] == g["out_bits"] == 16,
+                "Expected U16 graph boundaries and local CPU weights")
+        h = compiled["compiled_htp"][name]
+        require(h["optimization_level"] == (2 if name == "g_640" else 3)
+                and h["dlbc"] == int(name != "g_320"), "Incorrect HTP schedule")
+    if mode != "stock":
+        check_attention_bundle(folder, m, cfg)
+    return graphs, expected
+
+
+def render(exe, env, folder, presets, frame, tmp):
+    jobs = []
+    for p in presets:
+        output = tmp / (p["id"] + ".bgra")
+        output.unlink(missing_ok=True)
+        jobs.append(dict(name=p["id"], preset=p["id"], native_mode=True,
+                         frames=[dict(in_bgra=str(frame), out_bgra=str(output))]))
+    save(tmp / "jobs.json", dict(jobs=jobs))
+    subprocess.run([exe, "--config", folder, "--threads", "8", "--render-batch", tmp / "jobs.json"],
+                   env=env, cwd=ROOT, check=True, timeout=120, stdout=subprocess.DEVNULL)
+    hashes = {}
+    for p in presets:
+        path = tmp / (p["id"] + ".bgra")
+        require(path.stat().st_size == 2880*1800*4, "Wrong render size")
+        hashes[p["id"]] = digest(path)
+    return hashes
+
+
+def benchmark(exe, env, folder, runs, tmp):
+    # Do not overwrite an installed bundle's bench.json or change its polling settings.
+    cfg = read(folder / "session.json")
+    cfg["graph_options"].update(rpc_polling_us=1000, zero_copy_ion=True, dcvs_burst=True)
+    for graph in cfg["graphs"]:
+        graph["graph"] = str(folder / "graphs" / graph["name"])
+    save(tmp / "session.json", cfg)
+    (tmp / "context").mkdir(exist_ok=True)
+    shutil.copyfile(folder / "context/context.bin", tmp / "context/context.bin")
+    (tmp / "bench.json").unlink(missing_ok=True)
+    invoke(exe, tmp, ["--bench-multi", str(runs)], tmp / "benchmark.log", env)
+    data = read(tmp / "bench.json")
+    require(data["zero_copy_ion"] and data["fixed_power_applied"], "Expected ION and fixed power")
+    return data
+
+
+def check(args):
+    folders = {"control": args.control.resolve(), **{k: getattr(args, k).resolve() for k in MODES}}
+    require(len(set(folders.values())) == len(folders), "Select four distinct ladders")
+    sdk, _ = resolve_runtime_sdk()
+    require(sdk is not None, "QAIRT SDK missing")
+    exe, overlay = ensure_unified_compiler(sdk), build_overlay()
+    env = sdk_htp_environment(sdk) if args.sdk_htp else None
+    info = {}
+    for k, folder in folders.items():
+        info[k], presets = validate(folder, "stock" if k == "control" else k)
+    report = {"runs": args.runs, "rounds": [], "parity": {}, "renders": {}, "ms": {}}
+    report["fingerprints"] = {k: fingerprint(p) for k,p in folders.items()}
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.report.parent) as work:
+        tmp = Path(work).resolve()
+        for name, g in info["control"].items():
+            for k, folder in folders.items():
+                require(all(g[field] == info[k][name][field] for field in
+                            ("field", "valid", "in_scale", "out_scale", "in_zp", "out_zp")),
+                        f"Boundary mismatch at {k} {name}")
+                require(digest(folder / g["weights_file"]) == digest(folders["control"] / g["weights_file"]),
+                        "CPU packs differ")
+            with tempfile.TemporaryDirectory(dir=tmp) as scratch:
+                paths = []
+                for i, inp in enumerate(features(folders["control"], g, args.frames_list)):
+                    f = Path(scratch) / f"{i}.in"
+                    f.write_bytes(inp)
+                    paths.append(f)
+                hashes = [infer(exe, env, folders[k], g, paths, Path(scratch) / k) for k in ("control", "stock")]
+                require(hashes[0] == hashes[1], f"Stock U16 mismatch at {name}")
+                report["parity"][name] = len(paths)
+                print(name, len(paths), "byte-identical U16 outputs", flush=True)
+        if args.frames_list:
+            frame = args.frames_list.parent / next(line.strip() for line in
+                args.frames_list.read_text(encoding="utf-8-sig").splitlines() if line.strip())
+            for k, folder in folders.items():
+                report["renders"][k] = render(overlay, env, folder, presets, frame.resolve(), tmp)
+            require(report["renders"]["control"] == report["renders"]["stock"], "Stock render mismatch")
+        save(args.report, report)
+        for i in range(args.rounds):
+            results = {}
+            for k in (folders if i % 2 == 0 else reversed(folders)):
+                data = benchmark(exe, env, folders[k], args.runs, tmp)
+                results[k] = {p["id"]: (data["chains"][p["pass1"]+"->"+p["pass2"]]["total_ms"]
+                               if p["is_2x"] else data["graphs"][p["pass1"]]["qnn_ms"]) for p in presets}
+                print(i+1, k, " ".join(f"{t['median']:.2f}" for t in results[k].values()), flush=True)
+            report["rounds"].append(results)
+            save(args.report, report)
+    for p in presets:
+        name = p["id"]
+        report["ms"][name] = {k: {field: statistics.median(r[k][name][field] for r in report["rounds"])
+                                   for field in ("median", "p95")} for k in folders}
+    save(args.report, report)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--control", type=Path, required=True)
+    for label in MODES:
+        ap.add_argument("--" + label, type=Path, default=variant_path("unified_preseta", label))
+    ap.add_argument("--report", type=Path, default=ROOT / "results" / "attention" / "a_ladder.json")
+    ap.add_argument("--frames-list", type=Path, help="2880x1800 BGRA inputs, one path per line")
+    ap.add_argument("--sdk-htp", action="store_true")
+    ap.add_argument("--rounds", type=int, default=2)
+    ap.add_argument("--runs", type=int, default=24)
+    args = ap.parse_args()
+    if args.rounds < 1 or args.runs < 1:
+        ap.error("Use positive --runs and --rounds")
+    check(args)

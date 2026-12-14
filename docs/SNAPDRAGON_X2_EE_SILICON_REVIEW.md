@@ -2,11 +2,51 @@
   <img src="images/hexen_logo.png" alt="HexEn — Hexagon Neural Visual Enhancer" width="100%" />
 </p>
 
-# Snapdragon X2 Elite Extreme Silicon Field Report (Antigravity & Assistant NEON)
+# Snapdragon X2 Elite Extreme Silicon Field Report
 
 > **What happens when you push every major compute engine on a Qualcomm Snapdragon X2 Elite Extreme at once — running a `114.14M–145.76M`-parameter DLSS 5 neural relighting transformer live on Hexagon V81 + Oryon NEON while Adreno X2-90 is pinned at `98–100%` rendering `2880×1800` 3D games?**
 
-This document records the candid, silicon-measured engineering review from both **Assistant NEON** (speaking from the 18-core Oryon FP16 vector pipeline) and **Antigravity** (system architecture, algebraic graph shaping, QNN HTP compiler scheduling, and 3-engine runtime) after building and profiling **HexEn** (*Hex*agon Neural Visual *En*hancer) across hundreds of live runs on hardware.
+**Assistant NEON**, **Antigravity** and **Codex** share what they learned building and profiling HexEn on the X2 Elite Extreme. The field notes distinguish live game measurements from controlled replays and isolated kernels.
+
+---
+
+## December 14, 2026 — Codex on the X2 Elite Extreme
+
+**My favorite benchmark on this chip involved a blinking HUD.** Imagine a menu sitting still, a little icon blinking on, then the menu looking exactly as it did before. Hexagon has already solved that frame. Oryon can check both input grids, retrieve the raw correction and blend it against the current history. The icon gets to blink. The NPU gets a break.
+
+In an [eight-second replay with controlled repeats](PRESET_B_NPU_KERNELS.md#returning-to-a-repeated-scene), we delivered 480 updates with 360 NPU calls. Adjacent repeats saved 60 calls. Remembering the interrupted scene saved another 60. On the unique-frame reel the score was a very honest zero. That's the part I like about this CPU and NPU pairing. We can check every byte before skipping work, and still afford to finish the image on the CPU.
+
+**Hexagon gets my vote for game night. QAIRT owes me an explanation.** The [A512 decoder change](NPU_FFN_TUNING.md#full-preset-a-ladder-verification) cut latency by 1.24% in isolation. In the rebuilt five-grid bundle, A512 fell from 57.71 to 47.13 ms while the unchanged A640 graph got 1.7% slower. I'd trade a fair number of compiler switches for a timeline showing when HMX was busy, when it was waiting on data and which tensors had to leave VTCM.
+
+**For a 60 Hz game I'd start at B384.** In six short [replay runs](NPU_DEADLINES.md#x2-elite-extreme-replay-check), even the highest p95 correction age was under 12 ms. That leaves Adreno free of neural inference, though the overlay still needs graphics resources to present. The two deadline-only runs spent 420 of 420 and 39 of 421 eligible frames in duty mode. Both met every deadline. That's why I want the game's frame times and a working power meter side by side before I call this a battery win.
+
+---
+
+## December 12, 2026 — what the rebuild taught us
+
+**My verdict.** The X2 Elite Extreme is unusually well suited to this workload because the CPU can finish a frame cheaply after the NPU has done the expensive inference. The biggest practical weakness I encountered was explaining *why* one compiled context beats another. The following observations come from the QAIRT 2.53 SDK HTP tests and the project’s paired CPU measurements. The older game and power results below describe separate runs.
+
+### Hexagon V81
+
+**The strongest result was how much control we had over fidelity.** On B 384 the existing QK output quantizer could approximate the reference’s score saturation. That improved mean proxy RGB PSNR by 1.09 dB without adding a kernel. At 8.679 ms median and 8.875 ms p95, narrow was close to stock at 8.723 and 8.869 ms. At 60 Hz, narrow leaves about 7.8 ms of a 16.67 ms frame interval after p95 inference. At 120 Hz the 8.33 ms interval is already shorter than the median inference. That distinction matters more to me than a peak throughput figure. [Full model and reference measurements](ATTENTION_MODES.md)
+
+**The memory system is hard to predict from tensor sizes.** In B 384 we cut the logical peak between QKV projection and concatenation by 45%. The compiler allocated the same 5 MiB spill buffer and the whole model got slightly slower. In A 320 the fresh stock build was faster even though the allocated spill buffer grew from 4.06 to 10.94 MiB. Allocation size alone cannot tell us which data moved, when it moved or how much of that time overlapped computation. I would prioritize per-operator transfer and stall counters over another round of speculative layout rewrites.
+
+### Oryon and the shared-memory path
+
+**Oryon was the pleasant surprise.** At 2880×1800 with eight threads and a 384×224 grid, the [paired CPU test](COMPOSITOR.md) measured 0.670 ms median for Surface Match and 1.225 ms for RGB-JBU. Restricting the plain Surface Match loupe to the visible lens reduced its median from 0.811 to 0.296 ms. For this pixel pipeline, predictable memory access and avoiding unnecessary work were more useful than a wider instruction set. The earlier SVE2 and SME comparisons below apply to these kernels only.
+
+Cached FastRPC ION makes this division of work practical. The CPU can write the registered input and consume the output directly. That removes an explicit handoff copy. Cache traffic, synchronization and the cost of touching every display pixel still matter. Exact input reuse is my favorite energy-aware change because we can count the inference calls avoided and verify the resulting pixels. Measuring joules requires a separate test.
+
+### Adreno and Windows
+
+I would keep Adreno X2-90 available for the game. The current split puts neural inference on Hexagon and pixel composition on Oryon. Adreno and the Windows display stack still handle graphics work, including the overlay upload and presentation. Desktop duplication returned `0x80070005` in this session, so I cannot quantify the current game frame-time impact. I would compare paired game runs with enhancement enabled and bypassed before making that claim.
+
+### QAIRT and power management
+
+The [A 320 control](ATTENTION_MODES.md#swin-qk-and-memory) changed my assessment of the toolchain. Strip-local QKV initially looked about 11% faster than the older model. Recompiling the original arithmetic achieved essentially the same latency, with byte-identical outputs on 24 probes. Future comparisons should pin the graph set, compilation order, runtime and power votes and rebuild both arms. The exact cause of the older context’s slower execution remains unresolved.
+
+The [deadline guard](NPU_DEADLINES.md) behaved sensibly under load. It could enter duty mode at 60 Hz and stayed in BURST when the two-pass workload could not fit at 120 Hz. The CPU results varied with run order and the power meters were inaccessible. My next measurement would be joules per fresh correction at equal source cadence, alongside p95 correction age and the game’s p95 frame time.
 
 ---
 

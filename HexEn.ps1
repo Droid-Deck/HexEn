@@ -119,6 +119,16 @@ if ($CleanArgs.Length -gt 0) {
         & $Py @PyPrefix -m scripts.check_dependencies @Rest
         exit $LASTEXITCODE
     }
+    if ($Cmd0 -eq "--qnn-session") {
+        $Rest = @($CleanArgs | Select-Object -Skip 1)
+        & $Py @PyPrefix -m scripts.benchmark_sustained_session --qnn-session @Rest
+        exit $LASTEXITCODE
+    }
+    if ($Cmd0 -eq "--finish-preseta") {
+        $Rest = @($CleanArgs | Select-Object -Skip 1)
+        & $Py @PyPrefix -m scripts.finish_preseta_ladder @Rest
+        exit $LASTEXITCODE
+    }
     if ($Cmd0 -eq "--dist" -or $Cmd0 -eq "dist") {
         $Rest = @($CleanArgs | Select-Object -Skip 1)
         & $Py @PyPrefix -m scripts.build_portable_dist @Rest

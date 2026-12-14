@@ -28,6 +28,8 @@ Usage examples:
 from __future__ import annotations
 
 import argparse
+import tempfile
+import json
 import ctypes
 from ctypes import wintypes
 import os
@@ -165,6 +167,7 @@ SOURCES = [
     NATIVE_DIR / "universal_hexagon_overlay.cpp",
     NATIVE_DIR / "unified_overlay_panel.hpp",
     NATIVE_DIR / "overlay_post_view.hpp",
+    NATIVE_DIR / "hwinfo_power.hpp",
     NATIVE_DIR / "overlay_extras.hpp",
     NATIVE_DIR / "overlay_idle.hpp",
     NATIVE_DIR / "qnn_ion_shm.hpp",
@@ -409,7 +412,7 @@ def print_windows(windows: list[dict]) -> None:
     print("  [ r] Refresh list   |   [ q] Quit")
 
 
-def _run_overlay(cmd: list[str], bundle: Path, sdk_htp: bool) -> int:
+def _run_overlay(cmd: list[str], bundle: Path, sdk_htp: bool, energy_log: Path | None = None, *, native_power: bool = False) -> int:
     env = None
     if sdk_htp:
         lib, _ = resolve_runtime_sdk(bundle_dir=bundle)
@@ -422,7 +425,26 @@ def _run_overlay(cmd: list[str], bundle: Path, sdk_htp: bool) -> int:
             print(f"[HexEn] {exc}", file=sys.stderr)
             return 1
         print("[HexEn] Using the QAIRT SDK V81 runtime for this launch only.", flush=True)
-    code = subprocess.run(cmd, cwd=str(ROOT), env=env).returncode
+    if energy_log is None:
+        code = subprocess.run(cmd, cwd=str(ROOT), env=env).returncode
+    else:
+        from scripts.benchmark_sustained_session import TelemetrySampler, correction_energy
+        sampler = TelemetrySampler(native_exe=Path(cmd[0])) if native_power else TelemetrySampler()
+        try:
+            sampler.start()
+            code = subprocess.run(cmd, cwd=str(ROOT), env=env).returncode
+        finally:
+            sampler.stop()
+        if not code:
+            session = json.loads(energy_log.read_bytes())
+            energy = correction_energy(session, sampler.snapshot_samples())
+            session["correction_energy"] = energy
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=energy_log.parent, delete=False) as tmp:
+                json.dump(session, tmp, indent=2)
+                tmp.write("\n")
+            Path(tmp.name).replace(energy_log)
+            readings = ", ".join(f"{key} {v['gross_mj_per_fresh']:.2f} mJ" for key, v in energy["rails"].items())
+            print("[HexEn] Gross energy per fresh correction:", readings or "unavailable (insufficient data)")
     if code:
         u32 = code & 0xFFFFFFFF
         print(f"[HexEn] Overlay exited with code {code} / 0x{u32:08X}.", file=sys.stderr)
@@ -509,7 +531,17 @@ def main() -> int:
     ap.add_argument("--skip-dep-check", action="store_true", help="Skip startup driver, QAIRT runtime, & dependency version audit")
     ap.add_argument("--self-test", nargs="?", const=str(OUT_DIR / "selftest_report.json"), default=None,
                     help="Run live automated silicon + DWM self-test and write JSON report")
+    ap.add_argument("--native-power", action="store_true", help="Use PDH and optional HWiNFO for --measure-energy (NPU and SoC only)")
+    ap.add_argument("--measure-energy", action="store_true",
+                    help="Sample Windows energy counters for --session-log and report gross mJ per fresh correction")
+    ap.add_argument("--power-info", action="store_true", help="Show Windows and HWiNFO power readings without starting capture")
     args = ap.parse_args()
+    if args.native_power and not args.measure_energy:
+        ap.error("--native-power requires --measure-energy")
+    if args.measure_energy and (not args.session_log or args.self_test is not None):
+        ap.error("--measure-energy requires --session-log during gameplay")
+    if args.power_info:
+        return subprocess.call([build_overlay(force=args.rebuild), "--power-info"])
     if args.npu_deadline_hz is not None:
         if not 15 <= args.npu_deadline_hz <= 240 or args.async_mode:
             ap.error("--npu-deadline-hz requires 15-240 Hz and sync mode")
@@ -715,6 +747,8 @@ def main() -> int:
     ]
 
     print(f"[launch] Model: {args.model.upper()} (passes={passes}, threads={threads}, dir={cfg_dir.name})", flush=True)
+    if args.measure_energy:
+        return _run_overlay(cmd, cfg_dir, args.sdk_htp, ROOT / args.session_log, native_power=args.native_power)
     return _run_overlay(cmd, cfg_dir, args.sdk_htp)
 
 

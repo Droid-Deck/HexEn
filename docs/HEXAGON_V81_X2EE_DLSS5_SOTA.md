@@ -51,6 +51,32 @@ and reports logical activation peaks separately from compiler spill allocations.
 See [Preset B attention scheduling](PRESET_B_NPU_KERNELS.md) for the default
 320 two-row schedule, the 800 µs polling exception for that graph in 2× mode,
 exact input reuse, and the impact of compilation order on timings.
+
+**At A512, tune the last FFN together with decoder attention.** On the V81, four-row attention strips with a merged 16-row spatial FFN reduced isolated graph median time from 47.083 to 46.501 ms and p95 from 47.320 to 46.785 ms. Six alternating rounds used 60 calls per candidate, and all 24 raw U16 probes matched stock. The lower-spill 24-row alternative was slower. Preserve the calibrated U16 activation and accumulation order. See the [band comparison](NPU_FFN_TUNING.md) before extrapolating to a complete context or making energy claims.
+
+**Use a fresh stock control before crediting a graph change.** On December 12, six rotated rounds of 70 A 320 executions per arm gave the following results. All runs used the same SDK HTP runtime, fixed 1,000 µs polling and zero-copy ION. Times cover QNN execution only.
+
+| A 320 context | Median | p95 | Compiler spill buffer |
+| --- | ---: | ---: | ---: |
+| Earlier five-graph stock | 23.612 ms | 23.845 ms | 4.06 MiB |
+| Fresh single-graph stock | 20.929 ms | 21.134 ms | 10.94 MiB |
+| Fresh two-graph narrow | 20.903 ms | 21.108 ms | 10.94 MiB |
+
+The stock rebuild matched the earlier graph on **24 of 24 U16 outputs** and cut median time by 11.4%. Narrow changed the arithmetic and was only 0.026 ms faster than fresh stock. Graph grouping differed, so the cause of the rebuild gain remains open. Match context layout, runtime, power policy and input set when testing the next kernel.
+
+**Keep the original Swin QK schedule.** In the B 384 whole-model comparison, strip-local projection with delayed V reduced the logical peak of the attention section from 11.625 to 6.375 MiB. HTP allocated 5 MiB of spill in both builds. Median time rose from 8.785 to 8.849 ms and p95 from 9.401 to 10.192 ms. The logical peak and the spill buffer are separate quantities. Neither measures DRAM traffic. Use [whole-graph comparisons and parity checks](ATTENTION_MODES.md#swin-qk-and-memory) before adopting a scheduling change.
+
+**Keep global attention selectable.** Stock remains the default. For a fidelity trial, `--attention narrow` saturates the existing QK output quantizer near ±3 with no added nodes. `--attention clipped` adds one clamp per global block. Both preserve windowed attention, the learned prior, the original head temperatures and the B/A activation widths. Do not extend the clamp to Swin. A 512 window weight error increased in the isolated test.
+
+| B 384 global mode | Mean reset RGB PSNR | QNN median / p95 | Spill buffer |
+| --- | ---: | ---: | ---: |
+| Stock | 45.61 dB | 8.723 / 8.869 ms | 5 MiB |
+| Narrow | 46.70 dB | 8.679 / 8.875 ms | 5 MiB |
+| Clipped | 46.69 dB | 8.746 / 8.931 ms | 5 MiB |
+
+The [reference comparison](ATTENTION_MODES.md#reference-fidelity) covered 20 frame-derived inputs from four scenes. Narrow improved 18 of 20 B 384 frames, with a worst regression of 0.30 dB. This measures proxy RGB after the 31-block network and reset epilogue, before temporal blending and upsampling. Preset A has timing and attention-weight data only. Keep the optional arithmetic separate from the stock FP32 algebraic equivalence check.
+
+
 - **Single-op native `Gelu(0.61400 · x) · 2.91784` on `U8` FFN blocks ONLY (Always Use `Sigmoid+Mul` on `U16` FFN blocks)**:
   - On `U8` FFN blocks (31-block Preset B), native `Gelu` matches DLSS 5 `cubic_silu` **+4.05 dB closer** (`52.40` vs `48.35 dB` FP32 mean) than 2-op `Sigmoid+Mul` while cutting `b00` latency `-24.2%` vs `U16`.
   - **QNN HTP `U16 Gelu` silicon pitfall**: Never use native `Gelu` on `UFIXED_POINT_16` tensors — on live Hexagon V81, QNN HTP's `U16 Gelu` loses `-1.69 to -4.05 dB` on real scenes (`30.59 vs 34.64 dB` on `gears`) with zero speedup (`27.29 vs 27.33 ms`). Always use 2-op `Sigmoid+Mul` on all `U16` FFN blocks (`b01..b02` on Preset B; all 71 blocks on Preset A).
@@ -175,6 +201,12 @@ exact input reuse, and the impact of compilation order on timings.
 
 ### 3.1 Clean Reset-Lane Input Invariant (Zero Blue/Cyan Halos)
 Without native game-engine motion vectors, DLSS 5's history lanes `[7:10]` **must match current RGB lanes `[4:7]`** (reset mode, `lanes[11:13] = +1.0`, `lanes[13:15] = -1.0`), and temporal EMA smoothing (`temporal = 0.30`) must smooth **only `edit_grid`** under a strict static-pixel gate (`md < 0.03`). Feeding unwarped previous frames into DLSS 5's history lanes causes blue/cyan disocclusion halos on moving silhouettes.
+
+Cache only unfiltered raw outputs keyed by the complete input. For a two-pass return retain the matching bridge and check both input grids when they differ. Recompute the temporal edit and composition on every hit. The [12-frame reset test](PRESET_B_NPU_KERNELS.md#returning-to-a-repeated-scene) verified identical output on both model families. Keep pure hits and partially reused pairs out of deadline qualification.
+
+Measure [compiler schedules in isolation and again inside the complete ladder](NPU_FFN_TUNING.md#full-preset-a-ladder-verification). The A512 16-row merge gained 1.24% in isolation. The rebuilt ladder gained 18.3% there while the unchanged A640 graph slowed by 1.7%. Compiler spill size alone cannot predict either result.
+
+With [opt-in temporal reprojection](ATTENTION_AND_TEMPORAL.md#motion-validation-on-snapdragon-x2-elite-extreme), align the previous edit and its source proxy together. Reject uncertain shifts, suppress history on hard cuts and keep the local RGB gate. Four controlled pans reduced motion-compensated edit variation by 16.9–29.8%. All four post-cut frames matched a fresh render. The paired B 320 replay delivered 120.0 effects/s either way, with p95 correction age moving from 8.214 to 8.241 ms. Verify parallax, HUD edges and moving silhouettes in the target game before enabling it broadly.
 
 ### 3.2 Unified Multi-Graph 1× + 2× DLSS 5 `preset-b` Ladder (`v35_unified_ladder`, 31 Blocks / `114.14M`)
 Built with V3.6 + `QAIRT 2.53.0.261127` (`364.1 MB` 5-graph `context.bin`, `1.21 s` cold load, **`0.0 ms` live preset switching**, zero-copy ION, `DLBC=1` on `g_384..g_640`, `m30` `sc_in` fold, per-head `Q/K` equilibration, `W4-MSE` ViT, 100% synthetic calibration):

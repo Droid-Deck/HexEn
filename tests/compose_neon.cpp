@@ -286,8 +286,8 @@ static void history_alignment() {
         e->debug_decode_pure_u16_neon(input.data(), cur.data(), cur.data(), prev.data(),
                                       edit.data(), out.data(), use, 0.30f, pool);
     };
-    for (int direction : {-1, 1}) {
-        const int dx = 4 * direction, dy = -2 * direction;
+    for (int dx : {-7, -4, -3, -2, -1, 1, 2, 3, 4, 7}) {
+        const int dy = (dx % 2 ? 5 : 2) * (dx > 0 ? -1 : 1);
         std::fill(cur.begin(), cur.end(), 0.f);
         for (int y = 0; y < h; ++y)
             for (int x = 0; x < w; ++x)
@@ -298,9 +298,7 @@ static void history_alignment() {
         for (int y = 0; y < h; ++y)
             for (int x = 0; x < w; ++x)
                 for (int k = 0; k < 3; ++k) {
-                    // Vector groups that straddle the border use only the new prediction.
-                    const int last = x < (w/8)*8 ? (x/4)*4+3 : x;
-                    const bool match = x-dx >= 0 && last-dx < w && y-dy >= 0 && y-dy < h
+                    const bool match = x-dx >= 0 && x-dx < w && y-dy >= 0 && y-dy < h
                         && !(x == 65 && y == 45);
                     const float want = match ? 0.85f * edit[((y-dy)*w+x-dx)*3+k] : 0.f;
                     check(std::fabs(result[(y*w+x)*3+k] - want) < 1e-6f, "shifted history or border");

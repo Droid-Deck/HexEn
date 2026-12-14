@@ -163,6 +163,16 @@ def fusion_schedules(target):
             "project32": {"ffn": dict(controls["merge32"]["ffn"], project=True)}}
 
 
+def decoder_band_schedules():
+    """Hold the four-row attention schedule fixed while varying the final FFN working set."""
+    # Two concurrent 512 x rows x 128 U16 expansions span 2, 4, 6 or 8 MiB.
+    # These are logical sizes. Only the compiler decides which tensors alias.
+    return {"stock": {}, "e6d4": schedules("a512")["e6d4"], **{
+        f"d4merge{rows}": {"b70": 4, "ffn": {"tiles": {"b70": rows}, "merge": True}}
+        for rows in (16, 8, 24, 32)
+    }}
+
+
 def schedules(target):
     check(target in ("a512", "b384"), "Unsupported FFN target")
     if target == "a512":

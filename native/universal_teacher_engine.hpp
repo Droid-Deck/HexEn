@@ -925,7 +925,33 @@ public:
                     if (cost < best) { best = cost; bx = x; by = y; }
                 }
             }
-            if (best < 0.06f && best < original * 0.50f) {
+            // The stride-two profile can miss odd translations on fine detail.
+            // If it failed, shortlist one small pan from eight spread-out points
+            // and validate it against the full sparse RGB grid before use.
+            const float threshold = std::min(0.06f, original * 0.50f);
+            if (best >= threshold && grid_w_ >= 96 && grid_h_ >= 64) {
+                float limit = 8.0f * threshold;
+                int tx = 0, ty = 0;
+                for (int y = -6; y <= 6; ++y) {
+                    for (int x = -8; x <= 8; ++x) {
+                        if (!x && !y) continue;
+                        float cost = 0.f;
+                        for (int k = 0; k < 8 && cost < limit; ++k) {
+                            const int px = grid_w_ * (2 * k + 3) / 20;
+                            const int py = grid_h_ * (2 * ((k * 3) % 8) + 3) / 20;
+                            const float* a = edit_proxy + ((py-y)*grid_w_ + px-x)*3;
+                            const float* b = cur_proxy + (py*grid_w_ + px)*3;
+                            cost += std::fabs(a[0]-b[0]) + std::fabs(a[1]-b[1]) + std::fabs(a[2]-b[2]);
+                        }
+                        if (cost < limit) { limit = cost; tx = x; ty = y; }
+                    }
+                }
+                if (tx || ty) {
+                    const float cost = sad2d(tx, ty);
+                    if (cost < best) { best = cost; bx = tx; by = ty; }
+                }
+            }
+            if (best < threshold) {
                 out_dx = bx;
                 out_dy = by;
             }
@@ -1947,11 +1973,24 @@ private:
                         float32x4_t er = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(pa.val[0], deq4(q0, v_sc025)), v_zero), v_one), pb.val[0]);
                         float32x4_t eg = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(pa.val[1], deq4(q1, v_sc025)), v_zero), v_one), pb.val[1]);
                         float32x4_t eb = vsubq_f32(vminq_f32(vmaxq_f32(vaddq_f32(pa.val[2], deq4(q2, v_sc025)), v_zero), v_one), pb.val[2]);
-                        // Ignore partial border groups. Never sample across a row.
                         const int sx = Warp ? c + off - dx : c + off;
-                        if (valid_row && (!Warp || (sx >= 0 && sx + 4 <= grid_w_))) {
-                            float32x4x3_t pp = vld3q_f32(pprx + sx * 3);
-                            float32x4x3_t pe = vld3q_f32(ped + sx * 3);
+                        if (valid_row && (!Warp || (sx > -4 && sx < grid_w_))) {
+                            float32x4x3_t pp, pe;
+                            const bool partial = Warp && (sx < 0 || sx+4 > grid_w_);
+                            if (partial) {
+                                // A pan can expose only part of a SIMD group. Stage
+                                // the overlap without touching a neighboring row.
+                                alignas(16) float rgb[12]{}, edit[12]{};
+                                const int begin=std::max(0,-sx), end=std::min(4,grid_w_-sx);
+                                const size_t bytes=size_t(end-begin)*3*sizeof(float);
+                                std::memcpy(rgb+begin*3,pprx+(sx+begin)*3,bytes);
+                                std::memcpy(edit+begin*3,ped+(sx+begin)*3,bytes);
+                                pp=vld3q_f32(rgb);
+                                pe=vld3q_f32(edit);
+                            } else {
+                                pp=vld3q_f32(pprx + sx * 3);
+                                pe=vld3q_f32(ped + sx * 3);
+                            }
                             float32x4_t md = vaddq_f32(vaddq_f32(vabdq_f32(pb.val[0], pp.val[0]),
                                                                  vabdq_f32(pb.val[1], pp.val[1])),
                                                        vabdq_f32(pb.val[2], pp.val[2]));
@@ -1969,6 +2008,11 @@ private:
                                 float32x4_t sig_a = fast_sigmoid_f32(deq4(q3, v_sc));
                                 a = vminq_f32(vmaxq_f32(vmulq_f32(vmulq_f32(v_maxa, sig_a), gate), v_zero), v_half);
                                 a = vmaxq_f32(a, a_still);
+                            }
+                            if (partial) {
+                                const int32x4_t ix={sx,sx+1,sx+2,sx+3};
+                                // Negative indices also fail the unsigned comparison.
+                                a=vbslq_f32(vcltq_u32(vreinterpretq_u32_s32(ix),vdupq_n_u32(grid_w_)),a,v_zero);
                             }
                             er = vfmaq_f32(er, vsubq_f32(pe.val[0], er), a);
                             eg = vfmaq_f32(eg, vsubq_f32(pe.val[1], eg), a);

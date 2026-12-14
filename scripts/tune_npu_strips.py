@@ -547,7 +547,10 @@ def tune(args, target, bundle):
     root = (args.output / target).resolve()
     require(not root.is_relative_to(bundle) and not bundle.is_relative_to(root),
             "Use a separate tuning directory outside the bundle")
-    if args.fusion:
+    if args.decoder_bands:
+        require(not info.get("schedule"), "Use a stock unscheduled --bundle for the decoder sweep")
+        candidates = npu_ffn.decoder_band_schedules()
+    elif args.fusion:
         candidates = npu_ffn.fusion_schedules(target)
     else:
         candidates = npu_ffn.schedules(target) if args.ffn else plans(target, args.rows)
@@ -567,7 +570,7 @@ def tune(args, target, bundle):
     env = sdk_htp_environment(lib) if args.sdk_htp else None
     exe = ensure_unified_compiler(lib)
     key = source_key(bundle, info, lib)
-    mode = "fusion" if args.fusion else "ffn" if args.ffn else ""
+    mode = "bands" if args.decoder_bands else "fusion" if args.fusion else "ffn" if args.ffn else ""
     reports = root / mode
     reports.mkdir(parents=True, exist_ok=True)
     report = {"target": target, "source_sha256": key, "graph": info["name"], "ffn": bool(mode),
@@ -666,6 +669,7 @@ def main():
     ap.add_argument("--sdk-htp", action="store_true", help="Use the local SDK runtime for subprocesses")
     modes = ap.add_mutually_exclusive_group()
     modes.add_argument("--ffn", action="store_true", help="Test FFN bands, decoder merge and skip lifetimes")
+    modes.add_argument("--decoder-bands", action="store_true", help="Compare merged A512 FFN bands at 8/16/24/32 rows")
     modes.add_argument("--fusion", action="store_true", help="Carry decoder bands through attention projections")
     ap.add_argument("--stage-winner", action="store_true",
                     help="Expose a timing winner via --config in its trial folder, using the source weights")
@@ -678,6 +682,8 @@ def main():
     args = ap.parse_args()
     if args.stage_winner and (args.list or args.compile_only):
         ap.error("--stage-winner requires a timing run")
+    if args.decoder_bands and (args.target != "a512" or args.rows):
+        ap.error("--decoder-bands requires --target a512 and cannot use --rows")
     if (args.ffn or args.fusion) and args.rows:
         ap.error("--ffn and --fusion use fixed controls and cannot be combined with --rows")
     if args.target == "both" and (args.bundle or args.rows):

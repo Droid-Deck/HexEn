@@ -384,6 +384,8 @@ struct HexagonSession {
     std::atomic<uint32_t> cur_active_poll_us{0xFFFFFFFFu};
     uint64_t execution_serial = 0;  // Only the current inference owner executes graphs.
     std::atomic<uint64_t> reused_graph_calls{0};
+    std::atomic<uint64_t> reused_first_only{0};
+    std::atomic<uint64_t> returned_corrections{0};
     int cfg_rpc_control_latency_us = -1;
     bool rpc_control_latency_accepted = false;
     bool cfg_dcvs_burst = true;
@@ -1401,6 +1403,17 @@ struct AnyStudentEngine {
     std::vector<float> u_proxy_hi;
     std::vector<float> u_next_hi;
     overlay_extras::LastNpuInput last_sync_input;
+    bool reused_sync_first_only = false;
+    // One extra raw correction for a repeated scene interrupted by a short
+    // change. No allocation/copy for a stream of distinct inputs. The normal
+    // graph slot and its ION output remain the primary entry.
+    struct ReturnCache {
+        std::vector<float> coarse, base, bridge;
+        std::vector<uint16_t> raw;
+        bool repeated=false, swapped=false;
+        unsigned remaining=0;
+        void invalidate() { repeated=swapped=false; remaining=0; }
+    } recent;
     std::vector<float> ref4k_proxy0_;
     std::vector<float> ref4k_cur_rgb_;
     std::vector<float> ref4k_pass1_delta_;
@@ -1434,6 +1447,8 @@ struct AnyStudentEngine {
 
     void configure(int w, int h) {
         if (w != last_w || h != last_h) {
+            last_sync_input = {};
+            recent.invalidate();
             hex.reset_state();
             last_w = w; last_h = h;
         }
@@ -1448,6 +1463,7 @@ struct AnyStudentEngine {
 
     void reset_temporal() {
         last_sync_input = {};
+        recent.invalidate();
         hex.reset_state();
         if (hex.is_unified) {
             for (auto& e : unified_engines) e->reset_temporal();
@@ -1796,15 +1812,41 @@ struct AnyStudentEngine {
         const bool can_reuse = allow_reuse && e1.is_pure() && e2.is_pure() &&
                                e1.fast_npu_lift() && e2.fast_npu_lift() && !legacy_bridge;
         const double front_start = now_ms();
+        reused_sync_first_only = false;
+        const bool same_context = can_reuse && e2.has_prev() &&
+            last_sync_input.preset==pidx && last_sync_input.execution==hex.execution_serial;
+        if (!same_context) recent.invalidate();
+        if (recent.swapped) {
+            // The preceding compose needed the returning scene's base.
+            // Restore the key for the unmodified resident output.
+            S2.proxy.swap(recent.base);
+            recent.swapped=false;
+        }
         if (can_reuse) {
             if (mixed)
                 e1.downsample_proxy_pair(src_bgra, pitch, u_delta1, e2, u_next_hi, pool);
             else
                 e1.downsample_proxy(src_bgra, pitch, u_delta1, pool);
-            if (e2.has_prev() && last_sync_input.matches(pidx, hex.execution_serial, S1.proxy, u_delta1) &&
-                (!mixed || last_sync_input.matches(pidx, hex.execution_serial, S2.proxy, u_next_hi))) {
+            const bool first_hit = e2.has_prev() &&
+                last_sync_input.matches(pidx, hex.execution_serial, S1.proxy, u_delta1);
+            const bool primary = first_hit && (!mixed ||
+                last_sync_input.matches(pidx, hex.execution_serial, S2.proxy, u_next_hi));
+            const bool returning = !primary && recent.remaining &&
+                (!mixed || last_sync_input.matches(pidx,hex.execution_serial,recent.coarse,u_delta1)) &&
+                last_sync_input.matches(pidx,hex.execution_serial,recent.base,mixed ? u_next_hi : u_delta1);
+            if (primary || returning) {
                 const double decode_start = now_ms();
-                if (pair) {
+                if (returning) {
+                    S2.proxy.swap(recent.base);
+                    recent.swapped=true;
+                    recent.remaining=4;
+                    hex.returned_corrections.fetch_add(1,std::memory_order_relaxed);
+                    if (pair)
+                        e2.decode_total_edit_into(recent.bridge.data(),S2.proxy,recent.raw.data(),
+                                                  temporal,S2.edit_grid,pool,false,nullptr);
+                    else
+                        e1.run_back_from(S1,recent.raw.data(),temporal,pool);
+                } else if (pair) {
                     // decode_pass2_total_edit returns the baseline to the slot
                     // and the pass-2 input to u_proxy_hi, ready for another hit.
                     S2.proxy.swap(u_proxy_hi);
@@ -1812,6 +1854,7 @@ struct AnyStudentEngine {
                 } else {
                     e1.run_back_from(S1, out1, temporal, pool);
                 }
+                recent.repeated=primary && same_context;
                 hex.reused_graph_calls.fetch_add(pair ? 2 : 1, std::memory_order_relaxed);
                 pack_ms = decode_start - front_start;
                 qnn_ms = 0.0;
@@ -1822,8 +1865,25 @@ struct AnyStudentEngine {
                 if (out_bridge_lift2_ms) *out_bridge_lift2_ms = 0.0;
                 return out_idx;
             }
-            S1.proxy.swap(u_delta1);
-            e1.run_front_from_proxy_nocopy(S1, S1.proxy, in1, pool);
+            // Save only when leaving a demonstrably repeated scene, and
+            // expire after four misses. Never cache the temporally blended edit.
+            if (recent.remaining) --recent.remaining;
+            if (recent.repeated && !recent.remaining) {
+                const auto* raw=hex.unified_out_ptr(out_idx,S2);
+                recent.raw.assign(raw,raw+e2.out_elems());
+                recent.base=S2.proxy;
+                if (mixed) recent.coarse=S1.proxy;
+                if (pair) recent.bridge=u_proxy_hi;
+                recent.remaining=4;
+            }
+            recent.repeated=false;
+            // Only mixed pairs retain pass one's U16 output in a separate graph slot.
+            // A changed fine grid still requires the bridge, pass two and temporal decode.
+            reused_sync_first_only = mixed && first_hit;
+            if (!reused_sync_first_only) {
+                S1.proxy.swap(u_delta1);
+                e1.run_front_from_proxy_nocopy(S1, S1.proxy, in1, pool);
+            }
         } else {
             e1.run_front_into(S1, src_bgra, w, h, pitch, in1, pool);
         }
@@ -1851,9 +1911,14 @@ struct AnyStudentEngine {
 
         const double t0 = front_start;
         const double t1 = now_ms();
-        hex.execute_unified_graph(pr.pass1_idx, in1, uint32_t(e1.in_elems() * 2),
-                                  out1, uint32_t(e1.out_elems() * 2));
-        npu_calls.fetch_add(1, std::memory_order_relaxed);
+        if (reused_sync_first_only) {
+            hex.reused_graph_calls.fetch_add(1, std::memory_order_relaxed);
+            hex.reused_first_only.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            hex.execute_unified_graph(pr.pass1_idx, in1, uint32_t(e1.in_elems() * 2),
+                                      out1, uint32_t(e1.out_elems() * 2));
+            npu_calls.fetch_add(1, std::memory_order_relaxed);
+        }
         const double t2 = now_ms();
 
         double interp_ms = 0.0, lift2_ms = 0.0;
@@ -1886,7 +1951,7 @@ struct AnyStudentEngine {
         const double p1_ms = t1 - t0;
         const double br_ms = t3 - t2;
         pack_ms = p1_ms + br_ms;
-        qnn_ms = (t2 - t1) + (t4 - t3);
+        qnn_ms = (reused_sync_first_only ? 0.0 : t2 - t1) + (t4 - t3);
         dec_ms = (t5 - t4);
         if (out_pack1_ms) *out_pack1_ms = p1_ms;
         if (out_bridge_ms) *out_bridge_ms = br_ms;
@@ -2276,6 +2341,15 @@ bool is_thread_on_input_desktop() {
     const BOOL ok2 = GetUserObjectInformationW(id, UOI_NAME, n2, sizeof(n2), &l2);
     CloseDesktop(id);
     return ok1 && ok2 && (wcscmp(n1, n2) == 0);
+}
+
+bool restricted_desktop_session() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    DWORD app_container = 0, bytes = 0;
+    const BOOL ok = GetTokenInformation(token, TokenIsAppContainer, &app_container, sizeof(app_container), &bytes);
+    CloseHandle(token);
+    return ok && app_container != 0;
 }
 
 bool is_process_elevated_handle(HANDLE proc) {
@@ -2926,10 +3000,10 @@ void discover_model_families(const fs::path& initial_dir,
         return int(out_families.size()) - 1;
     };
 
-    try_add(fs::path("models") / "dlss5_presetb_unified", "Preset B");
-    try_add(fs::path("models") / "dlss5_preseta_unified", "Preset A");
-    try_add(fs::path("models") / "dlss5_presetb_4k_ref", "Preset B 4K");
-    try_add(fs::path("models") / "dlss5_preseta_4k_ref", "Preset A 4K");
+    const int have_presetb_unified = try_add(fs::path("models") / "dlss5_presetb_unified", "Preset B");
+    const int have_preseta_unified = try_add(fs::path("models") / "dlss5_preseta_unified", "Preset A");
+    const int have_presetb_4k_ref = try_add(fs::path("models") / "dlss5_presetb_4k_ref", "Preset B 4K");
+    const int have_preseta_4k_ref = try_add(fs::path("models") / "dlss5_preseta_4k_ref", "Preset A 4K");
     if (fs::is_directory("models")) {
         std::error_code ec;
         std::vector<fs::path> mdirs;
@@ -2939,10 +3013,10 @@ void discover_model_families(const fs::path& initial_dir,
         std::sort(mdirs.begin(), mdirs.end());
         for (const auto& mp : mdirs) try_add(mp);
     }
-    try_add(fs::path("results") / "teacher_hexagon_v35" / "v35_unified_ladder", "Preset B");
-    try_add(fs::path("results") / "teacher_hexagon_v35_preseta" / "v35_preseta_unified_ladder", "Preset A");
-    try_add(fs::path("results") / "teacher_hexagon_v35" / "v35_4k_ref_ladder", "Preset B 4K");
-    try_add(fs::path("results") / "teacher_hexagon_v35_preseta" / "v35_preseta_4k_ref_ladder", "Preset A 4K");
+    if (have_presetb_unified < 0) try_add(fs::path("results") / "teacher_hexagon_v35" / "v35_unified_ladder", "Preset B");
+    if (have_preseta_unified < 0) try_add(fs::path("results") / "teacher_hexagon_v35_preseta" / "v35_preseta_unified_ladder", "Preset A");
+    if (have_presetb_4k_ref < 0) try_add(fs::path("results") / "teacher_hexagon_v35" / "v35_4k_ref_ladder", "Preset B 4K");
+    if (have_preseta_4k_ref < 0) try_add(fs::path("results") / "teacher_hexagon_v35_preseta" / "v35_preseta_4k_ref_ladder", "Preset A 4K");
     try_add(fs::path("results") / "student_v8_apex_worker_r3" / "hexagon", "Student V8");
     const int init_i = try_add(initial_dir);
     out_active_idx = (init_i >= 0) ? init_i : 0;
@@ -3778,9 +3852,10 @@ struct AsyncTeacherRunner {
                     // S1.proxy may be overwritten by the second lift. Keep the
                     // unmodified source for temporal decoding and publication.
                     auto& baseline = mixed ? local_p2 : local_p1;
-                    const bool repeat = cacheable && previous &&
-                        prior.matches(pidx, hex.execution_serial, previous->proxy, baseline) &&
-                        (!mixed || prior.matches(pidx, hex.execution_serial, S1.proxy, local_p1));
+                    const bool first_hit = cacheable && previous &&
+                        prior.matches(pidx, hex.execution_serial, mixed ? S1.proxy : previous->proxy, local_p1);
+                    const bool repeat = first_hit && (!mixed ||
+                        prior.matches(pidx, hex.execution_serial, previous->proxy, baseline));
                     if (st.use_preset_polling || st.rpc_polling_pass2_us >= 0)
                         hex.select_preset_polling(pr, st.use_preset_polling);
                     auto finish_effect = [&]() {
@@ -3855,21 +3930,27 @@ struct AsyncTeacherRunner {
                         uint16_t* in2 = hex.unified_in_ptr(pr.pass2_idx, S2);
                         uint16_t* out2 = hex.unified_out_ptr(pr.pass2_idx, S2);
                         const double t0 = now_ms();
-                        if (fast_lift && e1.is_pure()) {
-                            e1.run_front_from_proxy_nocopy(S1, local_p1, in1, npu_pool);
+                        double t1 = t0, t2 = t0;
+                        if (mixed && first_hit) {
+                            hex.reused_graph_calls.fetch_add(1, std::memory_order_relaxed);
+                            hex.reused_first_only.fetch_add(1, std::memory_order_relaxed);
                         } else {
-                            e1.run_front_from_proxy(S1, local_p1, in1, npu_pool);
+                            if (fast_lift && e1.is_pure()) {
+                                e1.run_front_from_proxy_nocopy(S1, local_p1, in1, npu_pool);
+                            } else {
+                                e1.run_front_from_proxy(S1, local_p1, in1, npu_pool);
+                            }
+                            t1 = now_ms();
+                            const CpuTimesMs qcpu1_0 = get_thread_cpu_times_ms();
+                            hex.execute_unified_graph(pr.pass1_idx, in1, uint32_t(e1.in_elems() * 2),
+                                                      out1, uint32_t(e1.out_elems() * 2));
+                            const CpuTimesMs qcpu1_1 = get_thread_cpu_times_ms();
+                            step_p1_cpu_ms = std::max(0.0, qcpu1_1.total() - qcpu1_0.total());
+                            step_qnn_cpu_ms += step_p1_cpu_ms;
+                            st.npu_calls.fetch_add(1, std::memory_order_relaxed);
+                            t2 = now_ms();
+                            p1_qnn_ms = t2 - t1;
                         }
-                        const double t1 = now_ms();
-                        const CpuTimesMs qcpu1_0 = get_thread_cpu_times_ms();
-                        hex.execute_unified_graph(pr.pass1_idx, in1, uint32_t(e1.in_elems() * 2),
-                                                  out1, uint32_t(e1.out_elems() * 2));
-                        const CpuTimesMs qcpu1_1 = get_thread_cpu_times_ms();
-                        step_p1_cpu_ms = std::max(0.0, qcpu1_1.total() - qcpu1_0.total());
-                        step_qnn_cpu_ms += step_p1_cpu_ms;
-                        st.npu_calls.fetch_add(1, std::memory_order_relaxed);
-                        const double t2 = now_ms();
-                        p1_qnn_ms = t2 - t1;
                         if (same_pair && direct && !legacy_br) {
                             e2.lift_same_grid_pass2(S2, local_p1, out1, in2, npu_pool, &br_interp_ms, &br_lift2_ms);
                         } else {
@@ -4209,6 +4290,7 @@ struct SessionTelemetry {
     bool active = false;
     double start_ms = 0.0;
     int64_t start_epoch_ms = 0;
+    LARGE_INTEGER start_qpc{}, qpc_frequency{};
     CpuTimesMs cpu_start{};
     CpuTimesMs coordinator_start{};
     double replay_tick_ms = 0;
@@ -4222,6 +4304,10 @@ struct SessionTelemetry {
         active = enable;
         start_ms = now_ms();
         start_epoch_ms = unix_epoch_ms();
+        if (enable) {
+            QueryPerformanceFrequency(&qpc_frequency);
+            QueryPerformanceCounter(&start_qpc);
+        }
         cpu_start = get_process_cpu_times_ms();
         coordinator_start = get_thread_cpu_times_ms();
         has_prev_sys_rel = false;
@@ -4274,7 +4360,7 @@ struct SessionTelemetry {
     Json summarize_range(double t0, double t1) const {
         const double dur = std::max(1e-6, t1 - t0);
         std::vector<double> gdt, ages, qnns, comps, press;
-        uint64_t pres_ok = 0, pres_occ = 0, pres_busy = 0, distinct_cnt = 0;
+        uint64_t pres_ok = 0, pres_occ = 0, pres_busy = 0, distinct_cnt = 0, fresh_cnt = 0;
         for (const auto& g : game_intervals) {
             if (g.t_s >= t0 && g.t_s <= t1) gdt.push_back(g.dt_ms);
         }
@@ -4282,7 +4368,10 @@ struct SessionTelemetry {
             if (p.t_s < t0 || p.t_s > t1) continue;
             if (p.ok) {
                 ++pres_ok;
-                if (p.distinct_enhanced) ++distinct_cnt;
+                if (p.distinct_enhanced) {
+                    ++distinct_cnt;
+                    if (p.qnn_ms > 0.0) ++fresh_cnt;
+                }
                 ages.push_back(p.age_ms);
                 // Re-decoding a cached result is not a zero-latency graph execution.
                 if (p.qnn_ms > 0.0) qnns.push_back(p.qnn_ms);
@@ -4307,6 +4396,8 @@ struct SessionTelemetry {
             {"overlay_presents_occluded", pres_occ},
             {"overlay_presents_busy", pres_busy},
             {"distinct_enhanced_presents", distinct_cnt},
+            {"fresh_corrections", fresh_cnt},
+            {"fresh_corrections_per_s", double(fresh_cnt) / dur},
             {"distinct_enhanced_fps", double(distinct_cnt) / dur},
             {"correction_age_p50_ms", percentile(ages, 0.50)},
             {"correction_age_p95_ms", percentile(ages, 0.95)},
@@ -4342,6 +4433,8 @@ struct SessionTelemetry {
         const CpuTimesMs cpu_end = get_process_cpu_times_ms();
         const double coordinator_ms = get_thread_cpu_times_ms().total() - coordinator_start.total();
         const int64_t end_epoch_ms = unix_epoch_ms();
+        LARGE_INTEGER end_qpc{};
+        QueryPerformanceCounter(&end_qpc);
         const double cpu_k_ms = std::max(0.0, cpu_end.kernel_ms - cpu_start.kernel_ms);
         const double cpu_u_ms = std::max(0.0, cpu_end.user_ms - cpu_start.user_ms);
         const double cpu_tot_ms = cpu_k_ms + cpu_u_ms;
@@ -4350,6 +4443,8 @@ struct SessionTelemetry {
         Json rep = {
             {"elapsed_s", total_s},
             {"wall_window_epoch_ms", {start_epoch_ms, end_epoch_ms}},
+            {"qpc_window", {start_qpc.QuadPart, end_qpc.QuadPart}},
+            {"qpc_frequency", qpc_frequency.QuadPart},
             {"resolution", {width, height}},
             {"present_sync_interval", 1},
             {"config", {
@@ -4386,6 +4481,8 @@ struct SessionTelemetry {
             {"counters", {
                 {"npu_calls", st.npu_calls.load(std::memory_order_relaxed)},
                 {"reused_graph_calls", hex.reused_graph_calls.load(std::memory_order_relaxed)},
+                {"reused_first_only", hex.reused_first_only.load(std::memory_order_relaxed)},
+                {"returned_corrections", hex.returned_corrections.load(std::memory_order_relaxed)},
                 {"presented_frames", st.presented_frames.load(std::memory_order_relaxed)},
                 {"present_occluded", st.present_occluded.load(std::memory_order_relaxed)},
                 {"present_busy", st.present_busy.load(std::memory_order_relaxed)},
@@ -6036,7 +6133,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     }
                     const double total_ms = tp1 - t_frame0;
                     const double pres_ms = tp1 - tp0;
-                    if (frame_deadline && !reuse_sync_edit && qnn_ms > 0 && phr == S_OK)
+                    if (frame_deadline && !reuse_sync_edit && !engine.reused_sync_first_only && qnn_ms > 0 && phr == S_OK)
                         st.deadline_state.store(hex.observe_deadline(frame_deadline, tp0 - t_frame0, qnn_ms),
                                                 std::memory_order_relaxed);
                     if (sess_enabled) {
@@ -8215,6 +8312,8 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
             engine.reset_sigmoid_skip_stats();
             st.npu_calls.store(0, std::memory_order_relaxed);
             hex.reused_graph_calls.store(0, std::memory_order_relaxed);
+            hex.reused_first_only.store(0, std::memory_order_relaxed);
+            hex.returned_corrections.store(0, std::memory_order_relaxed);
             hex.deadline_frames = hex.deadline_misses = hex.duty_frames = 0;
             st.presented_frames.store(0, std::memory_order_relaxed);
             t_start = now_chk;
@@ -8284,7 +8383,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
                 st.npu_calls, nullptr, nullptr, nullptr, nullptr, legacy_bridge, true);
             engine.compose_unified_sync(out_idx, src_ptr, pitch, dst_bgra.data(), pitch,
                                         255.0f, boost, native_mode, pool, comp_ms);
-            if (deadline_hz) hex.observe_deadline(deadline_hz, now_ms() - t_frame0, qnn_ms);
+            if (deadline_hz && qnn_ms > 0 && !engine.reused_sync_first_only) hex.observe_deadline(deadline_hz, now_ms() - t_frame0, qnn_ms);
             if (warmed) {
                 tel.record_wgc_timestamps({t_frame0});
                 tel.record_present(S_OK, false, 0, now_ms() - t_frame0, qnn_ms, comp_ms, 0.0);
@@ -8977,8 +9076,9 @@ int run_verify_energy_candidates(const fs::path& hexagon_dir, const std::string&
         std::cout << rep.dump(2) << "\n";
     };
 
-    if (mode == "pixel_equiv" || mode == "repeat_equiv") {
-        const bool repeats = mode == "repeat_equiv";
+    if (mode == "pixel_equiv" || mode == "repeat_equiv" || mode == "return_equiv") {
+        const bool returns = mode == "return_equiv";
+        const bool repeats = mode == "repeat_equiv" || returns;
         const std::string test_preset = repeats ? (requested_preset.empty() ? "2x_320" : requested_preset)
                                                 : "2x_320_384";
         std::vector<std::string> fnames;
@@ -8987,7 +9087,11 @@ int run_verify_energy_candidates(const fs::path& hexagon_dir, const std::string&
             // A A B C | C C D D. The middle C must execute after the reset.
             if (frames.size() < 4) throw std::runtime_error("repeat_equiv needs four distinct frames");
             frames.resize(4);
-            frames = {frames[0], frames[0], frames[1], frames[2], frames[2], frames[2], frames[3], frames[3]};
+            if (returns) {
+                // A A B A B A | A B C C D C. Reset across the middle A.
+                frames = {frames[0],frames[0],frames[1],frames[0],frames[1],frames[0],
+                          frames[0],frames[1],frames[2],frames[2],frames[3],frames[2]};
+            } else frames = {frames[0], frames[0], frames[1], frames[2], frames[2], frames[2], frames[3], frames[3]};
         }
         returnal_fast::ThreadPool pool(threads);
 
@@ -8998,7 +9102,7 @@ int run_verify_energy_candidates(const fs::path& hexagon_dir, const std::string&
             std::vector<uint64_t> proxy_hashes;
             Json power_audit;
             Json async_stats;
-            uint64_t calls = 0, reused = 0;
+            uint64_t calls = 0, reused = 0, partial_hits = 0, returned = 0;
         };
 
         auto run_arm_trace = [&](int poll_us, int poll2_us, int ctrl_lat_us, bool wk_prio,
@@ -9095,6 +9199,7 @@ int run_verify_energy_candidates(const fs::path& hexagon_dir, const std::string&
             pipe.shutdown();
             tr.calls = st.npu_calls.load();
             tr.reused = hex.reused_graph_calls.load();
+            tr.partial_hits = hex.reused_first_only.load();
             tr.power_audit = hex.power_audit_json();
             return tr;
         };
@@ -9169,6 +9274,8 @@ int run_verify_energy_candidates(const fs::path& hexagon_dir, const std::string&
                 }
                 tr.calls = calls.load();
                 tr.reused = session->reused_graph_calls.load();
+                tr.partial_hits = session->reused_first_only.load();
+                tr.returned = session->returned_corrections.load();
                 tr.power_audit = session->power_audit_json();
                 if (fast && verify_duty) {
                     session->select_deadline_preset(-1, 0);
@@ -9193,15 +9300,18 @@ int run_verify_energy_candidates(const fs::path& hexagon_dir, const std::string&
                 row["baseline_calls"] = base.calls;
                 row["executed_calls"] = trial.calls;
                 row["reused_calls"] = trial.reused;
+                row["reused_first_only"] = trial.partial_hits;
                 row["poll_us"] = trial.power_audit.at("current_rpc_polling_us");
                 if (sync && verify_duty) {
                     row["duty_active"] = trial.power_audit.at("deadline").at("duty_active");
                     row["exit_ok"] = trial.power_audit.at("exit_ok");
                     ok &= row.at("duty_active").get<bool>() && row.at("exit_ok").get<bool>();
                 }
-                const uint64_t expected = 3 * (base.calls / frames.size());
+                row["returned_corrections"] = trial.returned;
+                if (returns && sync) ok &= trial.returned==3;
+                const uint64_t expected = (returns ? (sync ? 6 : 2) : 3) * (base.calls / frames.size());
                 ok &= row.at("byte_identical").get<bool>() && base.calls > 0 &&
-                      trial.reused == expected && trial.calls + trial.reused == base.calls;
+                      trial.reused == expected + trial.partial_hits && trial.calls + trial.reused == base.calls;
                 rep[sync ? "sync" : "async"] = row;
             }
             rep["all_checks_passed"] = ok;
@@ -10948,6 +11058,8 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
     double nw2 = -1.0, sw2 = -1.0;
     pmeter.sample(t_pdh1 + 100.0, nw2, sw2, false);
     const uint64_t polls_after_cached = pmeter.poll_count();
+    const auto rail_diagnostics = pmeter.diagnostics();
+    const int pmeter_source_mask = pmeter.hwinfo_sources();
     pmeter.close();
 
     bool all_gops_positive = !hex.unified_presets.empty();
@@ -11149,8 +11261,10 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
             {"ok", f8_ok},
             {"all_preset_gops_loaded", all_gops_positive},
             {"active_tops", active_tops},
-            {"pdh_available", pdh_ok},
+            {"rail_available", pdh_ok},
+            {"pdh_available", (nw>=0 && !(pmeter_source_mask&1)) || (sw_w>=0 && !(pmeter_source_mask&2))},
             {"pdh_steady_poll_ms", pdh_steady_ms},
+            {"sources",rail_diagnostics},
             {"npu_watts", nw},
             {"soc_watts", sw_w},
             {"polls_after_second", polls_after_second},
@@ -11264,6 +11378,34 @@ int wmain(int argc, wchar_t** argv) {
     int threads = 12;
 
     try {
+        if (argc == 2 && std::wstring_view(argv[1]) == L"--power-stream") {
+            // Optional out-of-process sampler. Never poll inside the render loop.
+            overlay_extras::NpuPowerMeter meter;
+            double npu, soc;
+            while (std::cout) {
+                meter.sample(now_ms(),npu,soc);
+                std::cout << meter.benchmark_sample(unix_epoch_ms()).dump() << std::endl;
+                Sleep(1000);
+            }
+            return 0;
+        }
+        if (argc == 2 && std::wstring_view(argv[1]) == L"--power-info") {
+            overlay_extras::NpuPowerMeter meter;
+            double npu, soc;
+            meter.sample(now_ms(),npu,soc,true);
+            Sleep(1050);
+            meter.sample(now_ms(),npu,soc,true);
+            auto report = meter.diagnostics();
+            report["appcontainer"] = restricted_desktop_session();
+            if (npu<0 || soc<0) {
+                if (report["hwinfo_status"]=="mapping unavailable")
+                    report["hint"]="Start HWiNFO Sensors and enable Shared Memory Support on the same desktop.";
+                else if (report["hwinfo_status"]=="ok")
+                    report["hint"]="For a verified rail, set HEXEN_HWINFO_NPU or HEXEN_HWINFO_SOC to its listed ID.";
+            }
+            std::cout << report.dump(2) << std::endl;
+            return 0;
+        }
         if (argc == 3 && std::wstring_view(argv[1]) == L"--probe-htp")
             return probe_htp(fs::absolute(argv[2]));
         for (int i = 1; i < argc; ++i) {

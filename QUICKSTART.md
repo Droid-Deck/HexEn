@@ -73,6 +73,23 @@ Double-click **`Onboard-DLSS5.cmd`** (or simply double-click **`HexEn.cmd`** on 
 
 ---
 
+## Completing Preset A
+
+With a local five-resolution stock Preset A bundle and local 2880 by 1800 BGRA frame list, run `.\HexEn.ps1 --finish-preseta --install` in a PowerShell window that can remain open for the entire build. Supply `--frames-list <file>` if your clips are elsewhere. Each completed bundle can be reused. QNN cannot resume inside an incomplete bundle. The command checks U16 outputs, renders, timings and fingerprints, then preserves the previous model folders under `results/preseta_ladder`. Omit `--install` to stage and validate only.
+
+## Measure the QNN overlay
+
+Start the game, leave its window visible and run this from the project folder.
+Replace Returnal with a unique part of the window title.
+
+```powershell
+.\HexEn.ps1 --qnn-session --title "Returnal"
+```
+
+The [session runner](docs/NPU_DEADLINES.md#matched-qnn-sessions) uses Preset B
+384, eight threads and two rounds in reverse order. It writes a local summary
+after each run and flags unavailable sensors. Exit any existing overlay first.
+
 ## NPU efficiency
 
 The overlay skips repeated inference when the complete input grids match.

@@ -96,11 +96,32 @@ def apply_graph(folder, preset, mode, opt_level):
     return len(nodes)
 
 
-def stage(bundle, home, mode, resolutions, sdk):
+def tune_a512(folder):
+    """Reschedule only the final Preset A 512 block. Keep all local weight bindings."""
+    from scripts import npu_ffn
+    from scripts.tune_npu_strips import check_plan, emit_graph
+    plan = npu_ffn.schedules("a512")["d4merge16"]
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        trial = Path(tmp)
+        count = emit_graph(folder, trial, plan)
+        check_plan(folder, trial, plan)
+        _, tensors = load_graph(trial)
+        for t in tensors:
+            if t[-1] != "-":
+                t[-1] = (trial / t[-1]).resolve().relative_to(folder.resolve()).as_posix()
+        (folder / "tensors.txt").write_text("".join(" ".join(t) + "\n" for t in tensors), encoding="utf-8")
+        shutil.copyfile(trial / "graph.json", folder / "graph.json")
+        return count
+
+
+def stage(bundle, home, mode, resolutions, sdk, *, tune_decoder=False):
     manifest = read(bundle / "unified_manifest.json")
     session = read(bundle / "session.json")
     require(manifest.get("attention", "stock") == "stock", "Start from a stock bundle")
     require(manifest["preset"] == session["preset"], "Preset mismatch")
+    if tune_decoder:
+        require(manifest["preset"] == "preset-a" and (not resolutions or "512" in resolutions)
+                and any(g["name"] == "g_512" for g in manifest["graphs"]), "Tuning requires Preset A 512")
     names = {g["name"] for g in manifest["graphs"] if not resolutions or g["res_key"] in resolutions}
     require(names and (not resolutions or names == {"g_" + r for r in resolutions}),
             "Requested resolutions missing from source bundle")
@@ -108,7 +129,7 @@ def stage(bundle, home, mode, resolutions, sdk):
             "Rebuild tiled bundles with all resolutions")
     graphs = [g for g in manifest["graphs"] if g["name"] in names]
     session["graphs"] = [g for g in session["graphs"] if g["name"] in names]
-    session["sdk"] = str(sdk)
+    session.pop("sdk", None)
     session["graph_options"].update(rpc_polling_us=1000, hmx_timeout_us=30000, sleep_latency_us=10,
                                     zero_copy_ion=True, dcvs_burst=True, vtcm_mb=8)
     session["bench_chains"] = [c for c in session["bench_chains"] if set(c) <= names]
@@ -128,6 +149,9 @@ def stage(bundle, home, mode, resolutions, sdk):
         shutil.copytree(bundle / spec["graph"], dst)
         shutil.copy2(bundle / g["weights_file"], home / g["weights_file"])
         g["nodes"] = apply_graph(dst, manifest["preset"], mode, spec["graph_options"]["opt_level"])
+        if tune_decoder and name == "g_512" and g.get("schedule") != "d4merge16":
+            g["nodes"] = tune_a512(dst)
+            g["schedule"] = "d4merge16"
     default = next(p["pass1"] for p in presets if p["id"] == manifest["default_preset"])
     shutil.copy2(home / f"weights_{default}.bin", home / "cpu_front_back_weights.bin")
     save(home / "session.json", session)
@@ -146,6 +170,8 @@ def main():
     ap.add_argument("--bundle", type=Path)
     ap.add_argument("--output", type=Path)
     ap.add_argument("--resolutions", help="Optional comma-separated subset of the stock ladder")
+    ap.add_argument("--a512-d4merge16", action="store_true",
+                    help="Use four decoder window rows and 16-row final FFN/merge bands at A 512")
     ap.add_argument("--sdk-htp", action="store_true")
     args = ap.parse_args()
     if args.attention == "stock" and args.output is None:
@@ -168,7 +194,7 @@ def main():
     logs.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         home = Path(tmp) / "bundle"
-        stage(bundle, home, args.attention, resolutions, sdk)
+        stage(bundle, home, args.attention, resolutions, sdk, tune_decoder=args.a512_d4merge16)
         print(f"Compiling {args.attention} -> {dest}", flush=True)
         invoke(exe, home, ["--compile-multi"], logs / (dest.name + ".log"), env, timeout=7200)
         require((home / "context/context.bin").stat().st_size > 0, "Empty context")

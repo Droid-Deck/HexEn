@@ -1,5 +1,60 @@
 # Hexagon FFN scheduling and activation lifetimes
 
+## Full Preset A ladder verification
+
+The X2 Elite Extreme ran the original and rebuilt five-grid contexts in
+forward and reverse order, 24 timed repetitions per preset per round.
+All three attention modes completed all twelve presets. Rebuilt stock
+matched the old stock U16 output on 24 probes at each of five grids and
+matched all twelve 2880 by 1800 renders on a local frame. The clipped and
+narrow variants deliberately change arithmetic and have separate renders.
+
+| Stock A | Previous median ms | Rebuilt median ms | Latency change |
+|---|---:|---:|---:|
+| 1x 512 | 57.71 | 47.13 | -18.3% |
+| 2x 512 | 115.79 | 94.66 | -18.2% |
+| 1x 640 | 138.75 | 141.08 | +1.7% |
+
+Only the 512 graph changed. It uses four-row final attention strips and a
+merged 16-row FFN band. Its compiler spill allocation fell from 17.25 MiB
+to 14.50 MiB. At 640 the graph files, O2 setting and DLBC setting matched,
+yet both runs were slower. Compilation and multi-graph context effects
+confound attribution. The isolated comparison below is the estimate for
+the schedule alone. Keep the old stock context available for 640-only use.
+No power trace qualified for this comparison.
+
+## December A512 decoder study
+
+Start with the original unscheduled A ladder. Hold the decoder's attention strips at four rows and compare eight, sixteen, twenty-four and thirty-two rows in the final merged FFN. Include both the stock and attention-only controls. Use the SDK in every arm and verify the raw U16 output before comparing latencies.
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.tune_npu_strips --decoder-bands --target a512 --bundle results/teacher_hexagon_v35_preseta/v35_preseta_unified_ladder --sdk-htp --frames-list results/npu_main/unique.txt --rounds 6 --runs 60
+```
+
+The working-set question came from three changes in llama.cpp and the Hexagon-MLIR compiler notes.
+
+- [Input-channel chunking and tile selection](https://github.com/ggml-org/llama.cpp/pull/32989) treats the input staging size and output tile dimensions as a joint choice. In HexEn, keep the reduction order fixed. Spatial bands can reduce the size of the intermediate without splitting a quantized sum.
+- [The December 5 Hexagon release](https://github.com/ggml-org/llama.cpp/releases/tag/b13023) overlaps matrix and vector work and revises operation fusion. The [staged epilogue change](https://github.com/ggml-org/llama.cpp/commit/8612d6819788aa8a8e454b16a1f648e3e8b917fe) keeps more consumers near the preceding computation. Test the A512 merge and final FFN together. Keep the U16 activation implementation and scales unchanged.
+- [Qualcomm's compiler FAQ](https://github.com/qualcomm/hexagon-mlir/blob/main/docs/faq.md) describes tiling, fusion, VTCM and overlapping transfers. The [user guide](https://github.com/qualcomm/hexagon-mlir/blob/main/docs/user-guide.md) explains offline inspection. The [November 24 async-thread pass proposal](https://github.com/qualcomm/hexagon-mlir/pull/113) is a test, with no published V81 speed result.
+
+One U16 expansion with 128 channels and 512 columns occupies 128 KiB per row. Two simultaneous expansions would use 2, 4, 6 or 8 MiB for the four tested heights. This thought experiment motivates the sweep. QAIRT controls the actual schedule, buffer sharing and transfer overlap. Neither a graph split nor a smaller compiler allocation demonstrates reduced DRAM traffic. These are QNN graph experiments. No custom DSP code is loaded.
+
+### Isolated QNN results on the X2 Elite Extreme
+
+All six schedules matched all 24 raw U16 probes. Six alternating rounds of 60 calls per candidate produced the following results. The 16-row band reduced the median by 0.582 ms (1.24%) and p95 by 0.535 ms versus stock. The smallest reported spill did not produce the best time. Windows provided no complete rail trace, so the energy effect remains unknown.
+
+| A512 schedule | Median ms | p95 ms | Compiler spill MiB |
+| --- | ---: | ---: | ---: |
+| Original | 47.083 | 47.320 | 17.188 |
+| Attention strips only | 46.658 | 46.882 | 14.500 |
+| 8 rows | 46.752 | 47.053 | 14.500 |
+| 16 rows | 46.501 | 46.785 | 14.500 |
+| 24 rows | 46.685 | 46.969 | 14.125 |
+| 32 rows | 46.617 | 46.875 | 14.625 |
+
+
+## Running the original sweep
+
 Use the FFN search with the converted Preset B 384 and Preset A 512
 graphs. It reuses the verified single-graph controls from the
 [attention search](NPU_STRIP_TUNING.md). It leaves the installed ladders

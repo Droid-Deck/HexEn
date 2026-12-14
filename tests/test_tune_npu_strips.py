@@ -110,3 +110,65 @@ class TestStripSearch(unittest.TestCase):
         for i in (0, 2, 4):
             self.assertEqual(tune.order(labels, i), tune.order(labels, i+1)[::-1])
         self.assertNotEqual(tune.order(labels, 0), tune.order(labels, 2))
+
+
+class TestLadderInstall(unittest.TestCase):
+    """Exercise successful promotion and recovery using tiny dummy directories."""
+
+    def run_install(self, failure=None):
+        from unittest.mock import patch
+        from scripts import finish_preseta_ladder as finish
+        from scripts.attention_modes import MODES
+        from contextlib import ExitStack
+        with tempfile.TemporaryDirectory() as scratch, ExitStack() as stack:
+            root = Path(scratch).resolve()
+            work = root / "results/preseta_ladder"
+            work.mkdir(parents=True)
+            (root/"models").mkdir()
+            targets = {m: root/"models"/m for m in MODES}
+            stages = {m: work/m for m in MODES}
+            for mode in MODES:
+                for p, label in ((targets[mode], "old"), (stages[mode], "new")):
+                    p.mkdir()
+                    tune.save(p/"unified_manifest.json", {"preset":"preset-a","attention":mode,
+                              "graphs":[{"name":"g_512","schedule":"d4merge16"}]})
+                    (p/"version").write_text(label)
+            def fingerprint(path):
+                return (path/"version").read_text()
+            stack.enter_context(patch.multiple(finish, ROOT=root, WORK=work,
+                variant_path=lambda model, mode: targets[mode], fingerprint=fingerprint,
+                resolve_default_bundle=lambda model: targets["stock"], validate=lambda *a: None))
+            render = {str(i):"exact" for i in range(12)}
+            report = dict(parity={"g_"+w:24 for w in finish.WIDTHS},
+                          renders={k:dict(render) for k in (*MODES,"control")},
+                          ms=render, rounds=[{},{}], fingerprints={m:"new" for m in MODES})
+            if failure=="render":
+                report["renders"]["stock"]["0"]="different"
+            if failure=="stale":
+                report["fingerprints"]["narrow"]="stale"
+            if failure=="rename":
+                real = Path.rename
+                def rename(src,dst):
+                    if src==stages["clipped"]:
+                        raise OSError("injected failure")
+                    return real(src,dst)
+                stack.enter_context(patch.object(Path,"rename",rename))
+            if failure:
+                with self.assertRaises((OSError,ValueError)):
+                    finish.install_verified(stages,report)
+                for mode in MODES:
+                    self.assertEqual(fingerprint(stages[mode]),"new")
+                    self.assertEqual(fingerprint(targets[mode]),"old")
+            else:
+                previous = finish.install_verified(stages,report)
+                for mode in MODES:
+                    self.assertEqual(fingerprint(targets[mode]),"new")
+                    self.assertEqual(fingerprint(previous/mode),"old")
+
+    def test_ladder_reversible_install(self):
+        self.run_install()
+
+    def test_ladder_guards_and_rollback(self):
+        for failure in ("render","stale","rename"):
+            with self.subTest(failure=failure):
+                self.run_install(failure)

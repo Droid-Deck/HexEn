@@ -137,3 +137,86 @@ The short `--verify-energy-candidates repeat_equiv` fixture with the
 deadline flag directly requests duty mode on the candidate sync path so
 that output parity is checked under the real vote. Live operation always
 requires the full qualification window.
+
+## Windows power and capture
+
+Run `.\HexEn.ps1 --power-info` on the unlocked game desktop. The diagnostic reads power without opening a model or capturing the screen. Each available rail shows watts and its source. A null rail means unavailable. AC status and battery percentage are separate from power measurements.
+
+To use the same PDH and HWiNFO sources during a timed session, add `--native-power` to `--measure-energy`. This substitutes a low-frequency NPU/SoC sampler for CIM system and thermal collection. Per-correction energy uses the sensor's own poll time when available. Duplicate timestamps are counted once and a change of provider invalidates the affected rail for that run.
+
+```powershell
+.\HexEn.ps1 --sync --measure-energy --native-power --session-log results\game-power.json --session-seconds 90
+```
+
+## Matched QNN sessions
+
+Run this from a normal interactive terminal with the game visible and any
+previous overlay closed. Use a unique game window title. Keep the route,
+frame cap, screen brightness and AC state fixed.
+
+~~~powershell
+.\HexEn.ps1 --qnn-session --title "Returnal"
+~~~
+
+Each 30-second run uses the same window handle and PID. The first round
+runs bypass, Sync BURST, Sync with a 60 Hz deadline and the same deadline
+with reprojection. Round two reverses the order. The default is stock B
+`1x_384`, Fast composition, eight threads and the QAIRT SDK runtime.
+Override the duration with `--seconds 90` or select A with
+`--config models/dlss5_preseta_unified --preset 1x_512`. For an isolated
+deadline comparison append `--arms sync sync_deadline_60`. For local replay
+replace `--title "Returnal"` with `--frames-list results/npu_main/unique.txt`
+or your own list of 2880 by 1800 BGRA frames. Replay omits the game trace
+and bypass by default.
+
+Each completed run updates `results/qnn_sessions/<timestamp>/summary.md`
+and `sustained_pacing_summary.json`. The JSON also contains display latency,
+dropped presents, duty eligibility and power-source coverage when available.
+Use the per-run session files to inspect the original counters. If a run
+stops early, compare completed entries against `planned_arms`.
+
+- The optional PresentMon client needs the installed Intel PresentMon service,
+  SDK and LLVM-MinGW x64 compiler. It reads the selected PID and retains
+  only measurements inside the overlay clock interval for analysis. Multiple
+  active swap chains, incomplete intervals or less than 80% coverage suppress
+  game results. Source intervals remain separate. Game FPS counts presents,
+  including dropped frames.
+- Native sampling uses Windows EnergyMeter or an available HWiNFO shared
+  memory feed. A dash means no qualified reading. Gross mJ per fresh
+  correction counts a two-pass pair once. When energy is available,
+  `gross_mj_per_distinct` also includes exact re-decodes in its denominator.
+  A fully cached or bypass run has no fresh-correction denominator.
+- Check actual duty frames before drawing conclusions about a power mode.
+  The guard can revert to BURST on a relative slowdown inside the budget.
+
+### X2 Elite Extreme replay check
+
+Two seven-second rounds on B384 sustained about 60 fresh corrections per
+second across all three Sync settings. No correction exceeded the 16.67 ms
+processing budget. The deadline-only runs recorded p95 correction ages of
+11.19 and 11.77 ms. Their duty counts were 420/420 and 39/421. With
+reprojection, those ages were 11.86 and 11.74 ms and the counts were 0/421
+and 103/420. Both reprojection runs fell back to BURST. The forced BURST
+control recorded 10.89 and 11.42 ms. No sensor met the energy requirements.
+A live game and a working power source are still needed to measure gaming
+impact and energy per correction.
+
+## Measuring energy in a game
+
+Add the two measurement flags to the normal launcher. With the desired game running, start a timed session from the project root.
+
+```powershell
+.\HexEn.ps1 --sdk-htp --sync --threads 8 --title "Returnal" --no-prefs --preset 2x_320 --measure-energy --session-log results\game-energy.json --session-seconds 90
+```
+
+`--measure-energy` starts a separate Windows counter sampler only for the requested run. In `correction_energy.rails`, `gross_mj_per_fresh` is the sampled mean rail power times the elapsed interval, divided by fresh corrections and converted to mJ. The SoC and system rails include other workloads. Do not add overlapping rails. For battery comparisons keep screen brightness, AC state, route, quality, frame cap and other load fixed.
+
+An accepted display update with a new network execution counts once, including two-pass corrections and partial reuse. Duplicate presents, a pure cached re-decode, busy or occluded presents do not count. See `overall.fresh_corrections` and compare against `counters.npu_calls` and `counters.reused_first_only`. The energy result stays empty when fresh corrections are absent, fewer than three valid samples exist, samples cover under 80% of the interval, a gap exceeds three seconds, the clock jumps or a rail is unavailable. Missing readings do not establish zero consumption.
+
+For an alternating comparison, repeat a matching in-game route through the following four runs. The first arm forces BURST. The second requests a 60 Hz deadline. The order reverses in round two.
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.benchmark_sustained_session --title "Returnal" --sdk-htp --preset 2x_320 --threads 8 --seconds 90 --arms sync sync_deadline_60 --rounds 2 --out-dir results\paired-game
+```
+
+Compare `correction_age_p95_ms`, fresh corrections per second and energy together. `game_frame_p95_ms` measures observed source intervals. Headless replays measure replay pacing. Use a game frame-time trace to confirm actual renderer performance. For direct headless input, replace `--title "Returnal"` with `--frames-list PATH` pointing at a text list of 2880x1800 BGRA frames. This uses two seconds of warmup and no synthetic pan.

@@ -26,6 +26,7 @@
 
 #include "json.hpp"
 #include "overlay_idle.hpp"
+#include "hwinfo_power.hpp"
 #include "unified_overlay_panel.hpp"
 #include "overlay_post_view.hpp"
 
@@ -192,7 +193,7 @@ inline bool load_png_bgra_wic(const fs::path& path, int& out_w, int& out_h, std:
 }
 
 // -----------------------------------------------------------------------------
-// Feature #8: Native Windows PDH Energy Meter Reader (Zero subprocess, <0.05 ms)
+// Feature #8: Windows Energy Meter with optional read-only HWiNFO fallback
 // Polled strictly on visible panel 1 Hz timer ticks -> 0 wakeups/CPU when hidden!
 // -----------------------------------------------------------------------------
 class NpuPowerMeter {
@@ -202,82 +203,138 @@ public:
 
     void close() {
         std::lock_guard<std::mutex> lk(mu_);
-        if (query_) {
-            PdhCloseQuery(query_);
-            query_ = nullptr;
-            c_npu_ = nullptr;
-            c_soc_ = nullptr;
-        }
-        init_attempted_ = false;
-        primed_ = false;
+        reset_query();
+        last_npu_w_ = last_soc_w_ = -1;
+        last_sample_ms_ = retry_after_ms_ = retry_hw_ms_ = 0;
+        hw_ = {};
+        source_mask_ = 0;
     }
 
-    bool sample(double now_ms_val, double& out_npu_w, double& out_soc_w, bool force = false) {
+    DWORD status() const {
         std::lock_guard<std::mutex> lk(mu_);
-        if (!force && last_sample_ms_ > 0.0 && (now_ms_val - last_sample_ms_) < 950.0) {
-            out_npu_w = last_npu_w_;
-            out_soc_w = last_soc_w_;
-            return has_valid_;
+        return status_;
+    }
+
+    bool sample(double now, double& npu, double& soc, bool force = false) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!force && last_sample_ms_ > 0 && now - last_sample_ms_ < 950) {
+            npu = last_npu_w_;
+            soc = last_soc_w_;
+            return npu >= 0 || soc >= 0;
         }
-        if (!init_attempted_) {
-            init_attempted_ = true;
-            if (PdhOpenQueryW(nullptr, 0, &query_) == ERROR_SUCCESS && query_) {
-                if (PdhAddEnglishCounterW(query_, L"\\Energy Meter(NPU)\\Power", 0, &c_npu_) != ERROR_SUCCESS) {
-                    c_npu_ = nullptr;
-                }
-                if (PdhAddEnglishCounterW(query_, L"\\Energy Meter(SOC)\\Power", 0, &c_soc_) != ERROR_SUCCESS) {
-                    c_soc_ = nullptr;
-                }
-                if (!c_npu_ && !c_soc_) {
-                    PdhCloseQuery(query_);
-                    query_ = nullptr;
-                }
-            }
+        // Never publish the last successful sample after a failed query.
+        last_sample_ms_ = now;
+        npu = soc = last_npu_w_ = last_soc_w_ = -1;
+        ++poll_count_;
+        sample_pdh(now, npu, soc, force);
+        source_mask_ = 0;
+        if (force || ((npu<0 || soc<0) && now>=retry_hw_ms_)) {
+            hw_ = hexen_hwinfo::read();
+            retry_hw_ms_ = hw_.error==ERROR_FILE_NOT_FOUND ? now+10000 : 0;
+            auto hn = hexen_hwinfo::select(hw_,true,hexen_hwinfo::override_id(true));
+            auto hs = hexen_hwinfo::select(hw_,false,hexen_hwinfo::override_id(false));
+            if (hn && hn != hs && npu<0) { npu=hn->watts; source_mask_|=1; }
+            if (hs && hn != hs && soc<0) { soc=hs->watts; source_mask_|=2; }
         }
+        last_npu_w_ = npu;
+        last_soc_w_ = soc;
+        return npu>=0 || soc>=0;
+    }
+
+    int hwinfo_sources() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return source_mask_;
+    }
+
+    Json benchmark_sample(int64_t now) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        Json sample = {{"ts",now},{"power_mw",Json::object()}};
+        auto add = [&](const char* rail, int bit, double watts) {
+            if (watts < 0) return;
+            sample["power_mw"][rail] = watts * 1000.0;
+            sample["rail_source"][rail] = source_mask_&bit ? "HWiNFO" : "Windows PDH";
+            if (source_mask_&bit) sample["rail_ts"][rail] = hw_.poll_seconds * 1000;
+        };
+        add("NPU",1,last_npu_w_);
+        add("SOC",2,last_soc_w_);
+        return sample;
+    }
+
+    Json diagnostics() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        Json readings=Json::array();
+        for (const auto& r : hw_.power)
+            readings.push_back({{"id",r.id},{"group",r.group},{"label",r.label},{"watts",r.watts}});
+        auto rail = [&](double watts,int bit) {
+            if (watts<0) return Json(nullptr);
+            return Json{{"watts",watts},{"source",source_mask_&bit ? "HWiNFO" : "Windows PDH"}};
+        };
+        Json out = {{"npu",rail(last_npu_w_,1)},{"soc",rail(last_soc_w_,2)},
+                    {"pdh_status",status_},{"hwinfo_status",hw_.status},{"hwinfo_error",hw_.error},
+                    {"hwinfo_readings",readings}};
+        SYSTEM_POWER_STATUS ps{};
+        if (GetSystemPowerStatus(&ps)) {
+            if (ps.ACLineStatus<=1) out["ac"]=bool(ps.ACLineStatus);
+            if (ps.BatteryLifePercent<=100) out["battery_percent"]=ps.BatteryLifePercent;
+        }
+        return out;
+    }
+
+private:
+    int source_mask_ = 0;
+    double retry_hw_ms_ = 0;
+    hexen_hwinfo::Snapshot hw_;
+    bool sample_pdh(double now, double& npu, double& soc, bool force) {
         if (!query_) {
-            out_npu_w = -1.0;
-            out_soc_w = -1.0;
+            if (!force && now < retry_after_ms_) return false;
+            status_ = PdhOpenQueryW(nullptr, 0, &query_);
+            if (status_ != ERROR_SUCCESS || !query_) {
+                retry_after_ms_ = now + 30000;
+                return false;
+            }
+            auto add = [&](const wchar_t* path, PDH_HCOUNTER& counter) {
+                const auto err = PdhAddEnglishCounterW(query_, path, 0, &counter);
+                if (err == ERROR_SUCCESS) return;
+                status_ = err;
+                // On English installations the literal path may work even
+                // when the English-to-localized name lookup is unavailable.
+                if (PdhAddCounterW(query_, path, 0, &counter) != ERROR_SUCCESS) counter = nullptr;
+            };
+            add(L"\\Energy Meter(NPU)\\Power", c_npu_);
+            add(L"\\Energy Meter(SOC)\\Power", c_soc_);
+        }
+        const auto collected = PdhCollectQueryData(query_);
+        if (collected != ERROR_SUCCESS || (!c_npu_ && !c_soc_)) {
+            if (status_ == ERROR_SUCCESS) status_ = collected;
+            reset_query();
+            retry_after_ms_ = now + 30000;
             return false;
         }
-        if (PdhCollectQueryData(query_) != ERROR_SUCCESS) {
-            out_npu_w = last_npu_w_;
-            out_soc_w = last_soc_w_;
-            return has_valid_;
-        }
-        ++poll_count_;
         if (!primed_) {
             primed_ = true;
-            last_sample_ms_ = now_ms_val;
-            out_npu_w = last_npu_w_;
-            out_soc_w = last_soc_w_;
             return false;
         }
-        double nw = -1.0, sw = -1.0;
-        if (c_npu_) {
-            PDH_FMT_COUNTERVALUE v{};
-            if (PdhGetFormattedCounterValue(c_npu_, PDH_FMT_DOUBLE, nullptr, &v) == ERROR_SUCCESS &&
-                (v.CStatus == PDH_CSTATUS_VALID_DATA || v.CStatus == PDH_CSTATUS_NEW_DATA)) {
-                nw = std::max(0.0, v.doubleValue * 0.001);
-            }
-        }
-        if (c_soc_) {
-            PDH_FMT_COUNTERVALUE v{};
-            if (PdhGetFormattedCounterValue(c_soc_, PDH_FMT_DOUBLE, nullptr, &v) == ERROR_SUCCESS &&
-                (v.CStatus == PDH_CSTATUS_VALID_DATA || v.CStatus == PDH_CSTATUS_NEW_DATA)) {
-                sw = std::max(0.0, v.doubleValue * 0.001);
-            }
-        }
-        last_sample_ms_ = now_ms_val;
-        if (nw >= 0.0 || sw >= 0.0) {
-            last_npu_w_ = nw;
-            last_soc_w_ = sw;
-            has_valid_ = true;
-        }
-        out_npu_w = last_npu_w_;
-        out_soc_w = last_soc_w_;
-        return has_valid_;
+        status_ = ERROR_SUCCESS;
+        auto watts = [&](PDH_HCOUNTER counter) {
+            if (!counter) return -1.0;
+            PDH_FMT_COUNTERVALUE value{};
+            const auto err = PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, nullptr, &value);
+            if (err == ERROR_SUCCESS &&
+                (value.CStatus == PDH_CSTATUS_VALID_DATA || value.CStatus == PDH_CSTATUS_NEW_DATA) &&
+                std::isfinite(value.doubleValue) && value.doubleValue >= 0)
+                return value.doubleValue * 0.001;
+            status_ = err == ERROR_SUCCESS ? value.CStatus : DWORD(err);
+            return -1.0;
+        };
+        npu = watts(c_npu_);
+        soc = watts(c_soc_);
+        if (npu >= 0 || soc >= 0) return true;
+        reset_query();
+        retry_after_ms_ = now + 30000;
+        return false;
     }
 
+public:
     uint64_t poll_count() const {
         std::lock_guard<std::mutex> lk(mu_);
         return poll_count_;
@@ -288,9 +345,15 @@ private:
     PDH_HQUERY query_ = nullptr;
     PDH_HCOUNTER c_npu_ = nullptr;
     PDH_HCOUNTER c_soc_ = nullptr;
-    bool init_attempted_ = false;
+    void reset_query() {
+        if (query_) PdhCloseQuery(query_);
+        query_ = nullptr;
+        c_npu_ = c_soc_ = nullptr;
+        primed_ = false;
+    }
+    DWORD status_ = ERROR_SUCCESS;
+    double retry_after_ms_ = 0;
     bool primed_ = false;
-    bool has_valid_ = false;
     double last_sample_ms_ = 0.0;
     double last_npu_w_ = -1.0;
     double last_soc_w_ = -1.0;
