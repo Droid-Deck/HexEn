@@ -33,7 +33,7 @@ Four contracts remain separate: recovered seeded-F13/E4/half reference; adapted 
 | camera | W8/A16 | 0.022418 | 0.013162 | 0.000194 | 0.026378 |
 | camera | W8/A8 | 0.022418 | 0.043158 | 0.007781 | 0.049051 |
 
-Residual-only error, E4 code changes, full-field and ROI errors, biases, max errors, clipping and integer accumulator bounds are retained in [numerical.json](results/quant_ffn/numerical.json) and the two simulation reports. Rare expanded values exceed calibration range (about10⁻⁷ of values); downstream diagnostic decisions must not be inferred from clipping alone. The recovered-attention tail extraction matches the existing faithful complete block exactly on the checked real8×8 window before replacing its FFN.
+Residual-only error, E4 code changes, full-field and ROI errors, biases, max errors, clipping and integer accumulator bounds are retained in numerical.json and the two simulation reports. Rare expanded values exceed calibration range (about10⁻⁷ of values); downstream diagnostic decisions must not be inferred from clipping alone. The recovered-attention tail extraction matches the existing faithful complete block exactly on the checked real8×8 window before replacing its FFN.
 
 | Scene | Precision | HTP FFN propagated through one recovered attention window: NRMSE vs recovered | Full image PSNR vs approximate offline baseline |
 |---|---|---:|---:|
@@ -57,7 +57,7 @@ Steady profiles are OFF. Compile/context setup and first execute are excluded. B
 | W8/A16 | 450 | 0.891 ms | 6.425 ms | 0.409 ms | 7.752 / 8.243 ms | 5.766 ms | 161.6 ms |
 | W8/A8 | 1200 | 0.980 ms | 1.324 ms | 0.675 ms | 3.002 / 3.635 ms | 0.934 ms | 74.5 ms |
 
-Component medians are not summed; complete timing is measured directly. Device profile times are a separate sample set and must not be subtracted from a median API time as a transfer estimate. Full timing distributions, backend/context setup, first execution and AC logs are in [performance.json](results/quant_ffn/performance.json) and the raw run directories.
+Component medians are not summed; complete timing is measured directly. Device profile times are a separate sample set and must not be subtracted from a median API time as a transfer estimate. Full timing distributions, backend/context setup, first execution and AC logs are in performance.json and the raw run directories.
 
 | Precision | Flattened API median | NHWC prepacked API median | Isolated NHWC cubic API / device median |
 |---|---:|---:|---:|

@@ -38,4 +38,4 @@ This directory preserves the 28 chronological research reports, optrace audits, 
 - [`QKV_FOCUS.md`](QKV_FOCUS.md), [`QK_ATTENTION.md`](QK_ATTENTION.md), [`QK_WORK_DISTRIBUTION.md`](QK_WORK_DISTRIBUTION.md), & [`FFN_FRAME_PIPELINE.md`](FFN_FRAME_PIPELINE.md) — Attention layout, work distribution, and frame-pipeline scheduling benchmarks.
 
 ### 4. Provenance Locks
-- [`locks/`](locks/) — Historical `*-sources-lock.json`, `native-toolchain-lock.json`, and pinned `requirements*-lock.txt` provenance snapshots.
+The historical `*-sources-lock.json`, `native-toolchain-lock.json` and pinned `requirements*-lock.txt` snapshots recorded local machine paths, so they are kept out of the public repository. Links in these notes to measurement outputs under `results/` were also removed, because those raw files are local and are not published.

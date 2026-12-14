@@ -16,13 +16,13 @@ retained as the original real-weight baseline.
 
 ## Verified source assets
 
-* Source: Portal RTX `bin/.trex/nvngx_dlssnr.dll`, file/product version **310.9.16.0**. The ARM64 copy has the same version and a different hash. Both candidates and search coverage are in [dll_discovery.json](results/dll_discovery.json). Protected Windows directories produced logged access errors; the discovered installed x64 DLL was readable.
+* Source: Portal RTX `bin/.trex/nvngx_dlssnr.dll`, file/product version **310.9.16.0**. The ARM64 copy has the same version and a different hash. Both candidates and search coverage are in dll_discovery.json. Protected Windows directories produced logged access errors; the discovered installed x64 DLL was readable.
 * DLL SHA256: `2bc19bc09a7b89dd44f73e2ac0108fcc586e2154bdd0830f242f4f040e28789f`. This exactly matches the newer reconstruction's descriptor and extraction allowlist.
 * Resource: `WEIGHTS_CC_SMALL_FP8`, SHA256 `f743e8eb320f42bc9bdc992ee2bf51f7bb7c8688ced4ecf5ce6807ec4eef7962`. 77 tensors, 31 indexed components, 11 stage files, **113,887,490 packed payload bytes** (108.61 MiB). All names, exact record lengths including alignment tails, stage hashes, paths, nonoverlapping contiguous ranges and totals are checked.
 * Extraction uses static PE/resource parsing only. The DLL was not loaded or executed. The pinned public tools are [WebCuda extractor](https://github.com/SamG-Coder/OpenDLSS-NR-WebCuda/tree/e0b1c7feab41dc9801ebdaa5aaf9a3018d8356bc) and [RDNA3 reconstruction](https://github.com/mauri870/DLSSNR-RDNA3/tree/aa3922846437185fbc94eaf62243f2e00d323408). The latter documents and supplies the newer-model descriptor; community parity claims are not counted as local validation.
 * The same DLL also supplied a separate `WEIGHTS_HT` extraction: 153 tensors, 71 components, 147,683,778 packed payload bytes. Its role as the old preset A follows the pinned source documentation. No independent comparison against a separate 310.8 DLL was possible here.
-* [Packing checks](results/preset_b_packing.json) compare **13 full representative FP8 matrices** against an independent unpacker bit for bit. Twelve also match pinned published canonical-byte hashes; the QKV record additionally matches its published raw-record hash. The split C512 bodies and all auxiliary decoders are not exhaustively converted by this harness. All packed source records are integrity-checked.
-* [Public references](results/public_reference_catalog.json) now include author-reported NVIDIA output images and sequence metric reports. They are useful future end-to-end references, but supply no matching native block-boundary tensors for the current block harness.
+* Packing checks compare **13 full representative FP8 matrices** against an independent unpacker bit for bit. Twelve also match pinned published canonical-byte hashes; the QKV record additionally matches its published raw-record hash. The split C512 bodies and all auxiliary decoders are not exhaustively converted by this harness. All packed source records are integrity-checked.
+* Public references now include author-reported NVIDIA output images and sequence metric reports. They are useful future end-to-end references, but supply no matching native block-boundary tensors for the current block harness.
 
 ## Measured block paths
 
@@ -30,14 +30,14 @@ retained as the original real-weight baseline.
 
 | Body | Backend | Graph dtype | Session creation ms | Median ms | p95 ms | Evidence |
 |---|---|---|---:|---:|---:|---|
-| C32 block 0 body, 320x320 | htp | fp32 | 16651.6 | 53.845 | 62.531 | [544 runs](results/preset_b_sustained/full32_320_fp32_htp.json) |
-| C32 block 0 body, 320x320 | gpu | fp32 | 4138.6 | 92.588 | 112.035 | [312 runs](results/preset_b_sustained/full32_320_fp32_gpu.json) |
-| C32 block 0 body, 576x512 (512 working) | htp | fp32 | 68438.2 | 148.397 | 151.885 | [30 runs](results/preset_b/full32_512_working_fp32_htp.json) |
-| C32 block 0 body, 576x512 (512 working) | gpu | fp32 | — | failed | — | [failure](results/preset_b/full32_512_working_fp32_gpu.json) |
-| C64 block 3 body, 144x128, gather layout | htp | fp32 | 12278.0 | 14.097 | 15.510 | [30 runs](results/preset_b/wide64_fp32_htp.json) |
-| C64 block 3 body, 144x128, gather layout | gpu | fp32 | 1002.2 | 28.528 | 31.097 | [30 runs](results/preset_b/wide64_fp32_gpu.json) |
-| C1024 block 11 body, 96 tokens | htp | fp16 | 572.0 | 1.049 | 1.341 | [30 runs](results/preset_b/global1024_fp16_htp.json) |
-| C1024 block 11 body, 96 tokens | gpu | fp16 | 1392.3 | 2.797 | 3.399 | [30 runs](results/preset_b/global1024_fp16_gpu.json) |
+| C32 block 0 body, 320x320 | htp | fp32 | 16651.6 | 53.845 | 62.531 | 544 runs |
+| C32 block 0 body, 320x320 | gpu | fp32 | 4138.6 | 92.588 | 112.035 | 312 runs |
+| C32 block 0 body, 576x512 (512 working) | htp | fp32 | 68438.2 | 148.397 | 151.885 | 30 runs |
+| C32 block 0 body, 576x512 (512 working) | gpu | fp32 | — | failed | — | failure |
+| C64 block 3 body, 144x128, gather layout | htp | fp32 | 12278.0 | 14.097 | 15.510 | 30 runs |
+| C64 block 3 body, 144x128, gather layout | gpu | fp32 | 1002.2 | 28.528 | 31.097 | 30 runs |
+| C1024 block 11 body, 96 tokens | htp | fp16 | 572.0 | 1.049 | 1.341 | 30 runs |
+| C1024 block 11 body, 96 tokens | gpu | fp16 | 1392.3 | 2.797 | 3.399 | 30 runs |
 
 Session creation includes graph transformation, QNN finalization/compilation and allocations. A 320x320 field is the geometry floor, e.g. for a 256x256 valid image. The C32 body excludes the 16->32 input adapter, final head, reprojection, other blocks and presentation. The 96-token global row is one of eight ViT blocks. The larger GPU graph still fails finalization with code 6022.
 

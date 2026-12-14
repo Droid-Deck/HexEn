@@ -13,8 +13,8 @@ validated NVIDIA replacement. No weights or stages are synthesized.
 The extraction validator authenticates all **77 records / 113,887,490 packed bytes /
 11 stage files**, exact sizes, hashes, stage paths, nonoverlap and full byte
 coverage. The pinned small descriptor SHA-256 is `2d7fea90ce037d31af4a1d508d30be107b35de4adc7085fc1ff5d6701c01a83b`.
-The per-record [decoder inventory](results/offline/decoder_inventory.json) and
-[full inventory](results/offline/final33/inventory.json) include descriptor traces,
+The per-record decoder inventory and
+full inventory include descriptor traces,
 external slots and uncertainty status. Byte integrity does not prove numerical semantics.
 
 | Blocks | Required operation / decoder | Status and evidence |
@@ -98,10 +98,10 @@ extrapolation is made.
 
 ## Outputs, fixtures and claims
 
-- [Smallest 33×33 final output](results/offline/final33/output.png), [raw head](results/offline/final33/raw_head.npy), [31 summaries](results/offline/final33/stages.json).
-- [Chelsea 128 comparison](results/offline/chelsea_comparison.png), [camera 128 comparison](results/offline/camera_comparison.png).
-- [Independent scene provenance and hashes](assets/offline-scenes/provenance.json): astronaut/coffee calibrate; Chelsea/camera evaluate. Four public scikit-image v0.18.3 photographs form a small feasibility corpus, not representative game/sequence calibration.
-- [Packing crosschecks](results/offline/packing/validation.json), [implementation closure](results/quant_ffn/implementation_closure.json).
+- Smallest 33×33 final output, raw head, 31 summaries.
+- Chelsea 128 comparison, camera 128 comparison.
+- Independent scene provenance and hashes: astronaut/coffee calibrate; Chelsea/camera evaluate. Four public scikit-image v0.18.3 photographs form a small feasibility corpus, not representative game/sequence calibration.
+- Packing crosschecks, implementation closure.
 
 Public native fixtures **do exist** at pinned RDNA3
 `docs/ngx-verification/310.9.16/`: NGX 310.9.16.0 default/preset2, RTX5090,

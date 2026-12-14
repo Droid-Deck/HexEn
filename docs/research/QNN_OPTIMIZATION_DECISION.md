@@ -82,7 +82,7 @@ The original section criterion is finite output and adapted-CPU NRMSE≤0.10, wi
 
 Actual layout boundaries were replayed through the unchanged frozen CPU remainder for camera, Chelsea and whole-night. Raw head/RGB/display arrays and per-stage timings are retained under `images/window_axis_complete/`. The initial replay invocation mistakenly included the leading NHWC singleton; that failed before producing a complete image and is retained in the separate incomplete `images/window_axis/camera/` directory. The corrected invocation passes 3D owning arrays, as the frozen replay contract requires. All final arrays are finite. VTCM variants inherit complete-image bitwise closure through their three identical boundary buffers. Image differences are numerical propagation, not quality scores.
 
-![Native-size input, baseline, layout and fixed 0..0.05 error](results/htp_qnn_optimizations/comparison.png)
+*(Comparison image omitted from the public repository: native-size input, baseline, layout and fixed 0..0.05 error.)*
 
 ## Preserved C64 milestone, scaling failure and placement
 
