@@ -28,9 +28,9 @@ Usage examples:
 from __future__ import annotations
 
 import argparse
-import tempfile
-import json
 import ctypes
+import json
+import tempfile
 from ctypes import wintypes
 import os
 from pathlib import Path
@@ -42,7 +42,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from nrprobe.dependency_check import resolve_runtime_sdk, sdk_htp_environment, warn_if_insufficient
+from nrprobe.dependency_check import matches_portable_build, resolve_runtime_sdk, sdk_htp_environment, warn_if_insufficient
 from scripts import attention_modes
 
 
@@ -167,8 +167,10 @@ SOURCES = [
     NATIVE_DIR / "universal_hexagon_overlay.cpp",
     NATIVE_DIR / "unified_overlay_panel.hpp",
     NATIVE_DIR / "overlay_post_view.hpp",
-    NATIVE_DIR / "hwinfo_power.hpp",
     NATIVE_DIR / "overlay_extras.hpp",
+    NATIVE_DIR / "overlay_tray.hpp",
+    NATIVE_DIR / "hexen.ico",
+    NATIVE_DIR / "hwinfo_power.hpp",
     NATIVE_DIR / "overlay_idle.hpp",
     NATIVE_DIR / "qnn_ion_shm.hpp",
     NATIVE_DIR / "qnn_dep_check.hpp",
@@ -222,12 +224,70 @@ def resolve_default_bundle(model_key: str) -> Path:
     return MODEL_CONFIGS[model_key]
 
 
+def overlay_compile_command(compiler: Path, source: Path, output: Path) -> list[str]:
+    inc_flags = [
+        f"-I{QNN_INCLUDE}",
+        f"-I{THIRD_PARTY_HEADERS}",
+        f"-I{NATIVE_DIR}",
+    ]
+    if CAPTURE_HEADERS.is_dir():
+        inc_flags.append(f"-I{CAPTURE_HEADERS}")
+    return [
+        str(compiler),
+        "-std=c++17",
+        "-O3",
+        "-ffp-contract=off",
+        # Keep the builder's absolute checkout path (and user name) out of __FILE__ strings.
+        f"-ffile-prefix-map={ROOT}=.",
+        "-static",
+        "-municode",
+        "-Wl,--stack,8388608",
+        "-march=armv8.6-a+fp16+dotprod+i8mm",
+        "-D_WIN32_WINNT=0x0A00",
+        *inc_flags,
+        str(source),
+        "-o",
+        str(output),
+        "-lbcrypt",
+        "-lpsapi",
+        "-ld3d11",
+        "-ldxgi",
+        "-ldcomp",
+        "-ldwmapi",
+        "-lruntimeobject",
+        "-lole32",
+        "-luuid",
+        "-lwindowscodecs",
+        "-lpdh",
+        "-lgdi32",
+        "-luser32",
+        "-lshell32",
+        "-lversion",
+        "-ladvapi32",
+    ]
+
+
+def compile_overlay_image(compiler: Path, output: Path, *, windowed: bool = False) -> None:
+    """Link the multi-DPI application icon into both overlay entry points."""
+    windres = compiler.with_name("aarch64-w64-mingw32-windres.exe")
+    if not windres.exists():
+        windres = compiler.with_name("windres.exe")
+    with tempfile.TemporaryDirectory(dir=output.parent) as work:
+        rc=Path(work)/"hexen.rc"
+        obj=Path(work)/"hexen.o"
+        rc.write_text('101 ICON "hexen.ico"\n',encoding="ascii")
+        subprocess.run([windres,"-i",rc,"-O","coff","-o",obj],cwd=NATIVE_DIR,check=True)
+        command=overlay_compile_command(compiler,NATIVE_DIR/"universal_hexagon_overlay.cpp",output)
+        subprocess.run([*command,obj,*(["-mwindows"] if windowed else [])],cwd=ROOT,check=True)
+
+
 def build_overlay(force: bool = False) -> Path:
     all_srcs_present = all(src.exists() for src in SOURCES)
     if not force:
         if PORTABLE_BIN_EXE.is_file():
             bin_mtime = PORTABLE_BIN_EXE.stat().st_mtime
-            if not all_srcs_present or all(src.stat().st_mtime <= bin_mtime for src in SOURCES):
+            if (not all_srcs_present or all(src.stat().st_mtime <= bin_mtime for src in SOURCES)
+                    or matches_portable_build(PORTABLE_BIN_EXE, SOURCES)):
                 return PORTABLE_BIN_EXE
         if EXE_PATH.exists() and all_srcs_present:
             exe_mtime = EXE_PATH.stat().st_mtime
@@ -255,46 +315,8 @@ def build_overlay(force: bool = False) -> Path:
             tmp_exe.unlink()
         except OSError:
             pass
-    inc_flags = [
-        f"-I{QNN_INCLUDE}",
-        f"-I{THIRD_PARTY_HEADERS}",
-        f"-I{NATIVE_DIR}",
-    ]
-    if CAPTURE_HEADERS.is_dir():
-        inc_flags.append(f"-I{CAPTURE_HEADERS}")
-    cmd = [
-        str(compiler),
-        "-std=c++17",
-        "-O3",
-        "-ffp-contract=off",
-        "-static",
-        "-municode",
-        "-Wl,--stack,8388608",
-        "-march=armv8.6-a+fp16+dotprod+i8mm",
-        "-D_WIN32_WINNT=0x0A00",
-        *inc_flags,
-        str(NATIVE_DIR / "universal_hexagon_overlay.cpp"),
-        "-o",
-        str(tmp_exe),
-        "-lbcrypt",
-        "-lpsapi",
-        "-ld3d11",
-        "-ldxgi",
-        "-ldcomp",
-        "-ldwmapi",
-        "-lruntimeobject",
-        "-lole32",
-        "-luuid",
-        "-lwindowscodecs",
-        "-lpdh",
-        "-lgdi32",
-        "-luser32",
-        "-lshell32",
-        "-lversion",
-        "-ladvapi32",
-    ]
     print(f"[build] Compiling {target_exe.relative_to(ROOT)}...", flush=True)
-    subprocess.run(cmd, check=True, cwd=str(ROOT))
+    compile_overlay_image(compiler,tmp_exe)
     try:
         os.replace(tmp_exe, target_exe)
     except PermissionError:
@@ -412,19 +434,58 @@ def print_windows(windows: list[dict]) -> None:
     print("  [ r] Refresh list   |   [ q] Quit")
 
 
-def _run_overlay(cmd: list[str], bundle: Path, sdk_htp: bool, energy_log: Path | None = None, *, native_power: bool = False) -> int:
-    env = None
-    if sdk_htp:
-        lib, _ = resolve_runtime_sdk(bundle_dir=bundle)
-        if lib is None:
-            print("[HexEn] QAIRT SDK not found for --sdk-htp.", file=sys.stderr)
+def _start_tray(cmd: list[str], env: dict | None) -> int:
+    """Return to the terminal when the tray and the V81 worker have both started."""
+    import time
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=OUT_DIR, prefix="tray-", suffix=".log", delete=False) as stream:
+        log = Path(stream.name)
+        child = subprocess.Popen(cmd, cwd=ROOT, env=env, creationflags=subprocess.CREATE_NO_WINDOW,
+                                 stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT)
+    deadline = time.monotonic() + 30
+    while True:
+        code = child.poll()
+        status = log.read_bytes()[-16384:].decode(errors="replace")
+        if code is not None:
+            if code == 0 and "[tray] existing instance" in status:
+                print("[HexEn] Reopened the running tray controls.")
+                log.unlink(missing_ok=True)
+                return 0
+            print(status[-1600:] or "Tray process exited during startup.", file=sys.stderr)
+            return code or 1
+        if "[tray] waiting for weights" in status:
+            print("[HexEn] Click the X in the notification area to import your weights.")
+            return 0
+        if "[overlay] Hexagon V81 ready:" in status:
+            print("[HexEn] Tray ready. Click the icon for controls. Ctrl+Alt+F8 toggles enhancement.")
+            return 0
+        if time.monotonic() >= deadline:
+            print(f"[HexEn] Tray startup still pending (PID {child.pid}). Check {log}", file=sys.stderr)
             return 1
+        time.sleep(0.12)
+
+
+def _run_overlay(cmd: list[str], bundle: Path, sdk_htp: bool | None, energy_log: Path | None = None, *, native_power: bool = False) -> int:
+    # True and False force a specific runtime. Auto respects an explicit
+    # parent DSP path, then prefers the matching V81 skeleton and catalog.
+    env = None
+    if sdk_htp is True or (sdk_htp is None and not os.environ.get("ADSP_LIBRARY_PATH")):
+        lib, _ = resolve_runtime_sdk()
         try:
+            if lib is None:
+                raise FileNotFoundError("QAIRT SDK not found")
             env = sdk_htp_environment(lib)
         except OSError as exc:
-            print(f"[HexEn] {exc}", file=sys.stderr)
-            return 1
-        print("[HexEn] Using the QAIRT SDK V81 runtime for this launch only.", flush=True)
+            if sdk_htp:
+                print(f"[HexEn] {exc}", file=sys.stderr)
+                return 1
+        else:
+            print("[HexEn] Using the QAIRT SDK V81 runtime for this launch only.", flush=True)
+    elif sdk_htp is False and os.environ.get("ADSP_LIBRARY_PATH"):
+        env = os.environ.copy()
+        env.pop("ADSP_LIBRARY_PATH", None)
+    if "--tray" in cmd:
+        return _start_tray(cmd, env)
     if energy_log is None:
         code = subprocess.run(cmd, cwd=str(ROOT), env=env).returncode
     else:
@@ -449,7 +510,7 @@ def _run_overlay(cmd: list[str], bundle: Path, sdk_htp: bool, energy_log: Path |
         u32 = code & 0xFFFFFFFF
         print(f"[HexEn] Overlay exited with code {code} / 0x{u32:08X}.", file=sys.stderr)
         if u32 == 0xC0000005:
-            flag = " --sdk-htp" if sdk_htp else ""
+            flag = " --sdk-htp" if env and env.get("ADSP_LIBRARY_PATH") else ""
             print(f"[HexEn] Access violation. Run Check-System.cmd --live{flag} to test HTP startup "
                   "without loading a model or starting capture.", file=sys.stderr)
     return code
@@ -457,8 +518,12 @@ def _run_overlay(cmd: list[str], bundle: Path, sdk_htp: bool, energy_log: Path |
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Universal CPU+Hexagon V81 Click-Through Overlay Launcher")
-    ap.add_argument("--sdk-htp", action="store_true",
-                    help="Use the QAIRT SDK V81 runtime with its Windows catalog for this launch only.")
+    htp = ap.add_mutually_exclusive_group()
+    htp.add_argument("--sdk-htp", dest="sdk_htp", action="store_true",
+                     help="Require the QAIRT SDK V81 runtime and catalog (preferred automatically when installed)")
+    htp.add_argument("--system-htp", dest="sdk_htp", action="store_false",
+                     help="Use the system HTP runtime, ignoring a parent ADSP_LIBRARY_PATH for this launch")
+    ap.set_defaults(sdk_htp=None)
     ap.add_argument("--model", choices=list(MODEL_CONFIGS.keys()), default="unified",
                     help="Model on Hexagon V81: 'unified' (Preset-B 1x+2x ladder), 'unified_preseta' (Preset-A 71-blk 1x+2x ladder), V3.5 singles, V3, V2, Hybrid, or v8/v7/v6")
     ap.add_argument("--config", "--model-dir", dest="config", type=Path, default=None,
@@ -499,12 +564,17 @@ def main() -> int:
     ap.add_argument("--relax-idle-power", action=argparse.BooleanOptionalAction, default=None, help="Relax HTP DCVS/RPC polling vote after >=500 ms sustained Bypass/idle (default: on)")
     ap.add_argument("--fast-host-pipeline", action=argparse.BooleanOptionalAction, default=None, help="Zero-alloc persistent compose scratches, zero-copy row cache, NEON expand & fused downsample (default: on)")
     ap.add_argument("--fast-npu-lift", action=argparse.BooleanOptionalAction, default=None, help="Zero-copy Pass-1 proxy read and register-direct 16->32 NEON NPU lift (default: on)")
+    ap.add_argument("--native-power", action="store_true", help="Use PDH and optional HWiNFO for --measure-energy (NPU and SoC only)")
+    ap.add_argument("--measure-energy", action="store_true",
+                    help="Sample Windows energy counters for --session-log and report gross mJ per fresh correction")
     ap.add_argument("--session-log", type=Path, default=None, help="Write sustained Present1(1) pacing & correction-age telemetry JSON")
     ap.add_argument("--session-seconds", type=int, default=0, help="Auto-exit cleanly after N seconds when --session-log is set (0=manual)")
     ap.add_argument("--capture", choices=["auto", "wgc", "dxgi"], default="auto",
-                    help="Capture backend: auto (WGC with automatic DXGI Desktop Duplication fallback on stall/failure), wgc, or dxgi")
+                    help="Auto tries window then monitor WGC for a window target. Select dxgi explicitly for Desktop Duplication.")
     ap.add_argument("--force-borderless", action="store_true",
                     help="Convert a windowed target game into borderless fullscreen (helps DX9/DX11 games like Skyrim)")
+    ap.add_argument("--tray", action="store_true", help="Stay in the notification area with the effect paused and panel hidden")
+    ap.add_argument("--start-on", action="store_true", help="Enable the effect immediately in tray mode")
     ap.add_argument("--start-off", action="store_true", help="Start in Bypass mode (press Ctrl+Alt+F8 to enable)")
     ap.add_argument("--always-visible", action="store_true", help="Keep overlay visible even when target window loses focus")
     ap.add_argument("--split", choices=["off", "50", "25", "75", "cursor", "loupe"], default=None,
@@ -527,25 +597,39 @@ def main() -> int:
     ap.add_argument("--passes", type=int, default=None, help="Neural passes 1..4 (default: 2 for teacher2x, 1 otherwise)")
     ap.add_argument("--threads", type=int, default=None, help="ARM64 worker threads (game-friendly defaults: 4 teacher_pure, 6 teacher_fast, 8 teacher_512/v8/v7, 10 teacher)")
     ap.add_argument("--rebuild", action="store_true", help="Force rebuild of the native overlay executable")
+    ap.add_argument("--power-info", action="store_true", help="Show Windows and HWiNFO power readings without starting capture")
+    ap.add_argument("--build-tray", action="store_true", help="Build the double-clickable HexEn.exe beside HexEn.ps1")
     ap.add_argument("--build-only", action="store_true", help="Build native executable and exit")
     ap.add_argument("--skip-dep-check", action="store_true", help="Skip startup driver, QAIRT runtime, & dependency version audit")
     ap.add_argument("--self-test", nargs="?", const=str(OUT_DIR / "selftest_report.json"), default=None,
                     help="Run live automated silicon + DWM self-test and write JSON report")
-    ap.add_argument("--native-power", action="store_true", help="Use PDH and optional HWiNFO for --measure-energy (NPU and SoC only)")
-    ap.add_argument("--measure-energy", action="store_true",
-                    help="Sample Windows energy counters for --session-log and report gross mJ per fresh correction")
-    ap.add_argument("--power-info", action="store_true", help="Show Windows and HWiNFO power readings without starting capture")
     args = ap.parse_args()
+    if args.start_on and (not args.tray or args.start_off):
+        ap.error("--start-on requires --tray and conflicts with --start-off")
+    if args.tray and (args.self_test is not None or args.session_log or args.session_seconds or args.measure_energy):
+        ap.error("Use foreground mode for timed sessions and self-tests")
     if args.native_power and not args.measure_energy:
         ap.error("--native-power requires --measure-energy")
     if args.measure_energy and (not args.session_log or args.self_test is not None):
         ap.error("--measure-energy requires --session-log during gameplay")
-    if args.power_info:
-        return subprocess.call([build_overlay(force=args.rebuild), "--power-info"])
     if args.npu_deadline_hz is not None:
         if not 15 <= args.npu_deadline_hz <= 240 or args.async_mode:
             ap.error("--npu-deadline-hz requires 15-240 Hz and sync mode")
         args.sync = True
+
+    if args.build_tray:
+        target = ROOT / "HexEn.exe"
+        if target.is_symlink():
+            ap.error("Refusing to replace a linked executable.")
+        with tempfile.TemporaryDirectory(dir=ROOT) as scratch:
+            image = Path(scratch) / "HexEn.exe"
+            compile_overlay_image(COMPILER,image,windowed=True)
+            image.replace(target)
+        print(f"[HexEn] Double-click {target} for tray mode.")
+        return 0
+
+    if args.power_info:
+        return subprocess.call([build_overlay(force=args.rebuild), "--power-info"])
 
     if args.list:
         wins = enumerate_windows()
@@ -553,6 +637,9 @@ def main() -> int:
         return 0
 
     cfg_dir = args.config or resolve_default_bundle(args.model)
+    if (args.tray and not args.config and args.model=="unified" and not args.build_only
+            and not (cfg_dir/"context/context.bin").is_file()):
+        return _start_tray([str(build_overlay(force=args.rebuild)),"--tray"],None)
     if args.attention and not args.build_only:
         try:
             if not args.config and args.attention != "stock":
@@ -674,6 +761,10 @@ def main() -> int:
         print("[target] Whole-screen Monitor 0 (default; pass --pick for window picker, --title <name>, or press Ctrl+Alt+F6 live to lock/unlock a window)", flush=True)
         target_args = ["--monitor", "0"]
 
+    if args.tray:
+        cmd.append("--tray")
+        if args.start_on:
+            cmd.append("--start-on")
     cmd += target_args
     if args.native:
         cmd.append("--native")

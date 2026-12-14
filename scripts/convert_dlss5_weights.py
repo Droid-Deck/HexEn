@@ -63,7 +63,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from nrprobe.dependency_check import warn_if_insufficient
+from nrprobe.dependency_check import matches_portable_build, warn_if_insufficient
 from nrprobe.dlss5_extractor import (
     decode_dlss5_from_view,
     load_calibration_frames,
@@ -128,7 +128,7 @@ def discover_qnn_sdk(explicit: str | None = None) -> Path:
         candidates.extend([p, p / "lib" / "aarch64-windows-msvc"])
     for env_k in ("QAIRT_SDK_ROOT", "QNN_SDK_ROOT"):
         v = os.environ.get(env_k)
-        if v:
+        if v and Path(v).is_absolute():
             p = Path(v).resolve()
             candidates.extend([p, p / "lib" / "aarch64-windows-msvc"])
     for local_sdk_root in (ROOT / "qairt", ROOT / "tooling" / "sdk" / "qairt"):
@@ -160,7 +160,8 @@ def ensure_unified_compiler(sdk_lib_dir: Path, *, force: bool = False) -> Path:
     present_srcs = [p for p in src_files if p.is_file()]
     newest_src = max((p.stat().st_mtime for p in present_srcs), default=0.0)
     if not force:
-        if portable_exe.is_file() and (len(present_srcs) < len(src_files) or portable_exe.stat().st_mtime >= newest_src):
+        if portable_exe.is_file() and (len(present_srcs) < len(src_files) or portable_exe.stat().st_mtime >= newest_src
+                                       or matches_portable_build(portable_exe, src_files)):
             return portable_exe
         if dev_exe.is_file() and len(present_srcs) == len(src_files) and dev_exe.stat().st_mtime >= newest_src:
             return dev_exe
@@ -203,6 +204,8 @@ def ensure_unified_compiler(sdk_lib_dir: Path, *, force: bool = False) -> Path:
     cmd = [
         str(compiler),
         "-std=c++17", "-O3", "-static", "-municode",
+        # Keep the builder's absolute checkout path (and user name) out of __FILE__ strings.
+        f"-ffile-prefix-map={ROOT}=.",
         "-Wl,--stack,8388608",
         "-march=armv8.6-a+fp16+dotprod+i8mm",
         "-D_WIN32_WINNT=0x0A00",
@@ -587,7 +590,6 @@ def export_unified_bundle(
     session = {
         "format": "dlss5_hexagon_unified_v1",
         "preset": resolved_preset,
-        "sdk": str(sdk_lib_dir),
         "share_mode": "same_name",
         "context_options": {"weight_sharing": False},
         "graph_options": {
@@ -773,11 +775,12 @@ def main() -> None:
 
         exe = ensure_unified_compiler(sdk_lib_dir)
         print(f"[compile] Compiling unified multi-graph Hexagon V81 context.bin ({len(cur_res)} graphs)...", flush=True)
-        subprocess.run([str(exe), str(out_dir), "--compile-multi"], check=True, cwd=str(ROOT))
+        env = {**os.environ, "QAIRT_SDK_ROOT": str(sdk_lib_dir.resolve())}
+        subprocess.run([str(exe), str(out_dir), "--compile-multi"], check=True, cwd=str(ROOT), env=env)
 
         if not args.skip_bench:
             print(f"[bench] Benchmarking all {len(cur_res)} graphs + 2x chains on live Hexagon V81...", flush=True)
-            subprocess.run([str(exe), str(out_dir), "--bench-multi", str(args.bench_runs)], check=True, cwd=str(ROOT))
+            subprocess.run([str(exe), str(out_dir), "--bench-multi", str(args.bench_runs)], check=True, cwd=str(ROOT), env=env)
         built_outputs.append(out_dir)
 
     print("\n=== Conversion Complete! ===", flush=True)

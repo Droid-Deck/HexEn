@@ -35,6 +35,7 @@ if str(ROOT) not in sys.path:
 
 ROOT_FILES: tuple[str, ...] = (
     "HexEn.cmd",
+    "HexEn-Tray.cmd",
     "HexEn.ps1",
     "Onboard-DLSS5.cmd",
     "Check-System.cmd",
@@ -49,7 +50,7 @@ ROOT_FILES: tuple[str, ...] = (
 )
 
 FORBIDDEN_EXTS: frozenset[str] = frozenset({
-    ".dll", ".bin", ".npz", ".npy", ".onnx", ".raw", ".f16", ".f32", ".dmp", ".pdb", ".zip",
+    ".dll", ".bin", ".gguf", ".npz", ".npy", ".onnx", ".raw", ".f16", ".f32", ".dmp", ".pdb", ".zip",
 })
 
 ALLOWED_EXES: frozenset[str] = frozenset({
@@ -61,7 +62,19 @@ TEXT_AUDIT_EXTS: frozenset[str] = frozenset({
     ".py", ".cpp", ".hpp", ".h", ".md", ".ps1", ".cmd", ".json", ".txt", ".toml",
 })
 
-PERSONAL_PATH_RE = re.compile(r"C:\\Users\\(?!(?:<your-user>|Public|Default)\\)[A-Za-z0-9._-]+\\")
+# Matches C:\Users\<user>, JSON-escaped C:\\Users\\<user>, C:/Users/<user> and lowercase drives.
+# Placeholders such as <your-user>, %USERNAME%, $env:USERNAME and Public/Default are allowed.
+PERSONAL_PATH_RE = re.compile(
+    r"(?i)\b[a-z]:(?:\\{1,2}|/)users(?:\\{1,2}|/)"
+    r"(?!(?:<[^>]*>|%[^%]*%|\$[\w:]+|\{[^}]*\}|public|default|all users|you|user|username|name|x|\.\.\.)(?:\\|/|$))"
+    r"[a-z0-9._-]+"
+)
+# Same check for strings baked into native binaries (ASCII and UTF-16LE, any drive or prefix).
+BINARY_PERSONAL_PATH_RE = re.compile(
+    r"(?i)users[\\/]+(?!(?:public|default|all users)[\\/])[a-z0-9._-]{2,}[\\/]"
+)
+# Private research material that is gitignored and must never ship.
+PRIVATE_DOC_PARTS: frozenset[str] = frozenset({"source-snapshots", "locks", "__pycache__"})
 
 
 def _sha256_file(path: Path) -> str:
@@ -81,6 +94,8 @@ def audit_staged_package(out_dir: Path, *, expect_prebuilt_exes: bool) -> dict:
     """Audit staged portable directory for zero proprietary assets and zero personal paths."""
     required_files = [
         "HexEn.cmd",
+        "HexEn-Tray.cmd",
+        "native/hexen.ico",
         "HexEn.ps1",
         "Onboard-DLSS5.cmd",
         "Check-System.cmd",
@@ -114,6 +129,12 @@ def audit_staged_package(out_dir: Path, *, expect_prebuilt_exes: bool) -> dict:
             found_exes.add(rel)
             if rel not in ALLOWED_EXES:
                 forbidden_hits.append(rel)
+            blob = p.read_bytes()
+            decoded = (blob.decode("latin-1"),
+                       blob.decode("utf-16-le", errors="ignore"),
+                       blob[1:].decode("utf-16-le", errors="ignore"))
+            if any(BINARY_PERSONAL_PATH_RE.search(t) for t in decoded):
+                personal_hits.append(rel)
         if suf in TEXT_AUDIT_EXTS:
             txt = p.read_text(encoding="utf-8", errors="ignore")
             if PERSONAL_PATH_RE.search(txt):
@@ -138,24 +159,44 @@ def audit_staged_package(out_dir: Path, *, expect_prebuilt_exes: bool) -> dict:
     }
 
 
+def _smoke_command(*args: str) -> list[str]:
+    # -I ignores PYTHONPATH and user site packages, but still sees the build
+    # venv. Hide the optional research stack there as well. -B keeps bytecode
+    # and its build-machine paths out of the subsequently created ZIP.
+    bootstrap = (
+        "import os, runpy, sys; "
+        "sys.path.insert(0, os.getcwd()); "
+        "sys.modules.update(dict.fromkeys(('onnx', 'onnxruntime', 'onnxruntime_qnn', 'psutil'))); "
+    )
+    if args[0] == "-m":
+        bootstrap += "sys.argv = sys.argv[1:]; runpy.run_module(sys.argv[0], run_name='__main__', alter_sys=True)"
+        return [sys.executable, "-I", "-X", "utf8", "-B", "-c", bootstrap, *args[1:]]
+    return [sys.executable, "-I", "-X", "utf8", "-B", "-c", bootstrap + args[1]]
+
+
 def smoke_test_staged_package(out_dir: Path, *, expect_prebuilt_exes: bool) -> dict:
-    """Execute isolated CLI checks with cwd=out_dir to verify complete standalone portability."""
+    """Check staged entry points without optional ONNX or profiling packages."""
     env = os.environ.copy()
     env.pop("PYTHONPATH", None)
 
     checks = [
-        ("check_dependencies", [sys.executable, "-m", "scripts.check_dependencies", "--json"]),
-        ("run_universal_overlay", [sys.executable, "-m", "scripts.run_universal_overlay", "--help"]),
-        ("onboard_dlss5", [sys.executable, "-m", "scripts.onboard_dlss5", "--help"]),
-        ("convert_dlss5_weights", [sys.executable, "-m", "scripts.convert_dlss5_weights", "--help"]),
+        ("check_dependencies", _smoke_command("-m", "scripts.check_dependencies", "--json")),
+        ("run_universal_overlay", _smoke_command("-m", "scripts.run_universal_overlay", "--help")),
+        ("onboard_dlss5", _smoke_command("-m", "scripts.onboard_dlss5", "--help")),
+        ("convert_dlss5_weights", _smoke_command("-m", "scripts.convert_dlss5_weights", "--help")),
+        ("nrprobe", _smoke_command("-m", "nrprobe.cli", "--help")),
     ]
     summary: dict[str, object] = {}
     for name, cmd in checks:
-        res = subprocess.run(cmd, cwd=str(out_dir), env=env, capture_output=True, text=True, check=False)
+        res = subprocess.run(cmd, cwd=str(out_dir), env=env, capture_output=True, encoding="utf-8", check=False)
         if name == "check_dependencies":
             if res.returncode not in (0, 1):
                 raise RuntimeError(f"Smoke test '{name}' crashed (rc={res.returncode}): {res.stderr}")
-            parsed = json.loads(res.stdout)
+            try:
+                parsed = json.loads(res.stdout)
+            except json.JSONDecodeError as exc:
+                # Exit 1 can be a valid dependency report or an import crash.
+                raise RuntimeError(f"Smoke test '{name}' did not return JSON: {res.stderr or res.stdout}") from exc
             checks_list = parsed.get("checks") if isinstance(parsed, dict) else parsed
             if not isinstance(checks_list, list) or not checks_list:
                 raise RuntimeError(f"Smoke test '{name}' emitted invalid JSON payload.")
@@ -176,11 +217,11 @@ def smoke_test_staged_package(out_dir: Path, *, expect_prebuilt_exes: bool) -> d
             "print('PREBUILT_OK')"
         )
         res = subprocess.run(
-            [sys.executable, "-c", probe_code],
+            _smoke_command("-c", probe_code),
             cwd=str(out_dir),
             env=env,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             check=False,
         )
         if res.returncode != 0 or "PREBUILT_OK" not in res.stdout:
@@ -196,10 +237,8 @@ def smoke_test_staged_package(out_dir: Path, *, expect_prebuilt_exes: bool) -> d
 def create_portable_zip(out_dir: Path, zip_path: Path) -> Path:
     """Zip staged portable directory with a clean top-level folder prefix."""
     zip_path.parent.mkdir(parents=True, exist_ok=True)
-    if zip_path.exists():
-        zip_path.unlink()
     top = out_dir.name
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    with zipfile.ZipFile(zip_path, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for p in sorted(out_dir.rglob("*")):
             if p.is_file():
                 arcname = f"{top}/{p.relative_to(out_dir).as_posix()}"
@@ -217,11 +256,18 @@ def stage_portable_dist(
     qnn_sdk: str | None = None,
 ) -> dict:
     """Stage, audit, smoke-test, and optionally zip the portable HexEn distribution."""
+    if out_dir.is_symlink():
+        raise ValueError("Choose a real destination, not a link.")
     out_dir = out_dir.resolve()
-    if out_dir == ROOT.resolve():
-        raise ValueError("Output directory must not be the repository root itself.")
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
+    if out_dir == ROOT.resolve() or out_dir in ROOT.resolve().parents:
+        raise ValueError("Choose a new output folder outside the repository's parent chain.")
+    # A previous release may now contain a user's local models. Never clear it.
+    if (out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir()))) or (
+            make_zip and (out_dir.parent / f"{out_dir.name}-win-arm64.zip").exists()):
+        if out_dir != ROOT/"dist"/"HexEn-Portable":
+            raise FileExistsError("Choose an empty output folder and an unused ZIP name.")
+        import tempfile
+        out_dir = Path(tempfile.mkdtemp(prefix="HexEn-Portable-",dir=out_dir.parent))
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Root launchers, user/agent docs, license & metadata
@@ -247,7 +293,7 @@ def stage_portable_dist(
     # 5. Active native C++17 sources + vendored MIT nlohmann/json (exclude native/archive/)
     max_native_mtime = 0.0
     for p in sorted((ROOT / "native").iterdir()):
-        if p.is_file() and p.suffix.lower() in {".cpp", ".hpp", ".h"}:
+        if p.is_file() and (p.suffix.lower() in {".cpp", ".hpp", ".h"} or p.name=="hexen.ico"):
             dst = out_dir / "native" / p.name
             _copy_file(p, dst)
             max_native_mtime = max(max_native_mtime, dst.stat().st_mtime)
@@ -263,7 +309,7 @@ def stage_portable_dist(
         if not p.is_file():
             continue
         rel_parts = p.relative_to(docs_root).parts
-        if "source-snapshots" in rel_parts or "__pycache__" in rel_parts:
+        if PRIVATE_DOC_PARTS.intersection(rel_parts):
             continue
         _copy_file(p, out_dir / "docs" / p.relative_to(docs_root))
 
@@ -307,6 +353,10 @@ def stage_portable_dist(
             "compiler": f"llvm-mingw Clang {clang_ver or 'unknown'} (-std=c++17 -O3 -ffp-contract=off -static)",
             "qairt_headers_version": str(qairt_ver or "2.53.0+"),
             "zero_proprietary_assets": True,
+            "source_sha256": {
+                p.relative_to(out_dir).as_posix(): _sha256_file(p)
+                for p in sorted((out_dir / "native").rglob("*")) if p.is_file()
+            },
             "binaries": {
                 "bin/universal_hexagon_overlay.exe": {
                     "bytes": dst_overlay.stat().st_size,

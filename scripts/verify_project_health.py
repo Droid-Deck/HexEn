@@ -128,8 +128,7 @@ def check_repo_hygiene() -> None:
     assert not leaks, f"Forbidden binary/weight artifacts found in tracked dirs: {leaks[:10]}"
 
     # Verify zero hardcoded personal user-profile paths in tracked files
-    import re as _re
-    personal_pat = _re.compile(r"C:\\Users\\(?!(?:<your-user>|Public|Default)\\)[A-Za-z0-9._-]+\\")
+    from scripts.build_portable_dist import PERSONAL_PATH_RE as personal_pat
     personal_hits: list[str] = []
     for p in ROOT.iterdir():
         if p.is_file() and p.suffix.lower() in {".md", ".ps1", ".cmd", ".txt", ".toml"}:
@@ -143,7 +142,8 @@ def check_repo_hygiene() -> None:
             if not p.is_file() or p.suffix.lower() not in {".py", ".cpp", ".hpp", ".h", ".md", ".ps1", ".cmd"}:
                 continue
             rel_parts = p.relative_to(ROOT).parts
-            if "source-snapshots" in rel_parts or "__pycache__" in rel_parts:
+            # archive/ and docs/research/locks/ are gitignored private history and never published.
+            if {"source-snapshots", "__pycache__", "archive", "locks"}.intersection(rel_parts):
                 continue
             if personal_pat.search(p.read_text(encoding="utf-8", errors="ignore")):
                 personal_hits.append(str(p.relative_to(ROOT)))
@@ -376,7 +376,7 @@ def check_bundles(live: bool = False) -> None:
             check_attention_bundle(bdir, um, sj)
         for gm in um["graphs"]:
             assert (bdir / gm["weights_file"]).is_file(), f"Missing {gm['weights_file']}"
-        print(f"[PASS] {label}: {len(um['graphs'])} graphs, {len(um['presets'])} presets, context.bin={ctx_mb:.1f} MB (sdk={Path(sj['sdk']).parent.parent.name}).")
+        print(f"[PASS] {label}: {len(um['graphs'])} graphs, {len(um['presets'])} presets, context.bin={ctx_mb:.1f} MB.")
         if live and bench_exe.is_file():
             subprocess.run([str(bench_exe), str(bdir), "--bench-multi", "10"], check=True, cwd=str(ROOT))
 

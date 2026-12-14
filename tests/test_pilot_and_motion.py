@@ -5,10 +5,19 @@ import unittest
 import numpy as np
 
 from nrprobe import recorded_motion as motion
-from nrprobe.student_history import TemporalStudent
-from scripts.audit_returnal_output_phases import flat_probe, high_pass
-from scripts.audit_returnal_suit_pairs import aligned
-from scripts import train_returnal_student_v2 as student_v2
+
+# Student-history and registration tests exercise private research modules that live in the
+# gitignored scripts/archive/ folder. They run locally when that folder exists and skip in a
+# public clone.
+try:
+    from nrprobe.student_history import TemporalStudent
+    from scripts.audit_returnal_output_phases import flat_probe, high_pass
+    from scripts.audit_returnal_suit_pairs import aligned
+    from scripts import train_returnal_student_v2 as student_v2
+    HAVE_ARCHIVE = True
+except ImportError:
+    HAVE_ARCHIVE = False
+needs_archive = unittest.skipUnless(HAVE_ARCHIVE, "needs private scripts/archive research modules")
 
 
 class RecordedMotionTests(unittest.TestCase):
@@ -67,6 +76,7 @@ class RecordedMotionTests(unittest.TestCase):
         self.assertTrue(np.allclose(resized[..., 1], -6.0, atol=1e-5))
 
 
+@needs_archive
 class StudentHistoryTests(unittest.TestCase):
     def _student(self, spatial, **kwargs):
         return TemporalStudent(
@@ -118,6 +128,7 @@ class StudentHistoryTests(unittest.TestCase):
         self.assertTrue(np.allclose(reset_out, 0.3, atol=1e-5))
 
 
+@needs_archive
 class RegistrationAndSharedHeadTests(unittest.TestCase):
     def test_padded_filter_exact_self_correlation_and_large_shift_tracking(self):
         rng = np.random.default_rng(42)

@@ -9,7 +9,7 @@ The measured schedule-candidate implementation remains unsuitable for a real-tim
 
 Preset B, DLL 310.9.16.0; real decoded block-0 weights, FFN **before** attention, raw-half pre-block FFN residual, raw-FFN attention residual. Schedule candidate: explicit half-RNE, E4M3-RNE, seeded K16 F13 dots, cubic activation, custom window exp/reduction, physical key order, shifted zero padding after normalization. Two immutable 65,536-entry tables implement the reference cubic/exp exactly at half inputs. F32 buffers store logical half/E4 values. No silent precision relaxation or packed-FP8 bandwidth claim.
 
-Run from `dlss-qnn-prototype` with the existing extracted assets and pinned environment:
+Run from the repository root with the existing extracted assets and pinned environment:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts/resident_c32.py --runs 10 --seconds 30
