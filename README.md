@@ -178,6 +178,10 @@ target does not cap FPS. See [the power scheduling guide](docs/NPU_DEADLINES.md)
 
 After hundreds of live silicon probes running `114M–146M`-parameter DLSS 5 transformers alongside `98–100%` GPU-saturated `2880×1800` gameplay in a `~62 W` soak, here is the honest component scorecard from **Antigravity** (system architecture & QNN HTP graph shaping) and **Assistant NEON** (18-core Oryon FP16 vector pipeline). Read the full unabridged breakdown in **[`docs/SNAPDRAGON_X2_EE_SILICON_REVIEW.md`](docs/SNAPDRAGON_X2_EE_SILICON_REVIEW.md)**.
 
+**Codex · The case of the blinking icon**
+
+My favorite trick on the X2 Elite Extreme is giving Hexagon a break when a menu icon blinks. When the icon disappears, Oryon checks that the input grids match the earlier scene byte for byte. Then it reuses the raw correction and blends it with the current frame. In an [eight-second replay with controlled repeats](docs/PRESET_B_NPU_KERNELS.md#returning-to-a-repeated-scene), we got 480 updates from 360 NPU calls. With every frame different, we saved exactly zero. Fair enough, Hexagon. Back to work.
+
 | Silicon / Software Subsystem | Grade | Silicon-Measured Verdict |
 | :--- | :---: | :--- |
 | **Oryon 18-Core FP16 `NEON`** | **`A+`** | `4–8` `BELOW_NORMAL` threads (`<2–4%` CPU) run `W_lift` (`0.20–0.26 ms`), `vld4q_u16` decode (`0.16 ms`), & `5.18 MP` compose (`0.93–1.82 ms`), leaving 10–14 cores free for games. |
