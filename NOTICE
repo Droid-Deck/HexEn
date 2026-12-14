@@ -24,8 +24,7 @@ files remain in the fetched upstream repositories. assets/ and exports/ are igno
 
 The optional resident C32 cooperative operand-tile organization is inspired by
 ggml-org/llama.cpp's MIT-licensed floating OpenCL GEMM. The exact pin, changes
-and semantic differences are recorded in LLAMA_KERNEL_ASSESSMENT.md and
-llama-sources-lock.json. Copyright (c) 2023-2026 The ggml authors; license
+and semantic differences are recorded in docs/research/LLAMA_KERNEL_ASSESSMENT.md. Copyright (c) 2023-2026 The ggml authors; license
 retained in licenses/llama.cpp-MIT.txt. This is not an unmodified ggml kernel.
 
 The separate native dense harness introduced in NATIVE_DENSE.md executes the
@@ -37,10 +36,10 @@ Native OpenCL builds use Khronos OpenCL-Headers, Apache-2.0 licensed; the full
 notice is retained in licenses/OpenCL-Headers-LICENSE.txt and upstream header
 copyright notices remain intact. The local portable LLVM-MinGW toolchain is
 not redistributed; its archive and bundled component licenses remain under
-ignored tooling/. Compiler and header provenance is in native-toolchain-lock.json.
+ignored tooling/. Compiler and header versions are recorded in bin/BUILD_INFO.json
+inside portable builds.
 
 The contention probe uses the installed rendercanvas 2.7.2 textured cube example,
 BSD-2-Clause licensed. The original license and copyright notice are retained in
-licenses/rendercanvas-BSD-2-Clause.txt. Source identity is saved in
-results/native_dense/contention/summary.json. QAIRT SDK files are local-only
+licenses/rendercanvas-BSD-2-Clause.txt. QAIRT SDK files are local-only
 under tooling/sdk/ and remain subject to their supplied Qualcomm license.
