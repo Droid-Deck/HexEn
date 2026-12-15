@@ -47,26 +47,15 @@ One small detail. Tuning a laptop for peak TOPS alone is like building an **F1 c
 ## Photo finish
 
 <!-- online-comparisons -->
-**Kingdom Come: Deliverance II** · Original on the **left**, HexEn on the **right**. Each comparison uses one captured 2880 × 1800 frame and a single pass at the 640 setting. Open an image for the full-resolution PNG.
+**Kingdom Come: Deliverance II** · Pick a scene and drag the gold divider to compare the same pixels. The original is on the **left** and HexEn is on the **right**. Each pair uses one 2880 × 1800 frame and a single pass at the 640 setting.
 
-**A toast in the doorway** · The gold line divides one frame. Follow the dappled light across the plaster and the folds in the shirts. Each half shows a different part of the scene. For a comparison of the very same pixels, try the two pairs below.
+**[Doorway](https://wildbiftek.github.io/HexEn/#doorway) · [Inn courtyard](https://wildbiftek.github.io/HexEn/#courtyard) · [Hans Capon](https://wildbiftek.github.io/HexEn/#hans-capon)**
 
-[![Two villagers drinking by a doorway, with original lighting on the left and HexEn on the right](docs/images/kcd2-doorway.png)](https://raw.githubusercontent.com/Wildbiftek/HexEn/main/docs/images/kcd2-doorway.png)
+[![Open the interactive doorway comparison. Two villagers drinking in patchy sunlight, original on the left and HexEn on the right.](docs/images/kcd2-doorway.png)](https://wildbiftek.github.io/HexEn/#doorway)
 
-<details>
-<summary><strong>Two full side-by-side comparisons</strong> · 5760 × 1800 each</summary>
+**A toast in the doorway** · Click the image to open the slider. Watch the light on the plaster and the folds in the white shirt. Try **Original** and **HexEn** for full-frame views, or use the arrow keys to move the divider.
 
-**Inn courtyard** · Compare the ground beneath the roof with the sunlit field beyond the fence. Across the frame, pixels in the darkest range (original luma below 60 out of 255) average about 33 before and 36 after. Bright pixels above 210 average 228 before and 215 after.
-
-[![The same inn courtyard shown twice, original left and enhanced right](docs/images/kcd2-courtyard.png)](https://raw.githubusercontent.com/Wildbiftek/HexEn/main/docs/images/kcd2-courtyard.png)
-
-**Hans Capon** · Look along the shaded cheek, the edge of the sleeve and the grain of the table. Zoom in on the boundary between hair and grass to judge how well the lighting follows a fine edge.
-
-[![Hans Capon seated in patchy sunlight, original left and enhanced right](docs/images/kcd2-hans-capon.png)](https://raw.githubusercontent.com/Wildbiftek/HexEn/main/docs/images/kcd2-hans-capon.png)
-
-</details>
-
-Game imagery from [Kingdom Come: Deliverance II](https://store.steampowered.com/app/1771300/Kingdom_Come_Deliverance_II/), developed by Warhorse Studios and published by Deep Silver. These three images illustrate HexEn's image processing. The game artwork belongs to its respective rights holders and is excluded from HexEn's MIT license and portable ZIP.
+Game imagery from [Kingdom Come: Deliverance II](https://store.steampowered.com/app/1771300/Kingdom_Come_Deliverance_II/), developed by Warhorse Studios and published by Deep Silver. The game artwork belongs to its respective rights holders and is excluded from HexEn's MIT license and portable ZIP.
 <!-- /online-comparisons -->
 
 Still frames show changes to lighting and detail. For motion, FPS, frame times and power, [run a matched game test](docs/NPU_DEADLINES.md#matched-qnn-sessions). No live game performance or battery-life claim is based on these shots.
