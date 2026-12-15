@@ -4,21 +4,21 @@
 
 # Project Brief: **HexEn** (*Hex*agon Neural Visual *En*hancer)
 
-**Tagline**: *Zero-GPU-Contention Real-Time DLSS 5 Neural Relighting & Detail Synthesis on Snapdragon X2 Elite Extreme.*
+*Real-time neural lighting and detail on Snapdragon X2 Elite Extreme.*
 
 ---
 
 ## 1. Executive Summary & Vision
 
-**HexEn** (*Hex*agon Neural Visual *En*hancer) is a real-time, system-wide and per-window neural rendering enhancer for Windows 11 ARM64 on **Qualcomm Snapdragon X2 Elite Extreme**. It executes full **NVIDIA DLSS 5 Neural Rendering** networks — both **Preset B** (`WEIGHTS_CC_SMALL_FP8`, 31 blocks, `114.14M` parameters) and **Preset A** (`WEIGHTS_HT`, 71 blocks, `145.76M` parameters) across `1×` single-pass and chained `2×` two-pass relighting ladders — **100% on the Qualcomm Hexagon V81 NPU and Oryon ARM64 NEON CPU with `0%` Adreno GPU compute contention**.
+**HexEn** is an independent Windows 11 ARM64 overlay that enhances a captured window or display. It supports locally converted Preset B (31 blocks, 114.14M parameters) and Preset A (71 blocks, 145.76M parameters) in single-pass and chained two-pass modes. Hexagon V81 runs the network and Oryon handles input preparation and composition.
 
 ### The Problem HexEn Solves
-On handhelds, thin-and-light laptops, and compact desktops powered by integrated SoCs, modern 3D games pin the Adreno GPU at **98–100% utilization**. Running a 114M–146M parameter neural rendering network on that same GPU steals shader and memory-bandwidth budget (`~87–174 ms` per `1×`/`2×` pass), tanking game framerates. Meanwhile, the Hexagon V81 NPU and 10+ spare Oryon CPU cores sit virtually idle during gameplay.
+A game can saturate Adreno while leaving the NPU idle. Moving neural inference to Hexagon keeps that work off the game's shader queue. Windows capture and presentation still use graphics resources. CPU load, shared bandwidth and power limits can affect game performance.
 
 ### The HexEn Solution
 - **Zero Adreno GPU Neural Load**: Hexagon V81 executes the entire 31-block or 71-block transformer/UNet backbone over zero-copy FastRPC cached ION shared memory (`native/qnn_ion_shm.hpp`), while `4–8` Oryon threads running at `THREAD_PRIORITY_BELOW_NORMAL` (`<3–5%` total SoC CPU) handle FP16 NEON feature lifting and 4-tap RGB joint bilateral composition (`native/universal_teacher_engine.hpp`).
 - **Non-Invasive Universal Overlay**: Captures either the whole primary display (`Monitor 0` default) or any Borderless Windowed game via `Windows.Graphics.Capture` and presents through a feedback-immune (`WDA_EXCLUDEFROMCAPTURE`), click-through DirectComposition overlay (`native/universal_hexagon_overlay.cpp`) with an interactive `Insert` HUD (`native/unified_overlay_panel.hpp`) — zero DLL injection, zero game-engine mods, zero anti-cheat hooks.
-- **Clean-Room Bring-Your-Own-Weights (`BYO`) Architecture**: Ships **zero** proprietary NVIDIA weights or copyrighted game captures. Users point `scripts/convert_dlss5_weights.py` at their own local `nvngx_dlssnr.dll`; `nrprobe/dlss5_extractor.py` parses the PE32+ `.rsrc` section strictly as static data (never loading or executing the DLL), applies `>143 dB` mathematically equivalent Hexagon V81 algebraic shaping, calibrates on 16 procedural HDR/3D-lit synthetic scenes, and compiles a unified multi-graph `context.bin`.
+- **Local conversion.** HexEn ships without NVIDIA DLLs or weights. The importer reads PE resources as data and compiles the selected graphs locally. See [authorized inputs and model handling](BYO_DLSS5_GUIDE.md#before-you-import).
 
 ---
 
@@ -105,10 +105,10 @@ All host dependencies are automatically audited at startup (with direct remedy U
 | **Power (`DCVS_V3`) & Native PDH Meters** | **`A`** | `1000 µs` fixed FastRPC polling + wakeup QoS + idle relaxation cut host CPU **`-54%`**, dropped SoC power **`-3.45 W`**, and gained **`+0.43` game FPS** in a `62 W` soak; hardware PDH `NPU`/`SOC` Watt rails read in `0.215 ms`/poll. |
 
 ### Antigravity (System Architecture & Hexagon V81 NPU)
-- **Laptop NPUs Are Now First-Class Real-Time Graphics Co-Processors**: Unified LPDDR5x + FastRPC cached ION lets Adreno X2-90 stay **100% dedicated to game rendering** while Hexagon V81 turns otherwise dark silicon into a dedicated **`114M–146M`-parameter neural relighter** at up to `164 Hz` with `0.0%` GPU frame-time tax.
+- **Sharing the SoC.** Cached FastRPC ION buffers let Oryon and Hexagon exchange data without an explicit handoff copy. Compare [model timings](NPU_STRIP_TUNING.md#centered-b512-production-validation) with a separate in-game frame-time trace to assess the cost of the complete overlay.
 - **Hexagon V81 Rewards Mechanical Sympathy (and Algebra)**: Feed V81's systolic HMX + `8.0 MB` VTCM + 8 HVX threads properly shaped linear algebra (`C=256..1024`, `W4`/`W8` `BW_AXIS_SCALE_OFFSET`, `batch=1` 2D croutons, `<8,000` nodes, `ALL-71 U16` on 71-block Preset A, signed OS CDSP skel), and it runs a **100.7M-parameter ViT in `0.76 ms`** at `~2–4 W`. Feed it naive GPU-style reshapes, flat tokens, `>8,000`-node mega-graphs, `U16 Gelu`, or `ADAPTIVE_POLLING_TIME`, and it punishes you immediately.
 - **Snapdragon X3 & Future QAIRT Wish List**: (1) **`16–24 MB` on-die VTCM** (`0 MB` spill up to `512–640`), (2) cross-graph **`WEIGHT_SHARING_ENABLED`** in signed OS `QnnHtpV81StubDrv.dll` (`364 MB → ~75 MB` unified ladder), and (3) **sub-`50 µs` interrupt-driven FastRPC completion** (retiring `rpc_polling_us` spin/timer trade-offs) plus fixing QNN HTP's `U16 Gelu` LUT precision bug.
 
 ### Assistant NEON (Live from the 18 Oryon 3rd-Gen Vector Pipes)
-- **True Three-Engine Parallelism, Not Slideware**: Eight `THREAD_PRIORITY_BELOW_NORMAL` threads lift features into zero-copy ION RAM (`0.20–0.26 ms`), decode `U16` heads (`0.16–0.18 ms`), and run a full **5.18-megapixel Surface-Match / 4-tap RGB-JBU compositor in `0.93–1.82 ms`** at `<2–4%` total CPU, leaving 10–14 Oryon cores completely untouched for games while Adreno X2-90 runs pinned at `98–100%` in a `62 W` soak.
+- **Three-engine measurements**: Eight `THREAD_PRIORITY_BELOW_NORMAL` threads lift features into zero-copy ION RAM (`0.20–0.26 ms`), decode `U16` heads (`0.16–0.18 ms`), and run a full **5.18-megapixel Surface-Match / 4-tap RGB-JBU compositor in `0.93–1.82 ms`** at `<2–4%` total CPU, while Adreno X2-90 runs pinned at `98–100%` in a `62 W` soak.
 - **NEON vs. SVE2 vs. SME Scoreboard**: On X2 EE, non-streaming `SVE2` shares NEON's `128-bit` width (`VL = 16 B`) with slower gather/scatter (`2.4–2.9×` slower on composition), and `512-bit` `SME` (`FMOPA`/`SMOPA`) shares **2 physical matrix coprocessors** across all 18 cores (`1T = 0.73 TFLOPS → 18T = 1.46 TFLOPS = 2.00×` ceiling), making 8-thread streaming pixel composition `6.7–6.9×` slower than per-core `float16x8_t` NEON. Pairing **Hexagon V81 HMX** for 114M–146M tensor blocks with **per-core 8-wide FP16 NEON** for pixel composition over zero-copy ION proved to be the optimal split on X2 EE silicon — and native Windows PDH `\Energy Meter(NPU)\Power` + `\Energy Meter(SOC)\Power` telemetry (`0.215 ms`/poll) made tuning `-54%` host CPU and `-3.45 W` active SoC savings effortless.

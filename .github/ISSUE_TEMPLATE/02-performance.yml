@@ -1,0 +1,72 @@
+name: Performance or power report
+description: Compare frame pacing, latency or energy on a specific device.
+title: "[Performance] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This is a public report.** For suspected vulnerabilities, follow the [security policy](https://github.com/Wildbiftek/HexEn/security/policy).
+        Leave out DLLs, weights, compiled models, game captures, personal paths and full logs.
+  - type: dropdown
+    id: measurement
+    attributes:
+      label: Where did you measure?
+      options:
+        - Live game
+        - Headless replay
+        - Model benchmark
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: HexEn release or commit
+      placeholder: "Portable r4 or a short commit hash"
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Snapdragon model and Windows build
+      description: Include the processor SKU if known. Omit serial numbers and device names.
+      placeholder: "X2 Elite Extreme, Windows 11 ARM64 build …"
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: NPU driver, Adreno driver and QAIRT SDK versions
+      description: Copy only version numbers from Check-System.cmd. Use unknown for missing values.
+  - type: input
+    id: workload
+    attributes:
+      label: Game or test scene, graphics API and display mode
+      placeholder: "Skyrim SE, DX11, borderless, 2880 × 1800 at 60 Hz"
+  - type: input
+    id: settings
+    attributes:
+      label: Preset, grid, timing mode and capture route
+      description: Mention local motion and reprojection if enabled.
+      placeholder: "B, 1×384, Sync, Auto capture"
+  - type: textarea
+    id: comparison
+    attributes:
+      label: Test setup and results
+      description: |
+        What changed between runs? Include steps, source rate, AC or battery, and the number of runs.
+        Give units and identify the timer or counter. Report median and p95 if available.
+        For energy per fresh correction, identify the rail and any missing readings.
+      placeholder: |
+        Baseline and candidate
+        Measurement and units
+        Repeatability and any visible differences
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Before posting
+      options:
+        - label: I removed personal information, proprietary files and game captures.
+          required: true

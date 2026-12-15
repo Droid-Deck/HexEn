@@ -22,7 +22,7 @@ Flip through the benchmark pages. CPU gets a lap time. GPU gets a lap time. Anyb
 
 On the Snapdragon X2 Elite Extreme, there's a Hexagon NPU rated at [**80 TOPS** of INT8 compute](https://www.qualcomm.com/content/dam/qcomm-martech/dm-assets/documents/Snapdragon-X2-Elite-Product-Brief.pdf#page=3) sitting right there. A game can have Adreno flat out while all that neural horsepower sits in the pits, listening to the race on the radio.
 
-**Now fire up all three.** In **Async**, Adreno can draw the next frame while Hexagon runs the neural pass on a captured frame and Oryon's CPU cores blend the latest finished result into a click-through overlay. Behold the glory of one SoC firing on all pistons! The game gets the GPU shaders. The neural network never has to queue up for them.
+**Now fire up all three.** In **Async**, Adreno can draw the next frame while Hexagon runs the neural pass on a captured frame and Oryon's CPU cores blend the latest finished result into a click-through overlay. Behold the glory of one SoC firing on all pistons! HexEn leaves the neural work off Adreno's shaders. Capture, presentation and shared memory still count against your lap time.
 
 <p align="center">
   <a href="docs/images/hexen_grand_prix.svg"><img src="docs/images/hexen_grand_prix.svg" alt="HexEn Grand Prix demo disk 01. An ASCII racer heads into a neon sunset. One player, three engines. Press Insert." width="840" /></a>
@@ -31,7 +31,7 @@ On the Snapdragon X2 Elite Extreme, there's a Hexagon NPU rated at [**80 TOPS** 
 One small detail. Tuning a laptop for peak TOPS alone is like building an **F1 car without brakes**. Spectacular down the straight. Terrible at the first hairpin. So we gave Hexagon a [brake pedal](#pit-stop--who-ordered-the-brakes).
 
 > [!IMPORTANT]
-> **Bring your own weights.** HexEn ships without NVIDIA model files. Select your own `nvngx_dlssnr.dll` or a ZIP containing it during setup. HexEn reads the file locally as data and builds models for your PC.
+> **Bring your own weights.** HexEn is an independent project. It ships without NVIDIA DLLs or weights. Only import a copy of `nvngx_dlssnr.dll` that you're authorized to obtain, convert and use. HexEn reads it locally as data and builds models for your PC. [What the MIT license covers](docs/BYO_DLSS5_GUIDE.md#before-you-import).
 
 ## Stage 1 · Start your engines
 
@@ -143,7 +143,11 @@ HexEn uses your local DLSS 5 neural rendering weights in an independent image-sp
 - [Attention modes and visual comparisons](docs/ATTENTION_MODES.md) and [temporal behavior](docs/ATTENTION_AND_TEMPORAL.md)
 - [Build and publishing guide](BUILD_AND_PUBLISHING.md), [change log](docs/CHANGELOG.md) and [research notes](docs/research/README.md)
 
-For a bug report, include your device, driver and SDK versions, preset, grid and steps to reproduce. Review logs for personal paths first. **Keep DLLs, weights, compiled contexts and game captures out of issues and pull requests.**
+## Join the pit crew
+
+Found a corner where HexEn spins out? [File a bug or suggest a feature](https://github.com/Wildbiftek/HexEn/issues/new/choose). For a faster lap, [bring your timing runs](CONTRIBUTING.md). For a possible security flaw, [report it privately](SECURITY.md).
+
+**Keep DLLs, weights, compiled contexts, game captures and unredacted logs out of issues and pull requests.**
 
 ## License and credits
 

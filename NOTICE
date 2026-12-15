@@ -1,21 +1,29 @@
 The numerical reference, packed-weight layouts and geometry in HexEn (Hexagon Neural Visual Enhancer)
 are transcribed/adapted from OpenDLSS-NR by maan, MIT licensed, pinned at
 9d08f4184bbcb9d858e2fb7a7834ec0837a9d2f1.
-Source requested by the user: https://github.com/frieddeli/opendlss-nr
+Upstream source: https://github.com/frieddeli/opendlss-nr
 The original MIT notice is included in LICENSE.
 
-The reconstructed network architecture is NVIDIA's DLSS Neural Rendering
-310.8.0 (Preset A / WEIGHTS_HT) and 310.9.16.0+ (Preset A & Preset B / WEIGHTS_CC_SMALL_FP8).
-No NVIDIA DLL or model weights are committed or redistributed. Local bundles
-are extracted from the user's own local nvngx_dlssnr.dll via static data-only PE parsing.
-DLSS is an NVIDIA trademark. No affiliation implied.
+HexEn independently implements an image-space pipeline for locally supplied
+DLSS Neural Rendering weights. The importer reads nvngx_dlssnr.dll as data.
+HexEn distributes no NVIDIA DLLs, weights or compiled model bundles.
+
+The MIT license in LICENSE covers HexEn's code and documentation. It grants
+no rights to NVIDIA software, model weights or Qualcomm SDK components.
+Obtain, convert and use third-party materials only as authorized under
+the terms that apply to them. Local conversion does not grant permission
+to redistribute the source files or derived model bundles.
+
+NVIDIA and DLSS are trademarks of NVIDIA Corporation. HexEn is independent
+and is not sponsored or endorsed by NVIDIA, Qualcomm or Microsoft.
 
 Native JSON parsing uses nlohmann/json (single-header native/third_party/json.hpp),
 MIT licensed (Copyright (c) 2013-2025 Niels Lohmann); the full license text is
 retained in licenses/nlohmann-json-MIT.txt.
 
-QNN runtime binaries are installed separately through onnxruntime-qnn under
-their respective package licenses; they are not committed to this repository.
+The native converter and overlay use Qualcomm QNN. Install the Qualcomm AI
+Runtime SDK (QAIRT) and device drivers separately under their own terms.
+The optional onnxruntime-qnn package supports separate research tools.
 
 Static extraction and independent packing validation use pinned, unmodified
 MIT-licensed tools from SamG-Coder/OpenDLSS-NR-WebCuda (copyright 2026 SamG-Coder)
@@ -41,5 +49,4 @@ inside portable builds.
 
 The contention probe uses the installed rendercanvas 2.7.2 textured cube example,
 BSD-2-Clause licensed. The original license and copyright notice are retained in
-licenses/rendercanvas-BSD-2-Clause.txt. QAIRT SDK files are local-only
-under tooling/sdk/ and remain subject to their supplied Qualcomm license.
+licenses/rendercanvas-BSD-2-Clause.txt.

@@ -96,7 +96,7 @@ Gitignored local-only folders created on a user/developer machine (never committ
 4. **Native ARM64 C++17 Compiler (`llvm-mingw`)**:
    - Download `llvm-mingw-*-ucrt-aarch64.zip` (Clang 19+ recommended) from [mstorsjo/llvm-mingw Releases](https://github.com/mstorsjo/llvm-mingw/releases).
    - Either add its `bin\` directory (`aarch64-w64-mingw32-clang++.exe`) to `PATH`, set `HEXEN_CXX`, or extract it under `tooling\native_toolchain\`.
-5. **Python 3.12+** (`3.11+` minimum):
+5. **Python 3.11 or newer** (3.12+ recommended)
    ```powershell
    python -m venv .venv
    .\.venv\Scripts\python.exe -m pip install -r requirements.txt
@@ -134,11 +134,9 @@ Every outdated or missing driver, SDK, compiler, or Python package prints a dire
 
 ## 3. User Onboarding: Bring Your Own DLSS 5 Weights (Zero Bundled NVIDIA Assets)
 
-HexEn ships **no** NVIDIA weights, DLLs, compiled `context.bin` files, or copyrighted game screenshots. Users supply their own local `nvngx_dlssnr.dll` (note: `310.9.16.0+` contains **both** Preset B and Preset A inside one file; `310.8.0` contains Preset A).
+HexEn ships without NVIDIA DLLs, model weights, compiled contexts or game captures. Follow the [weight import terms](docs/BYO_DLSS5_GUIDE.md#before-you-import) and keep source files and converted bundles private. The [third-party notices](NOTICE) identify separate dependencies.
 
-- **Safety Guarantee**: `nrprobe/dlss5_extractor.py` parses `nvngx_dlssnr.dll` strictly as **static PE32+ resource data** (`WEIGHTS_CC_SMALL_FP8` / `WEIGHTS_HT`) — the DLL is never loaded or executed.
-- **Zero-Copyright Calibration**: SmoothQuant `D_k` and activation ranges calibrate cleanly using built-in procedural 3D-lit / HDR / fractal synthetic frames (optionally augmented with user screenshots via `--calib-dir`).
-- **Portable Bundles**: Compiled bundles under `models\<name>\` store relative graph paths (`graphs/g_*`) and dynamically resolve `QnnHtp.dll` via `QAIRT_SDK_ROOT` / `tooling/sdk/qairt` / `C:\Qualcomm\AIStack\QAIRT` at runtime.
+The importer reads the PE32+ resources as data without executing the supplied DLL. It detects which presets are present. Calibration uses procedural images by default. For `--calib-dir`, supply only local images you have permission to use. The resulting bundle stores relative graph paths and resolves the installed QAIRT runtime at launch.
 
 ### Option 1 — 1-Click Interactive Onboarding (`HexEn.ps1` / Windows File Picker)
 ```powershell
@@ -171,8 +169,8 @@ All bundles under `models\*` automatically appear as clickable **Model Family** 
 
 Everything discovered across hundreds of live Snapdragon X2 Elite Extreme silicon experiments is documented in full in [`docs/HEXAGON_V81_X2EE_DLSS5_SOTA.md`](docs/HEXAGON_V81_X2EE_DLSS5_SOTA.md), [`docs/HEXEN_PROJECT_BRIEF.md`](docs/HEXEN_PROJECT_BRIEF.md), [`docs/OPTISCALER_NR_RESOLUTION.md`](docs/OPTISCALER_NR_RESOLUTION.md), and the 28 chronological studies indexed in [`docs/research/README.md`](docs/research/README.md). Highlights:
 
-1. **Zero-GPU-Contention Architecture Is Mandatory for Live Gaming**:
-   When games saturate Adreno X2-90 at 98–100%, GPU neural shaders starve game render queues (`docs/research/NATIVE_DENSE.md`). Moving 100% of neural inference onto Hexagon V81 via zero-copy FastRPC ION (`libcdsprpc.dll` heap 25) leaves Adreno GPU neural compute at **0%**.
+1. **Keep neural inference off Adreno.**
+   The overlay runs the model on Hexagon V81 and uses Oryon for composition. Shared memory, desktop capture and presentation can affect frame timing. Compare live game frame times against bypass before claiming a performance impact.
 2. **Depth vs. Activation Bitwidth Law (Preset B vs. Preset A)**:
    - **31-block Preset B (`114.14M`)** thrives in mixed `U8 + U8-skip` (`b03..b30` + `b00` FFN/Attn in `U8`, only early `b01..b02` outlier FFNs + `b00` skip wire in `U16`) — **`6.11 ms` (`163.6 Hz`, `0.00 MB` spill)** at `320×192` and **`8.31 ms` (`120.3 Hz`)** at `384×224` (`40.4–43.6 dB` unseen-scene PSNR).
    - **71-block Preset A (`145.76M`, 142 residual stages + 10 high-beta `C=32` 1-head softmaxes)** suffers a quantization staircase in `U8` (`±1 LSB` dither `p99 = 8.53/255`). Promoting **all 71 blocks to `U16` (`W8A16` + `W4A16-MSE` ViT, `10%` margin)** eliminates flicker (`p99 = 0.31–0.52/255` — **`16.4×` cleaner**, `4.4×` cleaner than Preset B!) at `19.80 ms` (`50.5 Hz`) `320×192` and `27.25 ms` (`36.7 Hz`) `384×224`.
@@ -233,19 +231,9 @@ git ls-files --others --exclude-standard | Where-Object { $_ -notmatch '^docs[\\
 ```
 The final command **must return zero lines** (empty output).
 
-### 5.3 Publishing Checklist (Run Only When Ready to Go Public)
-1. Confirm `LICENSE` and `NOTICE` copyright lines reflect your intended public attribution.
-2. Confirm no proprietary files or personal paths appear in `git status --short --untracked-files=all`.
-3. Create the initial clean commit on `main`:
-   ```powershell
-   git add .
-   git status --short
-   git commit -m "Initial public release of HexEn (Hexagon Neural Visual Enhancer) for Snapdragon X2 / Hexagon V81"
-   ```
-4. Create a public GitHub repository (via GitHub Web UI or `gh repo create HexEn --public --source=. --remote=origin`) and push:
-   ```powershell
-   git push -u origin main
-   ```
-   - *(Optional)* Upload [`docs/images/hexen_social_preview.png`](docs/images/hexen_social_preview.png) (`1280×640`) under GitHub **Settings → General → Social preview** so link previews display the HexEn banner cleanly.
-5. *(Optional)* Tag `v1.0.0` (`git tag -a v1.0.0 -m "HexEn v1.0.0" ; git push origin v1.0.0`).
-   - **Never** attach compiled `context.bin`, `weights_g_*.bin`, `cpu_front_back_weights.bin`, or `nvngx_dlssnr.dll` to any GitHub Release — those contain or derive from NVIDIA's proprietary DLSS 5 weights. Users generate their own `models\*` bundles locally in one step via `.\HexEn.ps1` / `scripts.onboard_dlss5`.
+### 5.3 Publishing checklist
+
+1. Check [LICENSE](LICENSE), [NOTICE](NOTICE) and the [contribution guide](CONTRIBUTING.md). Review the staged diff and run the checks above. Confirm the commit email is suitable for public use.
+2. Before changing [repository visibility](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/managing-repository-settings/setting-repository-visibility), review every branch, tag, published asset, issue, workflow log and artifact for private data. Check older downloads separately from the source tree.
+3. On the default branch, check the issue chooser, pull request template and [security policy](SECURITY.md). After publication, [enable private vulnerability reporting](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/configure-vulnerability-reporting/configure-for-a-repository) and confirm that **Report a vulnerability** appears. Review branch protections and [set the social preview](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/customizing-your-repositorys-social-media-preview).
+4. For each release, use a new tag at the tested commit. Build into a fresh folder, extract the ZIP separately and test first launch without models. Verify that `models/` contains only `README.md`. Attach only the audited ARM64 ZIP and matching SHA-256 file. Confirm the uploaded digest and tag before publishing.

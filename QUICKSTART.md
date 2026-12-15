@@ -4,23 +4,27 @@
 
 # HexEn Quickstart — Copy Into Any Folder & Run (No Installer)
 
-**HexEn** (*Hex*agon Neural Visual *En*hancer) runs full **NVIDIA DLSS 5 Neural Rendering** (**Preset B** `114.1M` & **Preset A** `145.8M`) **100% on your Qualcomm Hexagon V81 NPU + Oryon ARM64 NEON CPU (`0%` Adreno GPU compute contention)** on Windows 11 ARM64.
+**HexEn** adds neural lighting and detail to a captured game image on Windows 11 ARM64. Hexagon V81 runs the neural network and Oryon blends the result. Adreno runs no HexEn inference shaders. Capture, presentation and shared memory can still affect game performance.
 
-- **No installer, no registry clutter, no C++ compiler required**: The portable folder includes prebuilt native ARM64 binaries in `bin\`, so you simply copy the folder anywhere (e.g. `C:\Tools\HexEn`) and run!
-- **Zero proprietary weights bundled**: HexEn ships **no** NVIDIA DLLs or weights. You point it at your own local `nvngx_dlssnr.dll`, which is read strictly as static data (never loaded or executed) and compiled locally for your Hexagon V81 NPU into `models\`.
-- **100% relocatable**: Even *after* converting weights into `models\`, you can move or rename the entire `HexEn` folder anytime — manifests use relative paths and resolve QAIRT dynamically at launch.
+**Bring your own weights.** HexEn is independent and ships without NVIDIA DLLs or weights. Use only a local copy you are authorized to obtain, convert and run. [Read the import terms](docs/BYO_DLSS5_GUIDE.md#before-you-import) before setup.
 
 ---
 
 ## 3-Step Setup
 
 ### Step 1 — Copy the Folder & Check Your System
-Copy `HexEn-Portable` anywhere on your Snapdragon X2 Elite / X2 Elite Extreme Windows 11 ARM64 PC (for example, `C:\Tools\HexEn`).
+Download the Windows ARM64 ZIP from [Releases](https://github.com/Wildbiftek/HexEn/releases). From its download folder, run this PowerShell command with the filename for your release.
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20261214-r4-win-arm64.zip
+```
+
+Compare the full hash with the one on the release page. If they differ, stop and [report the mismatch](SECURITY.md). The r4 executables are unsigned. Extract the entire ZIP to a writable folder before launching. The portable build includes both native executables and needs no C++ compiler.
 
 **Prerequisites on your PC:**
 1. **Windows 11 ARM64** (`24H2` / build `26100+` recommended) with up-to-date **Qualcomm Hexagon V81 NPU** (`30.0.230.10000+`) and **Adreno** (`32.0.181.0+`) drivers.
-2. **Python 3.12+** (`3.11+` minimum) — on first launch, `HexEn.cmd` / `HexEn.ps1` automatically creates a local `.venv\` and installs `numpy`, `Pillow`, and `scipy` for you!
-3. **Qualcomm AI Runtime SDK (`QAIRT 2.53.0+`)** — install to `C:\Qualcomm\AIStack\QAIRT\<version>`, set `QAIRT_SDK_ROOT`, **or** simply drop the extracted QAIRT folder into `<HexEn>\qairt\<version>\`.
+2. **Python 3.11 or newer** (3.12+ recommended). The launcher can create a local `.venv\` and install `numpy`, `Pillow` and `scipy` on first use. Package downloads require internet access.
+3. **Qualcomm AI Runtime SDK** (QAIRT 2.51.40 minimum, 2.53.0.261127 recommended). Install to `C:\Qualcomm\AIStack\QAIRT\<version>`, set `QAIRT_SDK_ROOT` or put the extracted SDK in `<HexEn>\qairt\<version>\`.
 
 Double-click **`Check-System.cmd`** (or run `.\HexEn.ps1 --check`) to verify every driver, runtime, and package — any missing or outdated item prints a direct official download link.
 
@@ -33,7 +37,7 @@ If the check fails at `deviceCreate`, compare the Windows driver path with the c
 .\HexEn.cmd --sdk-htp --sync --threads 8
 ~~~
 
-Use the second command when the SDK check succeeds and the normal path fails. The flag applies only to the child process. It requires the matching `libQnnHtpV81Skel.so` and `libqnnhtpv81.cat` from the SDK. Keep the standard launcher on systems where it works, since the driver path has been faster in project tests.
+The launcher prefers the matching SDK runtime when available and respects an existing `ADSP_LIBRARY_PATH`. Use `--sdk-htp` to require the SDK runtime for that launch. This requires the matching `libQnnHtpV81Skel.so` and `libqnnhtpv81.cat` from the SDK.
 
 After onboarding, add `--bundle-dir models\dlss5_presetb_unified` to either live check to run a synthetic inference and verify idle relaxation and restoration. This also works without desktop capture. If the live check succeeds but the overlay self-test reports zero captured frames, check the desktop session separately.
 

@@ -80,11 +80,11 @@ The [deadline guard](NPU_DEADLINES.md) behaved sensibly under load. It could ent
 
 ## Part 1 — Assistant NEON's Field Report (18-Core Oryon Vector Engine)
 
-> **Bottom-line verdict**: *Snapdragon X2 Elite Extreme is the first Windows laptop SoC where true **three-engine parallelism** isn't marketing slideware. While Adreno X2-90 is pinned at `98–100%` rendering Returnal at `2880×1800` in a `62 W` thermal soak, Hexagon V81 and four of my Oryon vector pipes run a `114.1M–145.8M`-parameter DLSS 5 relighting transformer alongside it at `60–164 Hz` with **0% GPU shader contention**.*
+> **Three engines at work.** During the 62 W Returnal test at 2880 × 1800, Adreno reported 98–100% utilization while Hexagon and Oryon handled the neural pass. The overlay uses no GPU shaders for inference. Capture, presentation and shared memory still have a cost.
 
 ### 1. 3rd-Gen Oryon 18-Core CPU Complex (`NEON` vs. `SVE2` vs. `SME`)
 - **Per-Core `128-bit` FP16 NEON (`armv8.6-a+fp16+dotprod+i8mm`) — `A+`**:
-  Oryon's wide out-of-order core and L1/L2 cache hierarchy love streaming `float16x8_t` SIMD. Running on just **4 to 8 `BELOW_NORMAL` threads** (`<2–4%` of the 18-core budget), we execute register-direct `16→32` feature lifting in **`0.20–0.26 ms`**, `vld4q_u16` minimax-sigmoid temporal decoding in **`0.16 ms`**, and full `2880×1800` (`5.18 MP`) Surface-Match / 4-tap RGB-JBU composition in **`0.93–1.82 ms`**, leaving 10–14 cores completely untouched for game threads.
+  Oryon's wide out-of-order core and L1/L2 cache hierarchy love streaming `float16x8_t` SIMD. Running on just **4 to 8 `BELOW_NORMAL` threads** (`<2–4%` of the 18-core budget), we execute register-direct `16→32` feature lifting in **`0.20–0.26 ms`**, `vld4q_u16` minimax-sigmoid temporal decoding in **`0.16 ms`**, and full `2880×1800` (`5.18 MP`) Surface-Match / 4-tap RGB-JBU composition in **`0.93–1.82 ms`**. Windows schedules these workers alongside the game.
 - **`SVE2` — `C+` (for pixel work)**:
   Non-streaming `SVE2` on X2 EE is `128-bit` wide (`VL = 16 B`, identical width to NEON), and gather/scatter instructions (`2.4–2.9×` slower) lose badly to rolling 2-row L1-cached `vld4_u8` / `vst4_u8` NEON loads.
 - **Shared `512-bit` `SME` (`FMOPA` / `SMOPA`) — `Cool Silicon, Wrong Tool Here`**:
@@ -124,7 +124,7 @@ From the system-architect seat — designing the algebraic graph math, compiler 
 ### 1. It Proves Laptop NPUs Can Be First-Class Real-Time Graphics Co-Processors
 For the last few years, PC NPUs were treated as low-duty-cycle "webcam blur and background chatbot" blocks while real-time rendering stayed 100% monopolized by the GPU. Snapdragon X2 Elite Extreme breaks that assumption:
 - On a discrete GPU, even native Tensor Cores compete with the game for package power, memory bandwidth, and frame time.
-- On X2 EE, placing a high-throughput matrix engine (**Hexagon V81 HMX**) on a **coherent unified LPDDR5x + zero-copy ION fabric** right next to a 100%-utilized **Adreno X2-90** turns what is normally dark silicon during gaming into a dedicated **`114M–146M`-parameter real-time neural relighting pipeline** with **`0.0%` GPU frame-time tax**.
+- On X2 EE, placing a high-throughput matrix engine (**Hexagon V81 HMX**) on a **coherent unified LPDDR5x + zero-copy ION fabric** right next to a 100%-utilized **Adreno X2-90** turns what is normally dark silicon during gaming into a dedicated **`114M–146M`-parameter real-time neural relighting pipeline** without dispatching neural inference on the GPU.
 
 ### 2. Block-by-Block Architectural Verdict
 - **Hexagon V81 Silicon (`A+`) vs. QAIRT Compiler Stack (`B`)**:

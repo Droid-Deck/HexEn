@@ -239,7 +239,7 @@ Built with V3.6 + `QAIRT 2.53.0.261127` (`364.1 MB` 5-graph `context.bin`, `1.21
 | **`2x_384_512`** *(Sharp 2×)* | `384→512` | **`22.92 / 23.07 ms`** | **`43.6 Hz`** | `13.75 MB` | `24.75–25.49 ms` (`39–40 FPS`) | `-6.69 ms` vs single-graph 2× (`delta=4.75`) |
 | **`2x_512`** *(Full 512 2×)* | `512→512` | **`28.90 / 29.06 ms`** | **`34.6 Hz`** | `13.75 MB` | `31.14–31.62 ms` (`32 FPS`) | Both passes `512×288` (`delta=4.81`) |
 | **`2x_384_640`** *(Native 640 2×)* | `384→640` | **`30.67 / 30.86 ms`** | **`32.6 Hz`** | `15.63 MB` | `33.14–34.00 ms` (`30 FPS`) | `-13.10 ms` vs single-graph 2× (`delta=3.27`) |
-| **`2x_512_640`** *(Ultra 640 2×)* | `512→640` | **`36.93 / 37.18 ms`** | **`27.1 Hz`** | `15.63 MB` | `39.39–40.56 ms` (`25 FPS`) | `4.7×` faster than GPU 2× (`174 ms`, 0% GPU) |
+| **`2x_512_640`** *(Ultra 640 2×)* | `512→640` | **`36.93 / 37.18 ms`** | **`27.1 Hz`** | `15.63 MB` | `39.39–40.56 ms` (`25 FPS`) | `4.7×` faster than GPU 2× (`174 ms`), neural pass on Hexagon |
 
 **Full-Panel `2880×1800` `--sync` Lockstep (`1x_384`, 8 Oryon threads, driver-fenced `UpdateSubresource` + `h+2` swapchain)**:
 - **Fast Surface-Match FP16 NEON**: **`11.29 ms` (`88.6 FPS`)** (`pack=0.42`, `qnn=8.50`, `dec=0.21`, `comp=1.41`, `pres=0.70 ms`)

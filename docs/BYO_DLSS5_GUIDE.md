@@ -1,18 +1,24 @@
 # HexEn — Bring Your Own DLSS 5 Weights (Public User Guide)
 
-This repository does **not** ship proprietary NVIDIA weights or copyrighted game screenshots. You can convert your own local copy of NVIDIA's DLSS 5 Neural Rendering DLL (`nvngx_dlssnr.dll`) — supporting **both** **`preset-b`** (`WEIGHTS_CC_SMALL_FP8`, 31 blocks / `114.14M` params) and **`preset-a`** (`WEIGHTS_HT`, 71 blocks / `145.76M` params) — directly into a Hexagon V81-optimized unified `1× + 2×` ladder bundle.
+## Before you import
 
-> **Note on NVIDIA DLL versions**: `nvngx_dlssnr.dll` `310.9.16.0+` ships **both** `WEIGHTS_HT` (Preset A) and `WEIGHTS_CC_SMALL_FP8` (Preset B) inside the same DLL — you can convert either or both from one file and hot-swap between them live in-game inside the `Insert` control panel. Earlier `310.8.0` DLLs ship `WEIGHTS_HT` (Preset A) only and are auto-detected automatically.
+HexEn is an independent overlay. Its [MIT license](../LICENSE) covers HexEn's code and documentation. NVIDIA software and weights, Qualcomm SDK components and game content remain subject to their own terms. See the [third-party notices](../NOTICE).
+
+Use only files you are authorized to obtain, extract weights from, convert and run. If you're unsure, check the terms from the provider before importing. HexEn supplies no NVIDIA DLLs or weights. Local conversion gives you no additional redistribution rights.
+
+Keep the original file, calibration images, exported tensors and compiled bundles private. This includes `context.bin`, `weights_*.bin` and `cpu_front_back_weights.bin`. **Never attach these files to issues, pull requests or releases.** Use a trusted local source and a trusted QAIRT installation.
+
+The importer checks which resources the file contains. In the versions tested, `310.8.0` contained Preset A (`WEIGHTS_HT`, 71 blocks) and `310.9.16.0` contained both A and Preset B (`WEIGHTS_CC_SMALL_FP8`, 31 blocks). If both are present, choose either or both. After conversion you can switch installed models in the **Insert** panel.
 
 ## Prerequisites
 - **Hardware**: Snapdragon X2 Elite / X2 Elite Extreme (Hexagon V81 NPU, Windows 11 ARM64)
 - **Qualcomm QAIRT / QNN SDK** (`2.53.0.261127` recommended; `2.51.40+` supported) — set `QAIRT_SDK_ROOT` (or pass `--qnn-sdk`, or place under `tooling/sdk/qairt/<version>`)
-- **Python 3.12+** (`numpy`, `pillow`, `scipy`)
+- **Python 3.11 or newer** (3.12+ recommended) with `numpy`, `Pillow` and `scipy`
 - **Your own `nvngx_dlssnr.dll`** (or a `.zip` containing it, or an already-extracted `preset-a` / `preset-b` directory)
 
 > **Preflight Version Check**: Both `convert_dlss5_weights` and `run_universal_overlay` automatically audit your Windows 11 ARM64 build, Hexagon V81 NPU & Adreno drivers, FastRPC ION runtime, QAIRT SDK, ARM64 compiler, and Python packages at startup (warning with direct download links if anything is outdated). You can also run `python -m scripts.check_dependencies` anytime.
 
-> **Safety**: `nvngx_dlssnr.dll` is **never loaded or executed**. `nrprobe/dlss5_extractor.py` statically parses the PE32+ resource section as raw data and strictly validates every tensor against the expected `preset-a` (71 blocks / 153 tensors) or `preset-b` (31 blocks / 77 tensors) binary layout.
+> **How import works.** `nrprobe/dlss5_extractor.py` reads the DLL's PE32+ resource section as data without loading or executing the DLL. Its layout checks cannot authenticate a download. See [safe setup and private reporting](../SECURITY.md).
 
 ---
 
@@ -20,9 +26,8 @@ This repository does **not** ship proprietary NVIDIA weights or copyrighted game
 
 ### Fastest Way — Interactive Windows File Picker (`HexEn.ps1` / `onboard_dlss5`)
 ```powershell
-# Opens a native Windows file picker for nvngx_dlssnr.dll, detects Preset B & Preset A,
-# compiles into models\, and launches HexEn automatically:
-.\HexEn.ps1 --onboard
+# Open the file picker, detect the available presets and launch after conversion.
+.\HexEn.ps1 --onboard --launch
 
 # Or pass your DLL path directly and convert BOTH Preset B and Preset A in one command:
 python -m scripts.onboard_dlss5 --weights "C:\path\to\nvngx_dlssnr.dll" --preset both --launch

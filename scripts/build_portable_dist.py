@@ -45,6 +45,8 @@ ROOT_FILES: tuple[str, ...] = (
     "AGENTS.md",
     "README.md",
     "BUILD_AND_PUBLISHING.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
     "LICENSE",
     "NOTICE",
     "requirements.txt",

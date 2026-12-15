@@ -1,5 +1,10 @@
 # HexEn change log
 
+## Unreleased
+
+- Clarified the scope of the MIT license, authorized weight import and local model handling. Corrected the Python and QAIRT setup guidance and distinguished GPU shader use from end-to-end frame time.
+- Added a [security policy](../SECURITY.md), [contributor guide](../CONTRIBUTING.md) and GitHub forms for bugs, performance reports, features and private vulnerability reports. Future portable builds include both guides.
+
 ## December 14, 2026
 
 ### Portable release · Player 3 has entered the race

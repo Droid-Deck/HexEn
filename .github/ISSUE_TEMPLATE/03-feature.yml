@@ -1,0 +1,30 @@
+name: Feature request
+description: Suggest a control, workflow or improvement to HexEn.
+title: "[Feature] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This is a public report.** For suspected vulnerabilities, follow the [security policy](https://github.com/Wildbiftek/HexEn/security/policy).
+        Leave out DLLs, weights, compiled models, game captures, personal paths and full logs.
+  - type: textarea
+    id: goal
+    attributes:
+      label: What are you trying to do?
+      description: Describe when you run into the limitation and what you do today.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would a good result look like?
+      description: Include a way to tell whether the change worked.
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Before posting
+      options:
+        - label: I removed personal information, proprietary files and game captures.
+          required: true

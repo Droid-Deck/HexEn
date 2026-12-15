@@ -1,6 +1,6 @@
 # AGENTS.md — AI Agent & Automation Runbook for **HexEn**
 
-> **Project**: **HexEn** (*Hex*agon Neural Visual *En*hancer) — Zero-GPU-Contention Real-Time NVIDIA DLSS 5 Neural Rendering (**Preset B** `114.14M` & **Preset A** `145.76M`) on Qualcomm Snapdragon X2 Elite / X2 Elite Extreme (**Hexagon V81 NPU + Oryon ARM64 FP16 NEON**, Windows 11 ARM64).
+> **HexEn** (*Hex*agon Neural Visual *En*hancer) is an independent overlay for Qualcomm Snapdragon X2 Elite and Elite Extreme on Windows 11 ARM64. It uses locally supplied DLSS 5 weights (**Preset B** `114.14M` and **Preset A** `145.76M`). See the [weight import terms](docs/BYO_DLSS5_GUIDE.md#before-you-import).
 
 This guide gives AI coding agents (Antigravity, Claude Code, Codex, Cursor, Gemini CLI) and automation harnesses the exact architecture, non-negotiable safety/silicon invariants, non-interactive CLI commands, exit codes, and verification entrypoints for this workspace or portable distribution.
 
@@ -8,7 +8,7 @@ This guide gives AI coding agents (Antigravity, Claude Code, Codex, Cursor, Gemi
 
 ## 1. Architecture at a Glance
 
-HexEn runs a **3-engine zero-GPU-contention pipeline** so games pinned at `98–100%` Adreno GPU utilization suffer **`0%` neural GPU shader stall**:
+HexEn keeps neural inference off Adreno shaders. Windows capture and presentation still use graphics resources. Measure game frame times separately from NPU inference and CPU composition.
 
 1. **Hexagon V81 NPU (`QAIRT 2.53.0.261127`, signed OS `QnnHtpV81StubDrv.dll 2.44+`)**:
    - Executes all `31` blocks (Preset B, `114.14M`) or `71` blocks (Preset A, `145.76M`) in a single multi-graph `context.bin` (`0.0 ms` live switching across `1×` and chained `2×` presets).
