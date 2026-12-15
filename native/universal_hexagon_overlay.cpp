@@ -602,6 +602,7 @@ public:
                 const std::string p2 = pm.value("pass2", std::string(""));
                 if (!gname_to_idx.count(p1)) continue;
                 pr.pass1_idx = gname_to_idx[p1];
+                pr.grid={unified_graphs[pr.pass1_idx].valid_w,unified_graphs[pr.pass1_idx].valid_h};
                 pr.pass2_idx = (!p2.empty() && gname_to_idx.count(p2)) ? gname_to_idx[p2] : -1;
                 if (pm.contains("tile_ref") && pm["tile_ref"].is_object()) {
                     const auto& tr = pm["tile_ref"];
@@ -1442,7 +1443,14 @@ struct AnyStudentEngine {
     std::vector<float> u_next_hi;
     overlay_extras::LastNpuInput last_sync_input;
     int foveated_preset = -1;
-    foveated::Layout foveated_layout{};
+    foveated::Plan focus_plan{};
+    unified_panel::LadderPreset working_pair{};
+    std::string working_label, density_label;
+
+    const unified_panel::LadderPreset& working(int idx) const {
+        return idx==foveated_preset && focus_plan.second.graph>=0
+            ? working_pair : hex.unified_presets.at(idx);
+    }
     bool reused_sync_first_only = false;
     // One extra raw correction for a repeated scene interrupted by a short
     // change. No allocation/copy for a stream of distinct inputs. The normal
@@ -1509,6 +1517,9 @@ struct AnyStudentEngine {
 
     void configure(int w, int h) {
         if (w != last_w || h != last_h) {
+            focus_plan = {};
+            working_label.clear();
+            density_label.clear();
             foveated_preset = -1; // configure() rebuilds all uniform tables below.
             last_sync_input = {};
             recent.invalidate();
@@ -1527,26 +1538,62 @@ struct AnyStudentEngine {
     // Call only at a frame boundary with the producer paused. Never change the
     // user's chosen preset, even when a smaller installed graph does the work.
     void set_foveation(int selected,bool sync,int passes,foveated::Settings settings) {
-        const int next=foveated::resolve(hex.unified_presets,unified_engines,selected,sync,passes,
-                                         last_w,last_h,settings,foveated_layout);
-        if (next<0 && foveated_preset<0) return;
-        auto remap=[&](int preset,const foveated::Layout* layout) {
-            auto& e=*unified_engines[hex.unified_presets[preset].pass1_idx];
-            e.configure_layout(last_w,last_h,layout);
+        const auto& presets=hex.unified_presets;
+        auto size=[&](int i) {
+            return foveated::Grid{unified_engines[i]->grid_w(),unified_engines[i]->grid_h()};
         };
-        if (foveated_preset>=0 && next!=foveated_preset) remap(foveated_preset,nullptr);
-        if (next>=0) remap(next,&foveated_layout);
+        foveated::Plan plan;
+        int next=foveated::resolve(presets,unified_engines,selected,sync,passes,
+                                  last_w,last_h,settings,plan.first.map);
+        if (next>=0) {
+            plan.first.graph=presets[next].pass1_idx;
+            plan.first.density=presets[selected].pass1_idx;
+        } else if (passes==1) {
+            plan=foveated::plan_pair(presets,size,selected,last_w,last_h,settings,sync);
+            if (plan.active()) next=selected;
+        }
+        if (next<0 && foveated_preset<0) return;
+
+        // Even a uniform second leg owns bridge tables which depend on the first.
+        auto configure_leg=[&](const foveated::Leg& leg,bool restore) {
+            if (leg.graph<0 || (restore && (leg.graph==plan.first.graph || leg.graph==plan.second.graph))) return;
+            unified_engines[leg.graph]->configure_layout(last_w,last_h,
+                !restore && leg.warped() ? &leg.map : nullptr);
+        };
+        configure_leg(focus_plan.first,true);
+        if (!focus_plan.shared()) configure_leg(focus_plan.second,true);
+        configure_leg(plan.first,false);
+        if (!plan.shared()) configure_leg(plan.second,false);
+        focus_plan=plan;
         foveated_preset=next;
+        working_label.clear();
+        density_label.clear();
+        if (plan.second.graph>=0) {
+            // The display and producer share this immutable pair between flushes.
+            // Preferences and the ladder keep the original selection.
+            working_pair=presets[selected];
+            const int a=working_pair.pass1_idx=plan.first.graph;
+            const int b=working_pair.pass2_idx=plan.second.graph;
+            auto width=[&](int i){return std::to_string(size(i).w);};
+            working_pair.gop=hex.unified_graphs[a].gop+hex.unified_graphs[b].gop;
+            working_pair.id="2x_"+width(a)+(a==b ? "" : "_"+width(b));
+            working_label=width(a)+">"+width(b);
+            density_label=width(plan.first.density)+">"+width(plan.second.warped()?plan.second.density:b);
+        }
         reset_temporal(); // Also invalidates both exact-input caches and the bridge.
     }
 
     // Diagnostic views are applied only to the display buffer, after snapshotting.
-    void inspect_foveation(foveated::Settings s,uint8_t* dst,int pitch,returnal_fast::ThreadPool& pool) {
+    void inspect_foveation(foveated::Settings s,uint8_t* dst,int pitch,returnal_fast::ThreadPool& pool,
+                           const std::vector<float>* display_input=nullptr) {
         if (foveated_preset<0 || (!s.preview && !s.outline)) return;
-        auto& e=*unified_engines[hex.unified_presets[foveated_preset].pass1_idx];
-        const auto& proxy=e.slot(0).proxy;
+        auto& e=*unified_engines[focus_plan.first.graph];
         const int w=last_w,h=last_h;
         if (s.preview) {
+            // Async owns its slots. Its preview must use display-owned pixels.
+            // A returning Sync scene caches the coarse input separately.
+            const bool coarse=recent.swapped && focus_plan.second.graph>=0 && !focus_plan.shared();
+            const auto& proxy=display_input ? *display_input : (coarse ? recent.coarse : e.slot(0).proxy);
             pool.parallel_for([&](int band,int bands) {
                 for (int y=h*band/bands; y<h*(band+1)/bands; ++y) {
                     const int gy=e.off_y()+y*e.fit_h()/h;
@@ -1568,8 +1615,8 @@ struct AnyStudentEngine {
                 const double t=s.preview ? (edge+a.translation)/a.work : edge/a.reference;
                 return std::clamp(int(std::lround(t*n)),0,n-1);
             };
-            const auto& x=foveated_layout.x;
-            const auto& y=foveated_layout.y;
+            const auto& x=focus_plan.first.map.x;
+            const auto& y=focus_plan.first.map.y;
             const int l=bound(x,w,x.left), r=bound(x,w,x.right);
             const int t=bound(y,h,y.left), b=bound(y,h,y.right);
             for (int j=t;j<=b;++j) {
@@ -1906,7 +1953,7 @@ struct AnyStudentEngine {
                                bool legacy_bridge = false, bool allow_reuse = false,
                                const FramePower* power = nullptr) {
         const int pidx = std::clamp(preset_idx, 0, int(hex.unified_presets.size()) - 1);
-        const auto& pr = hex.unified_presets[size_t(pidx)];
+        const auto& pr = working(pidx);
         if (pr.is_tile_ref && pr.global_idx >= 0 && pr.tile_idx >= 0) {
             if (power) power->activate(hex, pr);
             if (out_pack1_ms) *out_pack1_ms = 0.0;
@@ -2048,7 +2095,8 @@ struct AnyStudentEngine {
             e2.apply_delta_and_lift_pass2(S2, u_delta1,
                                           e1.grid_w(), e1.grid_h(), e1.off_x(), e1.off_y(), e1.fit_w(), e1.fit_h(),
                                           u_proxy_hi, in2, pool, want_sub ? &interp_ms : nullptr,
-                                          want_sub ? &lift2_ms : nullptr, legacy_bridge);
+                                          want_sub ? &lift2_ms : nullptr, legacy_bridge,
+                                          pidx==foveated_preset ? &focus_plan : nullptr);
         }
         const double t3 = now_ms();
 
@@ -2632,6 +2680,10 @@ struct OverlayState {
     std::atomic<overlay_extras::ImageTuning> image{overlay_extras::ImageTuning{}};
     std::atomic<foveated::Settings> foveation{foveated::Settings{}};
     std::atomic<int> foveated_preset{-1};
+    // Written at a mapping change and read with the rest of the model under lock.
+    std::string pair_id, pair_grids, pair_center;
+    double pair_gop = 0;
+    int focus_width=0,focus_height=0;
     std::atomic<int> xray_mode{0}; // 0=Off, 1=4x Signed Delta, 2=AO Cyan / Bounce Amber Heatmap
     std::atomic<bool> snapshot_requested{false};
     std::atomic<bool> snapshot_busy{false};
@@ -2760,6 +2812,13 @@ struct OverlayState {
     std::atomic<uint32_t> cur_track_timer_ms{16};
     std::atomic<bool> wgc_using_monitor_fallback{false};
     std::atomic<bool> selftest_latch_still_frame{false};
+    // A queued present can complete after the next UI request. Tests must
+    // acknowledge the exact frame, especially for multiple modes of one preset.
+    struct TestPresent {
+        int preset=-1, work=-1;
+        bool sync=false;
+        foveated::Settings focus{};
+    } test_present; // protected by lock
     std::atomic<bool> record_samples{false};
     std::atomic<bool> capture_first_post_resume_bgra{false};
     std::atomic<bool> test_synth_capture_active{false};
@@ -3102,6 +3161,7 @@ void load_presets_metadata(const fs::path& dir,
         const std::string p2 = pm.value("pass2", std::string(""));
         if (!gidx_map.count(p1)) continue;
         pr.pass1_idx = gidx_map[p1];
+        pr.grid={valid_w_by_idx[pr.pass1_idx],valid_h_by_idx[pr.pass1_idx]};
         pr.pass2_idx = (!p2.empty() && gidx_map.count(p2)) ? gidx_map[p2] : -1;
         if (pm.contains("tile_ref") && pm["tile_ref"].is_object()) {
             const auto& tr = pm["tile_ref"];
@@ -3972,6 +4032,7 @@ struct AsyncTeacherRunner {
 
     std::vector<float> disp_proxy_scratch;
     std::vector<float> disp_proxy2_scratch;
+    std::vector<float> preview_input; // display thread only, populated on demand
     std::vector<float> cur_proxy_copy;
     std::vector<float> disp_edit;
     std::vector<float> disp_proxy;
@@ -4233,7 +4294,7 @@ struct AsyncTeacherRunner {
                     eng.set_temporal_sigmoid_skip(st.temporal_sigmoid_skip.load(std::memory_order_relaxed));
                     eng.set_fast_npu_lift(fast_lift);
                     pidx = std::clamp(pidx, 0, int(hex.unified_presets.size()) - 1);
-                    const auto& pr = hex.unified_presets[size_t(pidx)];
+                    const auto& pr = eng.working(pidx);
                     auto& e1 = *eng.unified_engines[size_t(pr.pass1_idx)];
                     auto& S1 = e1.slot(0);
                     double f_ms = 0.0, h_ms = 0.0, b_ms = 0.0;
@@ -4391,7 +4452,8 @@ struct AsyncTeacherRunner {
                             e2.apply_delta_and_lift_pass2(S2, delta1,
                                                           e1.grid_w(), e1.grid_h(), e1.off_x(), e1.off_y(), e1.fit_w(), e1.fit_h(),
                                                           baseline, in2, npu_pool,
-                                                          &br_interp_ms, &br_lift2_ms, legacy_br);
+                                                          &br_interp_ms, &br_lift2_ms, legacy_br,
+                                                          pidx==eng.foveated_preset ? &eng.focus_plan : nullptr);
                         }
                         if (st.rpc_polling_pass2_us >= 0) {
                             hex.set_rpc_polling_us_fast(uint32_t(st.rpc_polling_pass2_us));
@@ -4701,6 +4763,15 @@ struct AsyncTeacherRunner {
         ready_effect.reset();
         disp_effect.reset();
         effect_pool_.clear();
+        // A restarted producer begins with consumed_seq=0. Do not let a new
+        // family claim the previous family's buffers before its first submit.
+        pending_seq=finished_pending_seq=ready_seq=disp_seq=0;
+        ready_edit.clear();
+        ready_proxy.clear();
+        disp_edit.clear();
+        disp_proxy.clear();
+        alignment.cuts={};
+        alignment.prefer_fresh.store(false,std::memory_order_relaxed);
         bound_engine_ = nullptr;
         started = false;
     }
@@ -4894,12 +4965,14 @@ struct SessionTelemetry {
         SYSTEM_POWER_STATUS sps{};
         const bool have_sps = (GetSystemPowerStatus(&sps) != FALSE);
         std::string preset_id;
-        std::string foveated_id;
+        std::string foveated_id,center_grids;
         {
+            std::lock_guard<std::mutex> lock(st.lock);
+            center_grids=st.pair_center;
             const int pidx = st.active_preset_idx.load(std::memory_order_relaxed);
             const int work = st.foveated_preset.load();
             if (hex.is_unified && work>=0 && work<int(hex.unified_presets.size()))
-                foveated_id=hex.unified_presets[work].id;
+                foveated_id=st.pair_id.empty() ? hex.unified_presets[work].id : st.pair_id;
             if (hex.is_unified && pidx >= 0 && pidx < int(hex.unified_presets.size())) {
                 preset_id = hex.unified_presets[size_t(pidx)].id;
             }
@@ -4951,6 +5024,7 @@ struct SessionTelemetry {
                 {"image", overlay_extras::image_json(st.image.load())},
                 {"foveation", overlay_extras::foveation_json(st.foveation.load())},
                 {"foveated_preset", foveated_id},
+                {"center_grids",center_grids},
                 {"fast_npu_lift", st.fast_npu_lift.load(std::memory_order_relaxed)},
             }},
             {"process_cpu", {
@@ -5078,6 +5152,10 @@ bool switch_worker_model(OverlayState& st, std::unique_ptr<WorkerModel>& model,
             std::lock_guard<std::mutex> g(st.lock);
             model = std::move(next);
             loaded_family_idx = requested;
+            st.foveated_preset.store(-1);
+            st.pair_grids.clear();
+            st.pair_center.clear();
+            st.pair_id.clear();
             st.presets.swap(presets);
             st.panel_header_title.swap(header);
             st.model_title.swap(title);
@@ -6023,16 +6101,28 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     };
                     if (!cur_cfg_key.same_infer_cfg(prev_cfg_key) || prev_src_sig.empty()) {
                         if (hex.is_unified && (engine.foveated_preset>=0 ||
-                                               (sync_now && cur_cfg_key.foveation.enabled))) {
+                                               (cur_cfg_key.foveation.enabled && (sync_now || foveated::first_only(cur_cfg_key.foveation.pair))))) {
                             pipe.flush();
                             engine.set_foveation(active_preset_cur,sync_now,passes,cur_cfg_key.foveation);
                             last_sync_out_gidx=-1;
                         }
+                        std::lock_guard<std::mutex> lock(st.lock);
+                        st.focus_width=cw;
+                        st.focus_height=ch;
+                        st.pair_grids=engine.working_label;
+                        st.pair_center=engine.density_label;
+                        st.pair_id=st.pair_grids.empty() ? "" : engine.working_pair.id;
+                        st.pair_gop=st.pair_grids.empty() ? 0. : engine.working_pair.gop;
                         st.foveated_preset.store(engine.foveated_preset);
                     }
+                    auto acknowledge_test_frame=[&] {
+                        if (!latch_still_mode) return;
+                        std::lock_guard<std::mutex> lock(st.lock);
+                        st.test_present={active_preset_cur,engine.foveated_preset,sync_now,cur_cfg_key.foveation};
+                    };
                     const int dispatched_preset = engine.foveated_preset>=0 ? engine.foveated_preset : active_preset_cur;
                     if (engine.foveated_preset>=0)
-                        active_preset_tag += "_fov_" + hex.unified_presets[dispatched_preset].id;
+                        active_preset_tag += "_fov_" + engine.working(dispatched_preset).id;
                     const int sig_step_y = std::max(1, std::min(8, ch));
                     const int sig_step_x = std::max(1, std::min(8, cw));
                     const size_t sig_ny = size_t((ch + sig_step_y - 1) / sig_step_y);
@@ -6165,7 +6255,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (!pipe.started) {
                                 pipe.start_unified(hex, st, engine, 2);
                             }
-                            const auto& pr = hex.unified_presets[size_t(cur_preset)];
+                            // Both input samplers and the producer must use the same pair.
+                            // The second proxy stays uniform for display alignment.
+                            const auto& pr = engine.working(cur_preset);
                             out_gidx_for_cur = (pr.is_2x && pr.pass2_idx >= 0) ? pr.pass2_idx : pr.pass1_idx;
                             mixed_res_2x = (pr.is_2x && pr.pass2_idx >= 0 && pr.pass2_idx != pr.pass1_idx);
                             if (!quiescent_drain_only) {
@@ -6200,6 +6292,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 }
                                 pack_ms = now_ms() - t0;
                             }
+                        }
+                        // Inspection must never race a swap into the producer. A held
+                        // frame has no new submission, so rebuild only its preview.
+                        if (engine.foveated_preset>=0 && cur_cfg_key.foveation.preview) {
+                            if (quiescent_drain_only)
+                                engine.unified_engines[engine.focus_plan.first.graph]->downsample_proxy(
+                                    src_ptr,src_pitch,pipe.preview_input,pool);
+                            else pipe.preview_input=pipe.disp_proxy_scratch;
                         }
                         const double ds_ms = pack_ms;
 
@@ -6427,6 +6527,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                             st.resume_snap_dst_bgra = dst_bgra;
                         }
+                        engine.inspect_foveation(cur_cfg_key.foveation,dst_bgra.data(),dst_pitch,pool,&pipe.preview_input);
                         const double t4 = now_ms();
 
                         pack_ms = ds_ms + front_ms;
@@ -6481,6 +6582,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 consecutive_recoveries = 0;
                                 last_present_wall_ms = tp1_chk;
                                 st.presented_frames.fetch_add(1, std::memory_order_relaxed);
+                                acknowledge_test_frame();
                                 if (was_present_occluded) {
                                     was_present_occluded = false;
                                     hr_check(dcomp_dev->Commit(), "DComp Commit Unocclude");
@@ -6700,6 +6802,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         consecutive_recoveries = 0;
                         last_present_wall_ms = tp1;
                         st.presented_frames.fetch_add(1, std::memory_order_relaxed);
+                        acknowledge_test_frame();
                         if (was_present_occluded) {
                             was_present_occluded = false;
                             hr_check(dcomp_dev->Commit(), "DComp Commit Unocclude");
@@ -7292,7 +7395,7 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
     bool split_wipe_ok = true;
     bool sync_async_2x_parity_ok = true;
     int focus_reference=-1, focus_work=-1, focus_pair=-1;
-    bool focus_roundtrip_ok=true;
+    bool focus_roundtrip_ok=true, test_pair_switch=false;
     bool deterministic_still_output_ok = true;
     bool zero_copy_ion_ok = false;
     std::string model_graph_name;
@@ -7534,7 +7637,8 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
             engine.configure(tw,th);
             int focus_count=0;
             for (int i=0;i<int(hex.unified_presets.size());++i) {
-                if (hex.unified_presets[i].is_2x && !hex.unified_presets[i].is_tile_ref && focus_pair<0)
+                if (hex.unified_presets[i].is_2x && !hex.unified_presets[i].is_tile_ref &&
+                    (focus_pair<0 || hex.unified_presets[i].id=="2x_512"))
                     focus_pair=i;
                 foveated::Settings f{true};
                 foveated::Layout layout;
@@ -7569,15 +7673,58 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
             }
             matrix_results["foveated_grids_tested"]=focus_count;
 
+            // Compare the cached live route against ordinary fresh execution,
+            // including the same-engine second lift and mixed nonlinear bridge.
+            int pair_count=0;
+            for (int i=0;i<int(hex.unified_presets.size());++i) {
+                const auto& p=hex.unified_presets[i];
+                if (!p.is_2x || p.is_tile_ref || p.pass2_idx<0) continue;
+                auto render_pair=[&](bool reuse) {
+                    double pack,qnn,dec,comp;
+                    int g=engine.run_unified_infer_sync(i,src.data(),tw,th,pitch,0.f,pool,
+                        pack,qnn,dec,dummy_npu2,nullptr,nullptr,nullptr,nullptr,false,reuse);
+                    engine.compose_unified_sync(g,src.data(),pitch,dst.data(),pitch,255.f,1.f,true,pool,comp);
+                    return fnv1a_64(dst.data(),dst.size());
+                };
+                engine.reset_temporal();
+                const auto original=render_pair(false);
+                for (unsigned mode=1;mode<std::size(foveated::policies);++mode) {
+                    foveated::Settings f{true};
+                    f.pair=static_cast<foveated::Pair>(mode);
+                    engine.set_foveation(i,true,1,f);
+                    if (engine.foveated_preset<0) continue;
+                    ++pair_count;
+                    if (i==focus_pair && p.id=="2x_512" && f.pair==foveated::Pair::Fast) test_pair_switch=true;
+                    const auto fresh=render_pair(false);
+                    engine.reset_temporal();
+                    const auto live=render_pair(true);
+                    const auto calls=dummy_npu2.load();
+                    const auto repeated=render_pair(true);
+                    const bool ok=fresh==live && live==repeated && live!=original &&
+                                  dummy_npu2.load()==calls;
+                    if (!ok) matrix_results["pair_failures"].push_back(p.id+"/"+foveated::name(f.pair));
+                    focus_roundtrip_ok &= ok;
+                }
+                engine.set_foveation(i,false,1,{});
+                engine.reset_temporal();
+                focus_roundtrip_ok &= original==render_pair(false);
+            }
+            matrix_results["foveated_pairs_tested"]=pair_count;
+
             // Verify SYNC == ASYNC bit-identical corrections on every 2x preset (guards against same-res proxy aliasing!)
             {
                 OverlayState parity_st;
                 AsyncTeacherRunner parity_pipe;
                 parity_pipe.start_unified(hex, parity_st, engine, 2);
                 std::vector<uint8_t> async_dst(size_t(th) * size_t(pitch), 0);
-                for (int pidx = 0; pidx < int(hex.unified_presets.size()); ++pidx) {
-                    const auto& pr = hex.unified_presets[size_t(pidx)];
-                    if (!pr.is_2x || pr.is_tile_ref) continue;
+                int async_pairs=0;
+                auto compare_pair=[&](int pidx,foveated::Pair mode) {
+                    parity_pipe.flush();
+                    foveated::Settings f{mode!=foveated::Pair::Off,60,60,7,-5};
+                    f.pair=mode;
+                    engine.set_foveation(pidx,false,1,f);
+                    if (f.enabled && engine.foveated_preset<0) return;
+                    const auto& pr=engine.working(pidx);
                     const int out_gidx = (pr.pass2_idx >= 0) ? pr.pass2_idx : pr.pass1_idx;
                     auto& eo = *engine.unified_engines[size_t(out_gidx)];
                     engine.reset_temporal();
@@ -7585,6 +7732,7 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
                     engine.run_unified_sync(pidx, src.data(), tw, th, pitch, dst.data(), pitch,
                                             255.0f, 1.0f, 0.0f, false, pool, p_ms, q_ms, d_ms, cp_ms, dummy_npu2);
                     const std::vector<float> sync_edit = eo.slot(0).edit_grid;
+                    const std::vector<float> sync_proxy = eo.slot(0).proxy;
 
                     parity_pipe.flush();
                     engine.reset_temporal();
@@ -7615,17 +7763,29 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
                         async_eff = parity_pipe.ready_effect;
                     }
                     const std::vector<float>& async_edit = async_eff ? async_eff->edit : parity_pipe.ready_edit;
-                    if (async_edit.size() != sync_edit.size()) {
-                        sync_async_2x_parity_ok = false;
-                    } else {
-                        for (size_t i = 0; i < sync_edit.size(); ++i) {
-                            if (std::fabs(sync_edit[i] - async_edit[i]) > 0.0f) {
-                                sync_async_2x_parity_ok = false;
-                                break;
-                            }
-                        }
+                    const auto& proxy=async_eff ? async_eff->proxy : parity_pipe.ready_proxy;
+                    bool ok=async_edit==sync_edit && proxy==sync_proxy;
+                    if (f.enabled) {
+                        ++async_pairs;
+                        // The published baseline must remain a fresh uniform sample of the original.
+                        std::vector<float> plain;
+                        eo.downsample_proxy(src.data(),pitch,plain,pool);
+                        ok &= async_eff && async_eff->out_gidx==hex.unified_presets[pidx].pass2_idx &&
+                              !engine.focus_plan.second.warped() && proxy==plain;
                     }
+                    if (!ok) matrix_results["async_pair_failures"].push_back(pr.id+"/"+foveated::name(mode));
+                    sync_async_2x_parity_ok &= ok;
+                };
+                for (int pidx=0;pidx<int(hex.unified_presets.size());++pidx) {
+                    const auto& pr=hex.unified_presets[pidx];
+                    if (!pr.is_2x || pr.is_tile_ref) continue;
+                    for (auto mode:{foveated::Pair::Off,foveated::Pair::First,
+                                    foveated::Pair::Balanced,foveated::Pair::Dense})
+                        compare_pair(pidx,mode);
                 }
+                matrix_results["async_foveated_pairs_tested"]=async_pairs;
+                parity_pipe.flush();
+                engine.set_foveation(-1,false,1,{});
                 parity_pipe.shutdown();
             }
 
@@ -7882,12 +8042,23 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
     if (test_focus) {
         const int saved=st.active_preset_idx.exchange(focus_reference);
         auto show=[&](foveated::Settings settings,int expected) {
-            const auto before=st.presented_frames.load();
-            st.foveation.store(settings);
+            const int preset=st.active_preset_idx.load();
+            const bool sync=st.sync_mode.load();
+            {
+                std::lock_guard<std::mutex> lock(st.lock);
+                st.test_present={};
+                st.foveation.store(settings);
+            }
             for (int i=0;i<80;++i) {
                 pump_still_ms(10);
-                if (st.presented_frames.load()>before && st.foveated_preset.load()==expected) return true;
+                std::lock_guard<std::mutex> lock(st.lock);
+                const auto& frame=st.test_present;
+                if (frame.preset==preset && frame.work==expected && frame.sync==sync &&
+                    frame.focus==settings) return true;
             }
+            matrix_results["switch_timeouts"].push_back({{"preset",preset},{"sync",sync},
+                {"pair",foveated::name(settings.pair)},{"expected",expected},{"preview",settings.preview},
+                {"outline",settings.outline},{"offset",settings.x}});
             return false;
         };
         foveated::Settings f{true};
@@ -7897,6 +8068,7 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
         focus_roundtrip_ok &= show(f,focus_work);
         f.outline=true;
         focus_roundtrip_ok &= show(f,focus_work);
+        matrix_results["inspection_reused"]=st.npu_calls.load()==calls;
         focus_roundtrip_ok &= st.npu_calls.load()==calls;
         f.x=8;
         focus_roundtrip_ok &= show(f,focus_work) && st.npu_calls.load()>calls;
@@ -7904,6 +8076,28 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
         if (focus_pair>=0) {
             st.active_preset_idx.store(focus_pair);
             focus_roundtrip_ok &= show(f,-1);
+            if (test_pair_switch) {
+                for (auto mode:{foveated::Pair::Balanced,foveated::Pair::Mixed,foveated::Pair::Fast}) {
+                    f.pair=mode;
+                    focus_roundtrip_ok &= show(f,focus_pair);
+                }
+                const bool saved_motion=st.local_motion.exchange(true);
+                st.sync_mode.store(false);
+                focus_roundtrip_ok &= show(f,-1); // Both-pass modes must suspend.
+                for (auto mode:{foveated::Pair::First,foveated::Pair::Dense,foveated::Pair::Balanced}) {
+                    f.pair=mode;
+                    focus_roundtrip_ok &= show(f,focus_pair);
+                }
+                f.preview=f.outline=true;
+                focus_roundtrip_ok &= show(f,focus_pair);
+                f.x=-9;
+                focus_roundtrip_ok &= show(f,focus_pair);
+                f.preview=f.outline=false;
+                st.sync_mode.store(true);
+                focus_roundtrip_ok &= show(f,focus_pair);
+                st.local_motion.store(saved_motion);
+                f.pair=foveated::Pair::Off;
+            }
             st.active_preset_idx.store(focus_reference);
             focus_roundtrip_ok &= show(f,focus_work);
         }
@@ -8767,7 +8961,7 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
         engine.set_foveation(requested,async_cadence_fps<=0,1,foveation);
         const int pidx=engine.foveated_preset>=0 ? engine.foveated_preset : requested;
         engine.reset_temporal();
-        const auto& pr = hex.unified_presets[size_t(pidx)];
+        const auto& pr = engine.working(pidx);
         const int out_gidx = (pr.is_2x && pr.pass2_idx >= 0) ? pr.pass2_idx : pr.pass1_idx;
         auto& eo = *engine.unified_engines[size_t(out_gidx)];
 
@@ -8799,7 +8993,7 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
             }
             if (reset_per_frame) engine.reset_temporal();
 
-            double p_ms = 0, q_ms = 0, d_ms = 0, c_ms = 0;
+            double p_ms = 0, q_ms = 0, d_ms = 0, c_ms = 0, bridge_ms = 0;
             std::atomic<uint64_t> npu_c{0};
             int used_src_idx = fidx;
             DisplayAlignment::Result aligned;
@@ -8808,7 +9002,7 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
                 engine.run_unified_sync(pidx, src_buf.data(), W, H, pitch, dst_buf.data(), pitch,
                                         strength, boost, temporal, use_native, pool,
                                         p_ms, q_ms, d_ms, c_ms, npu_c, 0,
-                                        nullptr, nullptr, nullptr, nullptr, legacy_br, tuning);
+                                        &bridge_ms, nullptr, nullptr, nullptr, legacy_br, tuning);
             } else {
                 const double frame_t_ms = double(fidx) * (1000.0 / source_fps);
                 // Launch an NPU job on this frame if NPU is free and cadence interval satisfied
@@ -8816,7 +9010,7 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
                     (frame_t_ms - last_infer_start_ms) >= min_iv_ms - 1e-6) {
                     engine.run_unified_infer_sync(pidx, src_buf.data(), W, H, pitch, temporal, pool,
                                                   p_ms, q_ms, d_ms, npu_c,
-                                                  nullptr, nullptr, nullptr, nullptr, legacy_br);
+                                                  &bridge_ms, nullptr, nullptr, nullptr, legacy_br);
                     const double dur = (npu_latency_ms > 0.0) ? npu_latency_ms : (p_ms + q_ms + d_ms);
                     ReadyEdit re;
                     re.ready_t_ms = frame_t_ms + dur;
@@ -8868,6 +9062,8 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
                 {"shift_dx", aligned.dx},
                 {"shift_dy", aligned.dy},
                 {"qnn_ms", q_ms},
+                {"bridge_ms", bridge_ms},
+                {"processing_ms",async_cadence_fps>0 ? Json(nullptr) : Json(p_ms+q_ms+d_ms+c_ms)},
                 {"compose_ms", c_ms},
                 {"out_fnv64", hex64(fnv1a_64(dst_buf.data(), frame_bytes))},
             });
@@ -8877,6 +9073,7 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
             {"name", jname},
             {"preset", hex.unified_presets[requested].id},
             {"working_preset", pr.id},
+            {"center_grids",engine.density_label},
             {"foveation", overlay_extras::foveation_json(foveation)},
             {"legacy_bridge", legacy_br},
             {"boost", boost},
@@ -8912,7 +9109,8 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
                                bool fast_host_pipeline = true, bool fast_npu_lift = true,
                                bool use_preset_polling = false, bool sync_mode = false, int deadline_hz = 0,
                                bool temporal_reprojection = false, float temporal = 0.30f, bool local_motion = false,
-                               hexen::PairPolicy pair_policy = hexen::PairPolicy::Auto) {
+                               hexen::PairPolicy pair_policy = hexen::PairPolicy::Auto,
+                               foveated::Settings focus = {}) {
     const int W = 2880, H = 1800, pitch = W * 4;
     const size_t frame_bytes = size_t(H) * size_t(pitch);
     std::vector<std::vector<uint8_t>> frames;
@@ -8945,7 +9143,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
             if (hex.unified_presets[size_t(i)].id == preset_id) { pidx = i; break; }
         }
     }
-    const auto& pr = hex.unified_presets[size_t(pidx)];
+    const auto& selected = hex.unified_presets[size_t(pidx)];
 
     OverlayState st;
     hex.measured_graph_us = &st.graph_us;
@@ -8964,7 +9162,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
     st.use_preset_polling = use_preset_polling;
     st.local_motion.store(local_motion);
     st.pair_policy = pair_policy;
-    if (!sync_mode || pr.is_tile_ref) deadline_hz = 0;
+    if (!sync_mode || selected.is_tile_ref) deadline_hz = 0;
     st.deadline_hz = deadline_hz;
     if (deadline_hz) hex.select_deadline_preset(pidx, deadline_hz);
     st.rpc_control_latency_us = rpc_control_latency_us;
@@ -8986,6 +9184,18 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
     engine.set_fast_npu_lift(fast_npu_lift);
     engine.set_temporal_reprojection(temporal_reprojection);
     engine.reset_sigmoid_skip_stats();
+    if (focus.enabled) {
+        if (!selected.is_2x || (!preset_id.empty() && selected.id!=preset_id))
+            throw std::runtime_error("Choose an installed 2x preset for --replay-foveation");
+        engine.set_foveation(pidx,sync_mode,1,focus);
+        if (engine.foveated_preset<0)
+            throw std::runtime_error("Foveated pair unavailable for this preset or execution mode");
+        st.foveation.store(focus);
+        st.foveated_preset.store(pidx);
+        st.pair_id=engine.working_pair.id;
+        st.pair_center=engine.density_label;
+    }
+    const auto& pr=engine.working(pidx);
 
     AsyncTeacherRunner pipe;
     if (start_on && !sync_mode) {
@@ -11474,7 +11684,7 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
         st.auto_preset.store(false);
         st.deadline_hz.store(90);
         st.current_app_exe = "returnal-win64-shipping.exe";
-        st.foveation.store(foveated::Settings{true,58,62,-4,6,true,true});
+        st.foveation.store(foveated::Settings{true,58,62,-4,6,true,true,foveated::Pair::Mixed});
         st.current_app_pinned = true;
         save_overlay_prefs(st);
 
@@ -11501,7 +11711,7 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
                                   (std::fabs(st.boost.load() - 1.75f) < 1e-3f) &&
                                   (st.active_preset_idx.load() == pidx);
             roundtrip_ok = bypassed && restored && st.deadline_hz.load() == 90 &&
-                st.foveation.load()==foveated::Settings{true,58,62,-4,6} && !p_np.foveation.enabled;
+                st.foveation.load()==foveated::Settings{true,58,62,-4,6,false,false,foveated::Pair::Mixed} && !p_np.foveation.enabled;
             // An explicit attention comparison must survive an app change
             // and leave the original model and ladder selection on disk.
             st.families.push_back({"variant", "B Narrow", hexagon_dir});
@@ -11823,6 +12033,12 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
         unified_panel::OverlayControlPanel pnl;
         unified_panel::PanelHooks hooks;
         foveated::Settings focus;
+        int panel_preset=0;
+        bool motion_flag=false;
+        hooks.get_local_motion=[&]{return motion_flag;};
+        hooks.set_local_motion=[&](bool value){motion_flag=value;};
+        hooks.get_preset=[&]{return panel_preset;};
+        hooks.set_preset=[&](int idx){panel_preset=idx;};
         hooks.get_foveation=[&]{return focus;};
         hooks.set_foveation=[&](foveated::Settings value){focus=value;};
         hooks.get_sync = [&]() { return sync_state.load(std::memory_order_relaxed); };
@@ -11873,9 +12089,16 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
             SendMessageW(pnl.hwnd(),WM_LBUTTONUP,0,pos);
             return true;
         };
-        if (!press("Fovea") || !press("Foveated NR") || !focus.enabled ||
+        if (!press("Fovea") || !press(">") || panel_preset!=1 || !press("<") || panel_preset!=0 ||
+            !press("Foveated NR") || !focus.enabled ||
+            !press("Balanced") || focus.pair!=foveated::Pair::Balanced ||
+            !press("Local motion") || !motion_flag || !press("Mixed") ||
+            focus.pair!=foveated::Pair::Balanced || !press("Sync") ||
+            !press("Mixed") || focus.pair!=foveated::Pair::Mixed ||
+            !press("Fast") || focus.pair!=foveated::Pair::Fast ||
             !press("Center width") || focus.width==60 || !press("Preview input") || !focus.preview ||
             !press("Show outline") || !focus.outline || !press("Reset center and views") ||
+            focus.pair!=foveated::Pair::Fast || !press("1x only") ||
             !(focus==foveated::Settings{true}) || !press("Foveated NR") || focus.enabled)
             throw std::runtime_error("Foveated NR panel controls failed");
         pnl.destroy();
@@ -12198,6 +12421,7 @@ int wmain(int argc, wchar_t** argv) {
     int split_mode = 0;
     bool has_split_arg = false;
     std::string init_preset;
+    foveated::Settings replay_focus{};
     int strength_pct = 100;
     bool has_strength_arg = false;
     float boost = 1.0f;
@@ -12311,6 +12535,14 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--fast-npu-lift") fast_npu_lift = true;
             else if (arg == L"--no-fast-npu-lift") fast_npu_lift = false;
             else if (arg == L"--no-synth-pan") no_synth_pan = true;
+            else if (arg == L"--replay-foveation") {
+                const auto name=utf8_from_wide(need());
+                const auto* end=std::end(foveated::policies);
+                const auto* mode=std::find(std::begin(foveated::policies),end,name);
+                if (mode==end) throw std::runtime_error("Unknown replay foveation mode");
+                replay_focus.pair=static_cast<foveated::Pair>(mode-std::begin(foveated::policies));
+                replay_focus.enabled=replay_focus.pair!=foveated::Pair::Off;
+            }
             else if (arg == L"--replay-hz") replay_hz = std::clamp(std::stod(need()), 15.0, 240.0);
             else if (arg == L"--warmup-seconds") warmup_seconds = std::clamp(std::stoi(need()), 0, 60);
             else if (arg == L"--run-seconds") run_seconds = std::max(0, std::stoi(need()));
@@ -12459,7 +12691,7 @@ int wmain(int argc, wchar_t** argv) {
                                               replay_hz, warmup_seconds,
                                               rpc_polling_pass2_us, rpc_control_latency_us, npu_wakeup_prio,
                                               fast_host_pipeline, fast_npu_lift, !explicit_polling && rpc_polling_pass2_us < 0,
-                                              sync_mode, deadline_hz, temporal_reprojection, temporal, local_motion, pair_policy);
+                                              sync_mode, deadline_hz, temporal_reprojection, temporal, local_motion, pair_policy, replay_focus);
         }
         if (verify_sync_async) {
             return run_verify_sync_async(hexagon_dir, verify_out, verify_frame_bgra, threads);
@@ -12803,9 +13035,13 @@ int wmain(int argc, wchar_t** argv) {
                     t.capture_target += st.monitor_mode.load() ? "   Whole display" : "   "+st.current_app_exe;
                     t.current_app_pinned = st.current_app_pinned;
                     t.foveated_preset = st.foveated_preset.load();
+                    t.width=st.focus_width;
+                    t.height=st.focus_height;
+                    t.pair_grids = st.pair_grids;
+                    t.pair_center = st.pair_center;
                     const int pidx = t.foveated_preset>=0 ? t.foveated_preset : st.active_preset_idx.load(std::memory_order_relaxed);
                     if (pidx >= 0 && pidx < int(st.presets.size()) && st.presets[size_t(pidx)].gop > 0.0) {
-                        gop = st.presets[size_t(pidx)].gop;
+                        gop = t.pair_grids.empty() ? st.presets[size_t(pidx)].gop : st.pair_gop;
                     }
                 }
                 if (gop > 0.0) {

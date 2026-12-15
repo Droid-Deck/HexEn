@@ -5,7 +5,7 @@ the isolated experiments below to full-model execution and proxy RGB comparisons
 
 ## Local motion for Async
 
-[**Foveated NR**](../QUICKSTART.md#foveated-nr-experimental) runs in single-pass Sync. Switching to Async restores uniform sampling and allows Local motion. Changing the sampling map resets history. While the map is active, the static-pixel history gate still works, but global temporal reprojection pauses because a pan moves different distances in the center and at the edges.
+[**Foveated NR**](../QUICKSTART.md#foveated-nr-experimental) supports [first-pass compression](#async-first-pass-foveation) in Async. The second grid stays uniform for global temporal reprojection and Local motion. Changing the sampling map resets history. When the final grid is compressed, the static-pixel history gate still works, but global temporal reprojection pauses because a pan moves different distances in the center and at the edges.
 
 Start with the full panel (**Insert**, **+** from the pill, then **Expand** from Compact). Clear **Sync**, open **Tools** and check **Local motion compensation**. The checkbox starts clear. HexEn saves your choice in overlay preferences and pinned game profiles. Sync and tiled still presets suspend local motion without clearing your choice. To start directly with both local display alignment and temporal reprojection, exit the running tray first and use
 
@@ -14,6 +14,37 @@ Start with the full panel (**Insert**, **+** from the pill, then **Expand** from
 ~~~
 
 Use `--no-local-motion` to override a saved choice. The switch works independently of the temporal filter. It enables the stricter camera match and cut guard on the Async display, and leaves the neural inputs, temporal blend and Sync output unchanged. On two-pass Async, repeated scene mismatches also inform the input scheduler. The separate `--temporal-reprojection` flag aligns the producer's history and enables the near-ready check described below.
+
+### Async first-pass foveation
+
+The [Fovea tab](../QUICKSTART.md#async-with-local-motion-compensation) supports First pass · Step, Balanced and Dense in Async. Both the capture thread and the NPU worker use the same graph pair. The bridge maps the first correction into the second input. The worker publishes the resulting correction together with the original, uniformly sampled second input. Local motion compares that baseline with the latest uniform input. The compressed first grid never supplies motion coordinates.
+
+Before changing a mapping, the display worker waits for pending inference to pause, discards old corrections and resets temporal and scene-rejection history. Preview uses a display-owned copy of the first input. On a held frame it can sample the preview again without submitting another inference. Inspection views are applied after snapshots. Async suspends single-pass and both-pass foveation, preserving the choices for Sync.
+
+**120 Hz synthetic replay on X2 Elite Extreme.** A textured background moved six pixels per tick opposite a 712 × 612 foreground patch. Both reversed direction every 31 ticks. We used 2880 × 1800, eight threads, temporal strength 0.30, reprojection enabled, default 60% center and two opposite run orders. Each run warmed up for two seconds and measured four seconds. Source cadence averaged 118.5–119.6 Hz. Age is the time from input submission to simulated display for accepted corrections. Suppressed ticks display the source without a correction. Values are means of the two run summaries.
+
+| Model and mode | Fresh corrections/s | Age p50 | Age p95 | Suppressed ticks |
+| --- | ---: | ---: | ---: | ---: |
+| B full 512 → 512 | 31.6 | 51.5 ms | 68.1 ms | 0% |
+| B uniform 384 → 512 | 39.6 | 43.2 ms | 51.9 ms | 0% |
+| B Balanced | 39.4 | 43.2 ms | 51.8 ms | 0% |
+| B Balanced, Local motion off | 39.8 | 43.0 ms | 51.6 ms | 0% |
+| A full 512 → 512 | 10.4 | 159.4 ms | 193.3 ms | 22.2% |
+| A uniform 384 → 512 | 12.3 | 130.7 ms | 159.9 ms | 28.5% |
+| A Balanced | 12.4 | 134.6 ms | 159.9 ms | 28.6% |
+| A Balanced, Local motion off | 12.3 | 126.7 ms | 159.7 ms | 28.6% |
+
+Local motion applied on 941 of 960 B Balanced ticks and 250 of 961 A Balanced ticks. Median matching time on accepted ticks averaged 0.19 ms for B and 0.12 ms for A. A's high rejection rate makes its age figures conditional on a substantially smaller set of frames. The smaller first graph accounts for the timing change. See the [matched-grid study](COMPOSITOR.md#equal-grid-fidelity-study) for the image trade-off. This headless test excludes game rendering, desktop capture and presentation.
+
+For a local 2880 × 1800 BGRA frame list, run the native overlay from the project root with these arguments. Use `--replay-foveation off --preset 2x_384_512` for the uniform comparison. The replay flag accepts `first`, `balanced` and `dense` in Async, plus `both`, `mixed` and `fast` in Sync. An unavailable requested pair stops the replay so a silent fallback cannot contaminate results.
+
+~~~powershell
+& .\results\universal_hexagon_overlay\universal_hexagon_overlay.exe `
+  --config models\dlss5_presetb_unified --preset 2x_512 --threads 8 `
+  --async --local-motion --temporal-reprojection --replay-foveation balanced `
+  --bench-sustained-replay frames.txt --no-synth-pan --replay-hz 120 `
+  --warmup-seconds 2 --session-seconds 4 --session-log results\balanced.json
+~~~
 
 ### Two-pass correction age
 

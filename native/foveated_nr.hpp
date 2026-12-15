@@ -7,13 +7,23 @@
 
 namespace foveated {
 
+// The pair policy is a separate opt-in. Existing 1x profiles stay uniform on 2x.
+enum class Pair : uint8_t { Off, First, Balanced, Dense, Both, Mixed, Fast };
+inline constexpr const char* policies[] = {"off","first","balanced","dense","both","mixed","fast"};
+inline const char* name(Pair p) { return policies[static_cast<unsigned>(p)]; }
+
+// Async motion and scene rejection both require a uniform output grid.
+constexpr bool first_only(Pair p) {
+    return p==Pair::First || p==Pair::Balanced || p==Pair::Dense;
+}
+
 // One atomic snapshot per frame. The two inspection flags are session-only.
 struct Settings {
     bool enabled = false;
     uint8_t width = 60, height = 60;
     int8_t x = 0, y = 0;
     bool preview = false, outline = false;
-    uint8_t reserved = 0;
+    Pair pair = Pair::Off;
 
     static int limit(int size) { return (100 - size) / 2 - 2; }
     void normalize() {
@@ -24,7 +34,7 @@ struct Settings {
     }
     bool same_geometry(const Settings& b) const {
         return enabled == b.enabled && (!enabled ||
-            (width == b.width && height == b.height && x == b.x && y == b.y));
+            (width == b.width && height == b.height && x == b.x && y == b.y && pair == b.pair));
     }
     bool operator==(const Settings& b) const {
         return same_geometry(b) && preview == b.preview && outline == b.outline;
@@ -83,9 +93,10 @@ struct Axis {
 
 struct Layout {
     Axis x,y;
-    bool build(int w,int h,int rw,int rh,int gw,int gh,Settings s) {
+    bool build(int w,int h,int rw,int rh,int gw,int gh,Settings s,bool dense=false) {
         if (w<16 || h<16 || gw<16 || gh<16 || gw>=rw || gh>=rh ||
-            gw*5<rw*4 || gh*5<rh*4) return false;
+            (dense ? (gw*4<rw*3 || gh*4<rh*3 || s.width>65 || s.height>65) :
+                     (gw*5<rw*4 || gh*5<rh*4))) return false;
         s.normalize();
         const int fw=std::min(rw,int(std::lround(double(w)*rh/h)));
         const int fh=std::min(rh,int(std::lround(double(h)*rw/w)));
@@ -93,28 +104,94 @@ struct Layout {
     }
 };
 
-// The selected preset remains the reference. Never cascade down a sparse ladder.
+// Destination texel -> scene fraction -> source texel. Only used to build
+// the cached NEON bridge tables. Clamp padding to the nearest active sample.
+inline float bridge(int c,int off2,int fit2,const Axis* second,int off1,const Axis& first) {
+    double t=std::clamp(c-off2,0,fit2-1)+.5;
+    double scene=second ? second->transform(t,true)/second->reference : t/fit2;
+    return float(off1+std::clamp(first.transform(scene*first.reference,false)-.5,0.,double(first.work-1)));
+}
+
+struct Grid { int w=0,h=0; };
+struct Leg {
+    int graph=-1, density=-1;
+    Layout map;
+    bool warped() const { return density>=0; }
+};
+struct Plan {
+    Leg first,second;
+    bool active() const { return first.warped(); }
+    bool shared() const { return first.graph>=0 && first.graph==second.graph; }
+};
+
+template<class Presets,class Size>
+int smaller(const Presets& presets,Size size,int graph) {
+    const Grid ref=size(graph);
+    int best=-1,area=0;
+    for (int i=0;i<int(presets.size());++i) {
+        const auto& p=presets[i];
+        if (p.is_2x || p.is_tile_ref) continue;
+        const Grid g=size(p.pass1_idx);
+        if (g.w<ref.w && g.h<ref.h && g.w*g.h>area) {
+            best=i;
+            area=g.w*g.h;
+        }
+    }
+    return best;
+}
+
+// Step reduces the working grid by one rung. Balanced targets the next
+// rung's density on a grid two steps down. Dense is the only policy that
+// can directly compress 512 into 384 (including on shorter ladders).
+template<class Presets,class Size>
+Plan plan_pair(const Presets& presets,Size size,int selected,int w,int h,Settings s,bool sync=true) {
+    if (!sync && !first_only(s.pair)) return {};
+    if (!s.enabled || s.pair==Pair::Off || selected<0 || selected>=int(presets.size())) return {};
+    const auto& p=presets[selected];
+    if (!p.is_2x || p.is_tile_ref || p.pass2_idx<0) return {};
+    auto leg=[&](int graph,bool two_steps,bool dense,Leg& out) {
+        int step=smaller(presets,size,graph);
+        if (step<0) return false;
+        int mid=presets[step].pass1_idx;
+        if (two_steps) {
+            const auto from=size(graph),to=size(mid);
+            if (to.w*5<from.w*4 || to.h*5<from.h*4) {
+                if (!dense) return false;
+            } else {
+                step=smaller(presets,size,mid);
+                if (step<0) return false;
+            }
+        }
+        out.graph=presets[step].pass1_idx;
+        out.density=two_steps && !dense ? mid : graph;
+        const Grid ref=size(out.density),work=size(out.graph);
+        return out.map.build(w,h,ref.w,ref.h,work.w,work.h,s,dense);
+    };
+    Plan plan;
+    const bool deep=s.pair==Pair::Balanced || s.pair==Pair::Dense ||
+                    s.pair==Pair::Mixed || s.pair==Pair::Fast;
+    if (!leg(p.pass1_idx,deep,s.pair==Pair::Dense,plan.first)) return {};
+    if (!first_only(s.pair)) {
+        if (!leg(p.pass2_idx,s.pair==Pair::Fast,false,plan.second)) return {};
+    } else plan.second.graph=p.pass2_idx;
+    // One engine owns one map. The same-grid fast path requires identical sampling.
+    if (plan.shared() && plan.first.density!=plan.second.density) return {};
+    const auto a=size(plan.first.graph),b=size(plan.second.graph);
+    if (a.w>b.w || a.h>b.h) return {};
+    return plan;
+}
+
 template<class Presets, class Engines>
 int resolve(const Presets& presets,const Engines& engines,int selected,bool sync,int passes,
             int w,int h,Settings s,Layout& layout) {
     if (!s.enabled || !sync || passes!=1 || selected<0 || selected>=int(presets.size())) return -1;
     const auto& ref=presets[selected];
     if (ref.is_tile_ref || ref.is_2x) return -1;
-    const auto& large=*engines[ref.pass1_idx];
-    int best=-1, area=0;
-    for (int i=0;i<int(presets.size());++i) {
-        const auto& p=presets[i];
-        if (p.is_tile_ref || p.is_2x) continue;
-        const auto& small=*engines[p.pass1_idx];
-        const int gw=small.grid_w(), gh=small.grid_h();
-        if (gw<large.grid_w() && gh<large.grid_h() && gw*gh>area) {
-            best=i;
-            area=gw*gh;
-        }
-    }
+    auto size=[&](int i){return Grid{engines[i]->grid_w(),engines[i]->grid_h()};};
+    int best=smaller(presets,size,ref.pass1_idx);
     if (best<0) return -1;
-    const auto& small=*engines[presets[best].pass1_idx];
-    return layout.build(w,h,large.grid_w(),large.grid_h(),small.grid_w(),small.grid_h(),s) ? best : -1;
+    Grid large=size(ref.pass1_idx),small=size(presets[best].pass1_idx);
+    return layout.build(w,h,large.w,large.h,small.w,small.h,s) ? best : -1;
 }
 
 } // namespace foveated

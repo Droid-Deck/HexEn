@@ -510,12 +510,15 @@ inline ImageTuning read_image(const Json& j) {
 }
 
 inline Json foveation_json(foveated::Settings s) {
-    return {{"enabled",s.enabled},{"width",s.width},{"height",s.height},{"x",s.x},{"y",s.y}};
+    return {{"enabled",s.enabled},{"pair",foveated::name(s.pair)},{"width",s.width},{"height",s.height},{"x",s.x},{"y",s.y}};
 }
 inline foveated::Settings read_foveation(const Json& j) {
     foveated::Settings s;
     if (!j.contains("foveation") || !j["foveation"].is_object()) return s;
     const auto& f=j["foveation"];
+    if (f.contains("pair") && f["pair"].is_string())
+        for (unsigned i=0;i<std::size(foveated::policies);++i)
+            if (f["pair"]==foveated::policies[i]) s.pair=static_cast<foveated::Pair>(i);
     s.enabled=f.contains("enabled") && f["enabled"].is_boolean() && f["enabled"].get<bool>();
     auto read=[&](const char* key,int fallback) {
         auto it=f.find(key);

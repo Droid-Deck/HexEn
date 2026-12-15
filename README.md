@@ -23,7 +23,7 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**New on the starting grid** · [Portable r6](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261215-r6) adds [Foveated NR](#bonus-lap--eyes-on-the-apex). Keep the center sharp on a smaller neural grid. Your existing models work, and uniform sampling stays on by default.
+**New on the starting grid** · [Portable r7](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261215-r7) brings [Foveated NR](#bonus-lap--eyes-on-the-apex) to two-pass presets, including Async with Local motion. Your existing models work, and uniform sampling stays on by default.
 
 > [!IMPORTANT]
 > **Before you download** · Windows 11 ARM64 on Snapdragon X2 Elite or Elite Extreme, updated Hexagon V81 and Adreno drivers, Python 3.11+ and Qualcomm QAIRT 2.51.40+ (tested with 2.53).
@@ -79,7 +79,8 @@ If you dismissed setup, look under the **^** beside the clock. **Import weights.
 | Keep the most-used controls on screen | **Compact** in the panel header or `--compact-panel` |
 | Collapse to the status pill and return | **Ctrl+Alt+N** |
 | Tune the neural edit or compare settings | **Image** → **Store A** and **Swap A/B** |
-| Spend more of the neural samples near the center | **Sync** → **1× 448** → **Fovea** → **Foveated NR** (r6) |
+| Spend more of the neural samples near the center | **Sync** → **1× 448** → **Fovea** → **Foveated NR** |
+| Track a moving subject between neural updates | **Async** → **B · 2× 512** → **Fovea** → **First pass · Balanced** + **Local motion** |
 | Recover a missing picture | **Capture** or the tray menu → **Retry capture** |
 | Stop HexEn entirely | **Ctrl+Alt+F12** |
 | Test tray model loading without capture | `.\HexEn.ps1 --check-tray` |
@@ -94,6 +95,8 @@ If you dismissed setup, look under the **^** beside the clock. **Import weights.
 **Two-pass bonus.** In uncapped Async with local motion or reprojection enabled, HexEn can wait briefly for a newer frame after repeated scene changes. In a [60 Hz B512 replay with frequent cuts](docs/ATTENTION_AND_TEMPORAL.md#two-pass-correction-age), that brought the age of the displayed correction at the 95th percentile down from **68.10 to 51.61 ms**. On a steady pan the automatic setting left timing almost unchanged.
 
 ## Bonus lap · Eyes on the apex
+
+**Double lap** · For [two-pass foveation](QUICKSTART.md#two-pass-foveation), try **B · 2× 512** with **First pass · Balanced**. The first pass runs at 384 with 448 sampling density in the center. The second pass stays at 512, so you can use [Async with Local motion](QUICKSTART.md#async-with-local-motion-compensation). For the biggest speedup in our [replay](docs/COMPOSITOR.md#two-pass-sampling), switch to Sync and try **Both · Fast**. Watch the edges as you pan.
 
 Watch the driver ahead. Now watch the fence posts flying past. Which one deserves more of Hexagon's attention?
 

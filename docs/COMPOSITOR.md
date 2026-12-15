@@ -8,6 +8,50 @@ The reference is the selected 1× preset. The next smaller installed 1× grid mu
 
 The worker builds forward and inverse coordinate tables on geometry changes. The four-tap NEON input sampler and existing Surface Match or RGB-JBU compositor use those tables. No additional neural pass is required. Preview and outline draw after snapshots. Changing the mapping clears temporal and exact-reuse state with the async producer paused. The static-pixel history gate remains available. Global temporal shift estimation is suspended on the warped grid because a constant pan changes scale near the edges.
 
+### Two-pass sampling
+
+Portable r7 extends r6 with [separate 2× controls](../QUICKSTART.md#two-pass-foveation). The selected preset stays intact. The worker chooses two existing graphs and builds one coordinate map per compressed input. Each map has its own reference density. Both inputs sample the original scene. The bridge adds the first correction to the second input before the second feature lift.
+
+For each active second-grid texel center, invert the second map if present, normalize to a scene fraction, then apply the first map. Extend the nearest active pixel into padding. Cache the resulting indices and bilinear weights until the mapping changes. Equal grids with identical maps share one engine and keep the direct second lift. Switching modes, moving the rectangle or returning to uniform sampling invalidates bridge tables, temporal history and exact-input reuse. First-pass-only modes keep the final uniform grid eligible for global reprojection and [Async Local motion](ATTENTION_AND_TEMPORAL.md#async-first-pass-foveation). Both-pass modes suspend it.
+
+For a batch job, select `2x_512` and set `"foveation": {"enabled":true,"pair":"balanced"}`. The values are `off` (default for 2×), `first`, `balanced`, `dense`, `both`, `mixed` and `fast` in panel order. The report includes `working_preset` and `center_grids`. A derived pair can use installed graphs without having its own manifest entry. Per-frame `bridge_ms` is part of Sync `processing_ms`.
+
+#### Two-pass replay on X2 Elite Extreme
+
+Stock ladders, QAIRT 2.53, eight threads, 2880 × 1800, Surface Match, 100% strength, 1.0 boost, 60% centered rectangle. Each timing is the median across three alternating-order runs of 23 local frames after four warmups per run. It covers input preparation through composition, excluding disk, initial map construction, capture and presentation. All candidates ran two graphs per frame. The reference was uniform 512 → 512 within each model family.
+
+| 2× setting | Working grids | B ms | A ms | B center / rim error | A center / rim error |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Full reference | 512 → 512 | 30.45 | 97.56 | 0 / 0 | 0 / 0 |
+| Ordinary mixed | 384 → 512 | 25.36 | 80.06 | 1.22 / 1.28 | 1.83 / 1.78 |
+| First · Step | 448 → 512 | 27.20 | 88.08 | 1.55 / 1.48 | 2.04 / 2.08 |
+| First · Balanced | 384 → 512 | 25.10 | 79.83 | 1.14 / 1.31 | 1.95 / 2.04 |
+| First · Dense | 384 → 512 | 25.07 | 80.56 | 1.24 / 1.59 | 2.17 / 2.35 |
+| Both · Step | 448 → 448 | 23.32 | 78.13 | 2.71 / 2.62 | 4.00 / 3.94 |
+| Both · Mixed | 384 → 448 | 21.66 | 70.05 | 1.90 / 2.05 | 3.12 / 3.12 |
+| Both · Fast | 384 → 384 | 19.40 | 61.33 | 2.03 / 2.25 | 3.51 / 3.50 |
+
+Errors are mean absolute RGB differences in 8-bit levels on 23 stills with reset history. The rim is outside the central 80% of each axis. A separate 12-frame sequence with temporal strength 0.30 measured differences in frame-to-frame RGB changes. On B, Balanced reduced center change error from 1.40 to 1.31 versus ordinary 384 → 512, while rim error rose from 1.26 to 1.33. On A the corresponding errors rose from 1.46 / 1.32 to 1.72 / 1.78. These measure similarity to a model output. They cannot establish perceived quality or isolate flicker.
+
+The median B bridge took 0.80 ms for ordinary 384 → 512, 0.74 ms for Balanced and 0.43 ms for Fast. Smaller graphs account for most of the time saved. For an exploratory energy check, two reversed-order runs per mode used three roughly one-second Windows PDH samples each. Excluding each first sample, gross NPU energy per fresh correction averaged about 137 / 111 / 85 mJ on B and 560 / 437 / 315 mJ on A for full / Balanced / Fast. Whole-SoC readings varied with background load. Treat these short replays as preliminary. Game FPS and battery life were not measured.
+
+### Equal-grid fidelity study
+
+A second X2 Elite Extreme replay compared each mode to **uniform sampling on the exact same two graphs**, including temporary uniform pairs missing from the preset menu. Both arms used the same full 512 → 512 reference and the settings above. The table shows the change in mean absolute RGB error in 8-bit levels, foveated minus uniform. Negative values are closer to the reference. Each cell lists center / rim. Motion compares frame-to-frame changes on 11 transitions with temporal strength 0.30.
+
+| Mode | Graph widths | B still | B motion | A still | A motion |
+| --- | --- | ---: | ---: | ---: | ---: |
+| First · Step | 448 → 512 | +0.06 / +0.01 | +0.05 / +0.11 | <0.01 / +0.18 | −0.03 / +0.20 |
+| First · Balanced | 384 → 512 | −0.08 / +0.03 | −0.09 / +0.07 | +0.12 / +0.25 | +0.26 / +0.46 |
+| First · Dense | 384 → 512 | +0.02 / +0.31 | −0.10 / +0.23 | +0.34 / +0.57 | +0.43 / +0.85 |
+| Both · Step | 448 → 448 | −0.11 / −0.02 | −0.19 / +0.10 | <0.01 / +0.36 | −0.22 / +0.39 |
+| Both · Mixed | 384 → 448 | −0.19 / +0.15 | −0.10 / +0.21 | <0.01 / +0.27 | +0.03 / +0.56 |
+| Both · Fast | 384 → 384 | −0.10 / +0.06 | −0.13 / +0.12 | +0.03 / +0.18 | +0.61 / +0.89 |
+
+**Preset B.** First · Balanced improved center similarity on 13 of 23 stills and 8 of 11 transitions with a smaller rim penalty than Dense. Both · Step improved the center on 20 stills and 10 transitions, but the moving rim lost fidelity. At 384 → 384, Fast improved the center on 13 stills and 7 transitions. Only 2 transitions improved at the rim.
+
+**Preset A.** Every mode increased average rim error on stills and transitions. Start with ordinary 384 → 512. Across two timing rounds in reverse order, four warmups and 23 measured frames per arm per round, every matched pair was within 1% in median processing time. For Balanced, uniform versus foveated was 25.44 vs 25.48 ms on B and 81.06 vs 80.78 ms on A. The small sample contains related frames and one motion sequence. These measurements cannot predict which picture a player will prefer.
+
 ### Prototype measurements
 
 Snapdragon X2 Elite Extreme, 2880 × 1800, stock Preset B, Sync, eight threads, one pass, Surface Match, 60% center on each axis. Six alternating rounds of 23 local frames after warmup. Medians cover input preparation through composition, excluding capture and presentation.

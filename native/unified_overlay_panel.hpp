@@ -41,6 +41,7 @@ struct LadderPreset {
     int tile_idx = -1;
     float tile_overlap = 0.25f;
     int hf_radius = 48;
+    foveated::Grid grid{};
 };
 
 struct ModelFamilyTab {
@@ -50,6 +51,7 @@ struct ModelFamilyTab {
 
 struct PanelTelemetry {
     int foveated_preset = -1;
+    std::string pair_grids,pair_center;
     overlay_extras::DeadlineState deadline_state = overlay_extras::DeadlineState::Burst;
     double fps = 0.0;
     double npu_ms = 0.0;
@@ -295,6 +297,7 @@ public:
 private:
     bool compact_ = false, image_open_ = false, capture_open_ = false, fovea_open_ = false;
     foveated::Settings pending_focus_{};
+    int capture_width_=0,capture_height_=0;
     int drag_ = -1;
     overlay_extras::ImageTuning stored_image_{};
     bool have_stored_image_ = false;
@@ -330,7 +333,7 @@ private:
         ToggleMini,
         Compact, StepPreset, CurrentPreset, Image, Capture, CaptureAction,
         Slider, ResetImage, StoreImage, RestoreImage,
-        Fovea, Foveation, PreviewInput, Outline, ResetFocus,
+        Fovea, Foveation, PairMode, PreviewInput, Outline, ResetFocus,
         Models,
         Tools,
         Family,
@@ -419,8 +422,28 @@ private:
             buttons_.push_back({{pad+212,y,pad+inner_w,y+26},BtnKind::CycleSplit,0,"Split",""});
             y += 36;
             if (fovea_open_) {
-                buttons_.push_back({{pad,y,pad+inner_w,y+28},BtnKind::Foveation,0,"Foveated NR",""});
-                y+=36;
+                buttons_.push_back({{pad,y,pad+36,y+26},BtnKind::StepPreset,-1,"<",""});
+                buttons_.push_back({{pad+42,y,pad+inner_w-42,y+26},BtnKind::CurrentPreset,0,"Presets",""});
+                buttons_.push_back({{pad+inner_w-36,y,pad+inner_w,y+26},BtnKind::StepPreset,1,">",""});
+                y+=32;
+                buttons_.push_back({{pad,y,pad+inner_w-111,y+28},BtnKind::Foveation,0,"Foveated NR",""});
+                buttons_.push_back({{pad+inner_w-105,y,pad+inner_w,y+28},BtnKind::PairMode,0,"1x only",""});
+                y+=34;
+                if (hooks_.get_local_motion && hooks_.set_local_motion) {
+                    buttons_.push_back({{pad,y,pad+inner_w,y+26},BtnKind::ToggleLocalMotion,0,"Local motion",""});
+                    y+=32;
+                }
+                // Each row is a complete policy. Keep unavailable choices in place
+                // so switching presets never moves the sliders under the cursor.
+                const char* modes[]={"Step","Balanced","Dense","Step","Mixed","Fast"};
+                for (int row=0;row<2;++row) {
+                    for (int col=0;col<3;++col) {
+                        const int x=pad+96+col*94, index=row*3+col;
+                        buttons_.push_back({{x,y,x+88,y+26},BtnKind::PairMode,index+1,modes[index],""});
+                    }
+                    y+=31;
+                }
+                y+=3;
                 const char* labels[]={"Center width","Center height","X offset","Y offset"};
                 for (int i=0;i<4;++i) {
                     buttons_.push_back({{pad,y,pad+inner_w,y+32},BtnKind::Slider,5+i,labels[i],""});
@@ -571,6 +594,47 @@ private:
         return -1;
     }
 
+    foveated::Grid grid(int graph) const {
+        for (const auto& p:presets_) if (p.pass1_idx==graph) return p.grid;
+        return {};
+    }
+
+    foveated::Plan preview_pair(int idx,foveated::Settings s,int mode) const {
+        s.enabled=true;
+        s.pair=static_cast<foveated::Pair>(mode);
+        const auto ref=grid(presets_[idx].pass1_idx);
+        const int w=capture_width_>0 ? capture_width_ : ref.w;
+        const int h=capture_height_>0 ? capture_height_ : ref.h;
+        return foveated::plan_pair(presets_,[this](int i){return grid(i);},idx,w,h,s,
+                                   hooks_.get_sync && hooks_.get_sync());
+    }
+
+    bool pair_available(int idx,foveated::Settings s,int mode) const {
+        if (mode && (!hooks_.get_sync || !hooks_.get_sync()) &&
+            !foveated::first_only(static_cast<foveated::Pair>(mode))) return false;
+        return !mode || idx<0 || idx>=int(presets_.size()) || !presets_[idx].is_2x ||
+            preview_pair(idx,s,mode).active();
+    }
+
+    std::wstring pair_hint(int idx,foveated::Settings s) const {
+        if (hover_idx_<0 || hover_idx_>=int(buttons_.size())) return {};
+        const auto& b=buttons_[hover_idx_];
+        if (b.kind!=BtnKind::PairMode) return {};
+        if (!b.param) return L"Use uniform sampling for every 2x preset";
+        if ((!hooks_.get_sync || !hooks_.get_sync()) && !foveated::first_only(static_cast<foveated::Pair>(b.param)))
+            return L"Both passes need Sync. Async keeps pass 2 uniform.";
+        if (idx<0 || idx>=int(presets_.size()) || !presets_[idx].is_2x)
+            return L"Choose a 2x preset to try these controls";
+        if (b.param==int(foveated::Pair::Dense) && (s.width>65 || s.height>65))
+            return L"Dense needs both center dimensions at 65% or less";
+        auto plan=preview_pair(idx,s,b.param);
+        if (!plan.active()) return L"No compatible grid for this mode and preset";
+        auto width=[&](int i){return std::to_wstring(grid(i).w);};
+        return L"Try  "+width(plan.first.graph)+L" > "+width(plan.second.graph)+
+            L"      Center  "+width(plan.first.density)+L" > "+
+            width(plan.second.warped()?plan.second.density:plan.second.graph);
+    }
+
     void handle_click(int idx) {
         if (idx < 0 || idx >= int(buttons_.size())) return;
         const auto b = buttons_[size_t(idx)];
@@ -616,6 +680,7 @@ private:
                 drag_=idx;
                 SetCapture(hwnd_);
                 return;
+            case BtnKind::PairMode:
             case BtnKind::Foveation:
             case BtnKind::PreviewInput:
             case BtnKind::Outline:
@@ -625,13 +690,20 @@ private:
                     if (b.kind==BtnKind::Foveation) {
                         s.enabled=!s.enabled;
                         if (!s.enabled) s.outline=s.preview=false;
-                    } else if (b.kind==BtnKind::ResetFocus) s=foveated::Settings{s.enabled};
+                    } else if (b.kind==BtnKind::PairMode) {
+                        if (!pair_available(hooks_.get_preset ? hooks_.get_preset() : 0,s,b.param)) break;
+                        s.pair=static_cast<foveated::Pair>(b.param);
+                    } else if (b.kind==BtnKind::ResetFocus) {
+                        const auto pair=s.pair;
+                        s=foveated::Settings{s.enabled};
+                        s.pair=pair;
+                    }
                     else if (s.enabled) {
                         if (b.kind==BtnKind::PreviewInput) s.preview=!s.preview;
                         else s.outline=!s.outline;
                     }
                     hooks_.set_foveation(s);
-                    if (hooks_.save_settings && (b.kind==BtnKind::Foveation || b.kind==BtnKind::ResetFocus))
+                    if (hooks_.save_settings && (b.kind==BtnKind::Foveation || b.kind==BtnKind::PairMode || b.kind==BtnKind::ResetFocus))
                         hooks_.save_settings();
                 }
                 break;
@@ -828,7 +900,13 @@ private:
         }
         if (mini_mode_ && tel.capture_denied) return std::string(buf) + "|wait";
         std::string signature(buf);
-        signature+="|fov"+std::to_string(tel.foveated_preset);
+        signature+="|fov"+std::to_string(tel.foveated_preset)+tel.pair_grids+tel.pair_center;
+        if (hooks_.get_foveation) {
+            auto s=hooks_.get_foveation();
+            signature+="|"+std::to_string(int(s.pair))+std::to_string(s.enabled)+
+                std::to_string(s.preview)+std::to_string(s.outline)+std::to_string(s.width)+
+                std::to_string(s.height)+"|"+std::to_string(s.x)+"|"+std::to_string(s.y);
+        }
         signature += "|" + tel.capture_status;
         if (capture_open_ && !compact_) signature += tel.capture_detail + tel.capture_target + tel.capture_error + std::to_string(tel.capture_mode);
         if (hooks_.get_image && !mini_mode_) {
@@ -880,9 +958,16 @@ private:
         auto focus=hooks_.get_foveation ? hooks_.get_foveation() : foveated::Settings{};
         if (fovea_open_ && drag_>=0 && drag_<int(buttons_.size()) && buttons_[drag_].param>=5)
             focus=pending_focus_;
-        const bool focused=focus.enabled && is_sync && !active_is_2x && !tiled &&
+        capture_width_=tel.width;
+        capture_height_=tel.height;
+        const bool focused=focus.enabled && !tiled &&
+                           (is_sync || (active_is_2x && foveated::first_only(focus.pair))) &&
+                           (active_is_2x ? tel.foveated_preset==cur_p && !tel.pair_grids.empty() : tel.pair_grids.empty()) &&
                            tel.foveated_preset>=0 && tel.foveated_preset<int(presets_.size());
-        if (focused) {
+        if (focused && active_is_2x) {
+            active_lbl=active_short+" -> "+tel.pair_grids+(focus.preview ? "  INPUT" : "  FOV");
+            active_short=tel.pair_grids+" FOV";
+        } else if (focused) {
             const auto& work=presets_[tel.foveated_preset];
             active_lbl=active_short+" -> "+work.res_label+(focus.preview ? "  INPUT" : "  FOV");
             active_short=work.short_label+" FOV";
@@ -1157,7 +1242,18 @@ private:
                 DrawTextW(dc,(std::to_wstring(v)+L"%").c_str(),-1,&value,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
                 continue;
             }
-            if (b.kind==BtnKind::Fovea) {
+            if (b.kind==BtnKind::PairMode) {
+                if (b.param==1 || b.param==4) {
+                    RECT rc{12,b.rc.top,b.rc.left-4,b.rc.bottom};
+                    SelectObject(dc,font_body_);
+                    SetTextColor(dc,RGB(166,190,211));
+                    DrawTextW(dc,b.param==1 ? L"2x  First pass" : L"2x  Both",-1,&rc,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+                }
+                if (int(focus.pair)==b.param) {
+                    bg=RGB(22,66,84); bd=RGB(70,189,222); fg=RGB(172,243,255);
+                }
+                if (!pair_available(cur_p,focus,b.param)) fg=RGB(118,132,150);
+            } else if (b.kind==BtnKind::Fovea) {
                 if (focus.enabled) label+=" *";
                 if (fovea_open_) { bg=RGB(22,66,84); bd=RGB(70,189,222); }
             } else if (b.kind==BtnKind::Image || b.kind==BtnKind::Capture) {
@@ -1168,7 +1264,8 @@ private:
                 else if (image && hooks_.get_image && hooks_.get_image().active()) label+=" *";
                 if (open) { bg=RGB(22,66,84); bd=RGB(70,189,222); }
             } else if (b.kind==BtnKind::CurrentPreset) {
-                label=(cur_f>=0 && cur_f<int(families_.size()) ? families_[cur_f].short_label+"   " : "")+active_short;
+                label=(cur_f>=0 && cur_f<int(families_.size()) ? families_[cur_f].short_label+"   " : "")+
+                    (fovea_open_ && cur_p>=0 && cur_p<int(presets_.size()) ? presets_[cur_p].short_label : active_short);
             } else if (b.kind==BtnKind::RestoreImage && !have_stored_image_) {
                 fg=RGB(130,146,170);
             } else if (b.kind==BtnKind::CaptureAction && b.param>=int(HexEnTray::AutoCapture) &&
@@ -1299,7 +1396,7 @@ private:
                 RECT rcb{cb.right + 6, b.rc.top, b.rc.right - 4, b.rc.bottom};
                 const wchar_t* caption = b.kind == BtnKind::ToggleSync ? L"Sync" : L"NPU deadline";
                 if (focus_check)
-                    caption=b.kind==BtnKind::Foveation ? L"Foveated NR   /   one grid down" :
+                    caption=b.kind==BtnKind::Foveation ? L"Foveated NR" :
                             b.kind==BtnKind::Outline ? L"Show outline" : L"Preview input";
                 if (motion_button) {
                     caption = compact_ ? (tiled || is_sync ? L"Motion (paused)" : L"Local motion") :
@@ -1338,12 +1435,20 @@ private:
         SelectObject(dc, font_small_);
         SetTextColor(dc, RGB(124, 138, 162));
         RECT rf{8, y_footer_, panel_w_ - 8, panel_h_ - 4};
+        const auto hint=fovea_open_ ? pair_hint(cur_p,focus) : std::wstring{};
         const std::wstring footer=compact_ ? to_wide(active_short+"    "+std::to_string(int(tel.fps+.5))+" FPS    "+(is_sync?"Sync":"Async"))
-            : fovea_open_ ? (!is_sync ? L"Paused   /   enable Sync to use Foveated NR" :
-                active_is_2x || tiled ? L"Paused   /   choose a single-pass 1x preset" :
-                !focus.enabled ? L"Keep center density on the next smaller grid" :
+            : fovea_open_ ? (
+                tiled ? L"Paused   /   tiled still preset" :
+                !hint.empty() ? hint :
+                !focus.enabled ? L"Enable Foveated NR to use these settings" :
+                !is_sync && !active_is_2x ? L"Async   /   choose a 2x preset and a First pass mode" :
+                !is_sync && !foveated::first_only(focus.pair) ? L"Uniform   /   Async supports the First pass row" :
+                active_is_2x && focus.pair==foveated::Pair::Off ? L"2x uniform   /   select a mode in either row" :
+                active_is_2x && focus.pair==foveated::Pair::Dense && (focus.width>65 || focus.height>65) ?
+                    L"Dense paused   /   reduce both axes to 65% or less" :
                 !is_on ? L"Enable Effect to check the working grid" :
-                !focused ? L"Inactive   /   needs a compatible smaller 1x grid" :
+                !focused ? L"Uniform   /   no compatible smaller grid for this mode" :
+                active_is_2x ? to_wide((focus.preview ? "Input 1    " : is_sync ? "Grids  " : local_motion ? "Async + motion   " : "Async   ")+tel.pair_grids+"     Center  "+tel.pair_center) :
                 focus.preview ? L"Packed input preview   /   snapshots stay clean" :
                 L"Center protected   /   edges use fewer samples")
             : image_open_ ? L"Lighting, color and detail affect the neural edit only"

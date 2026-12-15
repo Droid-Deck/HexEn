@@ -1,8 +1,8 @@
 #include "foveated_nr.hpp"
 #include <cassert>
 
-struct Preset { int pass1_idx; bool is_2x=false,is_tile_ref=false; };
-struct Grid {
+struct Preset { int pass1_idx; bool is_2x=false,is_tile_ref=false; int pass2_idx=-1; };
+struct TestGrid {
     int w,h;
     int grid_w() const { return w; }
     int grid_h() const { return h; }
@@ -10,8 +10,8 @@ struct Grid {
 
 int main() {
     using namespace foveated;
-    Grid g[]={{320,192},{384,224},{448,256},{512,288},{640,360}};
-    std::vector<Grid*> engines{g,g+1,g+2,g+3,g+4};
+    TestGrid g[]={{320,192},{384,224},{448,256},{512,288},{640,360}};
+    std::vector<TestGrid*> engines{g,g+1,g+2,g+3,g+4};
     std::vector<Preset> presets{{3},{1},{4},{0},{2},{1,true},{3,false,true}};
     Layout l;
     Settings s;
@@ -34,6 +34,79 @@ int main() {
     assert(t.same_geometry(s) && !(t==s));
     t.x++;
     assert(!t.same_geometry(s));
+
+    // The same preset can dispatch installed graphs without a ladder entry for that pair.
+    presets[0].is_2x=false;
+    presets.push_back({3,true,false,3});
+    presets.push_back({1,true,false,3});
+    presets.push_back({0,true,false,1});
+    auto size=[&](int i){return Grid{g[i].w,g[i].h};};
+    s={true};
+    auto plan=[&](Pair mode,int selected=7) {
+        s.pair=mode;
+        return plan_pair(presets,size,selected,2880,1800,s);
+    };
+    assert(!plan(Pair::Off).active() && !plan(Pair::First,9).active());
+    assert(!plan(Pair::Both,6).active() && !plan(Pair::First,2).active());
+    assert(plan(Pair::First,8).first.graph==0 && plan(Pair::Both,8).second.graph==2);
+    assert(!plan(Pair::Balanced,8).active());
+    for (unsigned i=0;i<std::size(policies);++i) {
+        auto mode=static_cast<Pair>(i);
+        auto sync=plan(mode);
+        auto async=plan_pair(presets,size,7,2880,1800,s,false);
+        const bool supported=mode==Pair::First || mode==Pair::Balanced || mode==Pair::Dense;
+        assert(async.active()==supported);
+        if (supported) {
+            assert(async.first.graph==sync.first.graph && async.first.density==sync.first.density);
+            assert(!async.shared() && !async.second.warped());
+            assert(async.second.graph==presets[7].pass2_idx);
+        }
+        assert(!plan_pair(presets,size,0,2880,1800,s,false).active()); // 1x
+        assert(!plan_pair(presets,size,6,2880,1800,s,false).active()); // tile
+        s.enabled=false;
+        assert(!plan_pair(presets,size,7,2880,1800,s,false).active());
+        s.enabled=true;
+    }
+    s.pair=Pair::First;
+    auto mixed=plan_pair(presets,size,8,1920,1080,s,false);
+    assert(mixed.first.graph==0 && mixed.second.graph==3 && !mixed.second.warped());
+    auto first=plan(Pair::First);
+    assert(first.first.graph==2 && first.first.density==3 && !first.second.warped());
+    auto balanced=plan(Pair::Balanced);
+    assert(balanced.first.graph==1 && balanced.first.density==2 && balanced.second.graph==3);
+    auto dense=plan(Pair::Dense);
+    assert(dense.first.graph==1 && dense.first.density==3 && dense.second.graph==3);
+    assert(plan(Pair::Both).shared() && plan(Pair::Both).first.graph==2);
+    assert(plan(Pair::Fast).shared() && plan(Pair::Fast).first.graph==1);
+    presets[4].is_2x=true; // Short ladder without 448
+    assert(!plan(Pair::Balanced).active() && !plan(Pair::First).active());
+    assert(plan(Pair::Dense).first.graph==1);
+    presets[4].is_2x=false;
+    s.width=75;
+    assert(!plan(Pair::Dense).active());
+    for (int x : {-12,0,12}) for (Pair mode : {Pair::First,Pair::Balanced,Pair::Mixed,Pair::Both,Pair::Fast}) {
+        s.x=x; s.normalize();
+        auto pair=plan(mode);
+        assert(pair.active());
+        auto& src=pair.first.map.x;
+        const Axis* dst=pair.second.warped()? &pair.second.map.x:nullptr;
+        int n=dst?dst->work:461;
+        double last=-1;
+        for(int c=-3;c<n+3;c++) {
+            float b=bridge(c+4,4,n,dst,2,src);
+            assert(b>=last && b>=2 && b<=src.work+1);
+            last=b;
+            if(c<0 || c>=n) continue;
+            if(pair.shared()) assert(std::abs(b-(c+2))<.0001);
+            if(b>2 && b<src.work+1) {
+                double scene=src.transform(b-1.5,true)/src.reference;
+                double expected=dst?dst->transform(c+.5,true)/dst->reference:(c+.5)/n;
+                assert(std::abs(scene-expected)<.00001);
+            }
+        }
+    }
+    t=s; t.pair=Pair::Off;
+    assert(!s.same_geometry(t));
 
     for (int i=1;i<5;i++) for (int w:{1280,1921,2880,3440})
     for (int size:{20,45,60,75}) for (int shift:{-38,0,38}) {

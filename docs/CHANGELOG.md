@@ -1,5 +1,12 @@
 # HexEn change log
 
+## December 15, 2026 · Portable r7
+
+- Added [two-pass Foveated NR](../QUICKSTART.md#two-pass-foveation) in the Fovea tab. Choose a compressed first pass or compress both, preview the grid choices and save a mode per game. Existing profiles default to **1x only**.
+- First-pass foveation now works in Async with [Local Motion Compensation](../QUICKSTART.md#async-with-local-motion-compensation). The Fovea tab shares the Tools motion switch. The second input stays uniform. See [matched-grid comparisons](COMPOSITOR.md#equal-grid-fidelity-study).
+- [Photo finish](https://wildbiftek.github.io/HexEn/) now has three interactive comparisons. The README links to the sliders and the portable ZIP still excludes game imagery.
+- Aligned the first correction to the second input through cached coordinate tables. Both model families reuse existing graphs. [Replay results](COMPOSITOR.md#two-pass-sampling) cover timing, fidelity and preliminary energy measurements.
+
 ## December 15, 2026 · Portable r6
 
 - Added optional [Foveated NR](../QUICKSTART.md#foveated-nr-experimental) for single-pass Sync. The Fovea tab controls the protected center, packed-input preview and outline. Eligible presets use one smaller installed graph. Ordinary sampling remains the default.

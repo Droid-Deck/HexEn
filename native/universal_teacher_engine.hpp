@@ -291,6 +291,7 @@ public:
     // Only the display worker changes the mapping, with the async producer fenced.
     void configure_layout(int src_w, int src_h, const foveated::Layout* mapping) {
         foveated_grid_ = mapping != nullptr;
+        bridge_cache_.w1 = 0; // Density and offsets can change without a resize.
         src_w_ = src_w;
         src_h_ = src_h;
         has_prev_ = false;
@@ -622,13 +623,14 @@ public:
                                     uint16_t* dst_npu_u16, returnal_fast::ThreadPool& pool,
                                     double* out_interp_ms = nullptr,
                                     double* out_lift2_ms = nullptr,
-                                    bool legacy_unaligned = false) {
+                                    bool legacy_unaligned = false,
+                                    const foveated::Plan* plan = nullptr) {
         ensure_scratches(pool.size());
         const bool want_t = (out_interp_ms != nullptr) || (out_lift2_ms != nullptr);
         const auto t_beg = want_t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const size_t need = size_t(grid_h_) * grid_w_ * 3;
         if (S.proxy.size() != need) S.proxy.resize(need);
-        if (w1 == grid_w_ && h1 == grid_h_ &&
+        if ((!plan || plan->shared()) && w1 == grid_w_ && h1 == grid_h_ &&
             off1_x == off_x_ && off1_y == off_y_ &&
             fit1_w == fit_w_ && fit1_h == fit_h_) {
             const float* __restrict__ p0 = proxy0_hi.data();
@@ -686,7 +688,9 @@ public:
                 bridge_cache_.wy.resize(size_t(grid_h_));
                 bridge_cache_.wy0.resize(size_t(grid_h_));
                 for (int c = 0; c < grid_w_; ++c) {
-                    const float fx = bridge_map_coord(c, grid_w_, off_x_, fit_w_,
+                    const float fx = plan ? foveated::bridge(c,off_x_,fit_w_,
+                        plan->second.warped() ? &plan->second.map.x : nullptr,off1_x,plan->first.map.x)
+                        : bridge_map_coord(c, grid_w_, off_x_, fit_w_,
                                                       w1, off1_x, fit1_w, legacy_unaligned);
                     const int x0 = int(std::floor(fx));
                     const int x1 = std::min(w1 - 1, x0 + 1);
@@ -697,7 +701,9 @@ public:
                     bridge_cache_.wx0[size_t(c)] = 1.0f - wx;
                 }
                 for (int r = 0; r < grid_h_; ++r) {
-                    const float fy = bridge_map_coord(r, grid_h_, off_y_, fit_h_,
+                    const float fy = plan ? foveated::bridge(r,off_y_,fit_h_,
+                        plan->second.warped() ? &plan->second.map.y : nullptr,off1_y,plan->first.map.y)
+                        : bridge_map_coord(r, grid_h_, off_y_, fit_h_,
                                                       h1, off1_y, fit1_h, legacy_unaligned);
                     const int y0 = int(std::floor(fy));
                     const int y1 = std::min(h1 - 1, y0 + 1);

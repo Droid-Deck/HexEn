@@ -1,6 +1,6 @@
 # HexEn — Build, Onboarding, Key Findings, & Public Publishing Guide
 
-This guide covers clean Windows ARM64 builds, local model import, verification and publishing. [Portable r6](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261215-r6) includes [Foveated NR](QUICKSTART.md#foveated-nr-experimental) in the prebuilt overlay.
+This guide covers clean Windows ARM64 builds, local model import, verification and publishing. [Portable r7](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261215-r7) includes [single-pass and two-pass Foveated NR](QUICKSTART.md#foveated-nr-experimental) in the prebuilt overlay.
 
 ---
 
@@ -217,7 +217,7 @@ Run these checks from the repository root (your local `HexEn` directory) **befor
 
 #### Check the Fovea tab
 
-With a standard unified bundle, run the Sync self-test above and inspect `foveation_roundtrip_ok`, `foveation_still_tested` and `multi_res_matrix.foveated_grids_tested` in the report. Expect four eligible steps on the five-grid ladder. A null round-trip result means no eligible pair was exercised. The live checks cover changing offsets on a held frame, repainting inspection views without new inference, switching to Async and 2×, and restoring uniform sampling. See the [player manual](QUICKSTART.md#foveated-nr-experimental) for the visual check.
+With a standard unified bundle, run the Sync self-test above and inspect `foveation_roundtrip_ok`, `foveation_still_tested` and `multi_res_matrix.foveated_grids_tested` in the report. Expect four eligible 1× steps, 18 entries in `multi_res_matrix.foveated_pairs_tested` and nine in `multi_res_matrix.async_foveated_pairs_tested` on the full production ladder. The paired checks compare fresh, cached and repeated outputs and restore each original pair. A null round-trip result means no eligible pair was exercised. The live checks cover changing offsets on a held frame, repainting inspection views without new inference, switching to Async and 2×, and restoring uniform sampling. See the [player manual](QUICKSTART.md#foveated-nr-experimental) for the visual check.
 
 ### 5.2 Manual Dry-Run Inspection of What Git Would Publish
 Run `.\.venv\Scripts\python.exe -B -m scripts.verify_project_health` before committing. In a Git checkout this checks tracked and non-ignored files plus staged versions, including partially staged edits. The portable builder checks the staged folder separately. Both checks reject unapproved media, binary data in text and personal profile paths in HTML and SVG.

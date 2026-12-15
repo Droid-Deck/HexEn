@@ -6,7 +6,7 @@
 
 [Setup](#3-step-setup) · [Image tuning](#tuning-the-picture) · [Foveated NR](#foveated-nr-experimental) · [Hotkeys](#essential-in-game-hotkeys) · [Troubleshooting](#quick-troubleshooting)
 
-**Upgrading to [portable r6](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261215-r6)?** Exit HexEn with **Ctrl+Alt+F12**. Extract r6 into a fresh folder, copy your existing local model folders into its `models` directory and start **HexEn-Tray.cmd**. You can try [Foveated NR](#foveated-nr-experimental) without recompiling the app or converting your models again.
+**Upgrading to [portable r7](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261215-r7)?** Exit HexEn with **Ctrl+Alt+F12**. Extract r7 into a fresh folder, copy your existing local model folders into its `models` directory and start **HexEn-Tray.cmd**. You can try [Foveated NR](#foveated-nr-experimental) without recompiling the app or converting your models again.
 
 **HexEn** adds neural lighting and detail to a captured game image on Windows 11 ARM64. Hexagon V81 runs the neural network and Oryon blends the result. Adreno runs no HexEn inference shaders. Capture, presentation and shared memory can still affect game performance.
 
@@ -21,10 +21,10 @@
 Download the Windows ARM64 ZIP and its matching `.sha256` file from the [latest release](https://github.com/Wildbiftek/HexEn/releases/latest). From the download folder, run this PowerShell command with the filename for your release.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20261215-r6-win-arm64.zip
+Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20261215-r7-win-arm64.zip
 ```
 
-Compare the full hash with the one on the release page. If they differ, stop and [report the mismatch](SECURITY.md). The r6 executables are unsigned. Extract the entire ZIP to a writable folder before launching. The portable build includes both native executables and needs no C++ compiler.
+Compare the full hash with the one on the release page. If they differ, stop and [report the mismatch](SECURITY.md). The r7 executables are unsigned. Extract the entire ZIP to a writable folder before launching. The portable build includes both native executables and needs no C++ compiler.
 
 **Prerequisites on your PC:**
 1. **Windows 11 ARM64** (`24H2` / build `26100+` recommended) with up-to-date **Qualcomm Hexagon V81 NPU** (`30.0.230.10000+`) and **Adreno** (`32.0.181.0+`) drivers.
@@ -170,7 +170,7 @@ Lighting, Color and Detail range from 0 to 150%. Highlight guard ranges from 0 t
 
 ## Foveated NR (experimental)
 
-**Off by default in portable r6.** HexEn runs a smaller neural grid while keeping the selected grid's sampling density across a rectangle you choose. The edges get fewer samples and still receive enhancement. Your game keeps its full display resolution. The rectangle stays fixed on screen without eye tracking.
+**Off by default in portable r7.** HexEn runs a smaller neural grid while keeping the selected grid's sampling density across a rectangle you choose. The edges get fewer samples and still receive enhancement. Your game keeps its full display resolution. The rectangle stays fixed on screen without eye tracking.
 
 ### Try it in one lap
 
@@ -203,9 +203,42 @@ Both Preset A and B use these steps on a standard five-grid bundle. No model rec
 | 512 | 448 × 256 |
 | 640 | 512 × 288 |
 
-**Async, 2× and tiled 4K** suspend foveation. A shorter ladder can also leave it inactive. The next smaller installed 1× grid must retain at least 80% of **both** dimensions. Return to an eligible Sync preset to resume. Local motion runs in Async only. Foveated Sync keeps the normal static-pixel history filter and suspends global temporal reprojection.
+For **1×**, Async and tiled 4K suspend foveation. Portable r6 also suspends it for 2×. A shorter ladder can also leave it inactive. The next smaller installed 1× grid must retain at least 80% of **both** dimensions. Return to an eligible Sync preset to resume. Local motion runs in Async only. The static-pixel history filter remains available. Global temporal reprojection pauses when the final grid is compressed.
 
 **Compare at similar cost** by switching between foveated 448 and uniform 384. **Compare at the same selected grid** by toggling foveation at 448. Split shows the original game beside the current effect. If fine edges shimmer, reduce the protected width or height, or turn the feature off. [Measurements and limits](docs/COMPOSITOR.md#foveated-nr).
+
+### Two-pass foveation
+
+**New in portable r7.** Press **Insert**, expand the panel, enable **Effect** and **Sync**, then open **Fovea** and enable **Foveated NR**. The arrows change the selected preset. Click its name to return to the ladder. Choose **B · 2× 512** on the full ladder and start with **2x First pass → Balanced**. Hover over a choice to preview its grids.
+
+**1x only** is the default. It keeps all 2× presets uniform, including profiles saved in r6. The two rows below it are mutually exclusive. Choose one button. **2x First pass** keeps the second input uniform. **2x Both** compresses both inputs. The footer shows the actual grid widths and the density each pass targets in the center. The numbers describe sampling, not how much detail the model will recover.
+
+| Choice at 2× 512 | Running grids | Center density | What to watch |
+| --- | --- | --- | --- |
+| 1x only | 512 → 512 | 512 → 512 | Full uniform reference |
+| First pass · Step | 448 → 512 | 512 → 512 | One step down on the first pass |
+| First pass · Balanced | 384 → 512 | 448 → 512 | Compare with ordinary 384 → 512 at similar cost |
+| First pass · Dense | 384 → 512 | 512 → 512 | Stronger squeeze. Both center dimensions must be at most 65%. |
+| Both · Step | 448 → 448 | 512 → 512 | One step down on each pass |
+| Both · Mixed | 384 → 448 | 448 → 512 | Try this for a faster second pass |
+| Both · Fast | 384 → 384 | 448 → 448 | Lowest processing time here, with more visible changes |
+
+On the standard ladder, **2× 384**, **384 → 512** and **384 → 640** support Step in both rows. **512 → 640** supports all six choices. Chains starting at 320 stay uniform. Shorter ladders may have fewer options. Dimmed buttons indicate unavailable choices. Changing to an incompatible preset temporarily restores uniform sampling.
+
+**Preview input** shows the first pass. **Reset center and views** keeps your chosen mode. **Pin App** saves it for the game. To see the effect of foveation alone at 384 → 512, compare Balanced at 2× 512 with the ordinary 384 → 512 preset and **1x only**. On Preset A, try the ordinary mixed preset first. [Replay measurements](docs/COMPOSITOR.md#two-pass-sampling).
+
+### Async with Local Motion Compensation
+
+**New in portable r7.** To keep updating the display while the NPU works, try **Preset B · 2× 512** with **Auto** off.
+
+1. Press **Insert** and expand the panel. Open **Fovea**, turn on **Effect** and clear **Sync**.
+2. Check **Foveated NR**, choose **Balanced** in the **2x First pass** row and check **Local motion compensation**. This is the same switch as in Tools.
+3. Look for **Async + motion** and **384>512** in the footer. The first pass protects 448 center density. The second pass and motion matching use the ordinary 512 grid. Turn **Preview input** off before judging motion.
+4. Pan past a moving character against a textured background. Toggle Local motion to compare alignment. To compare sampling at similar cost, try ordinary **384 → 512** with **1x only**, keeping Local motion on.
+
+For fast motion, start with **Preset B**. In a 120 Hz synthetic pan test, A Balanced skipped the correction on about 29% of display ticks because the source had moved too far. B Balanced skipped none.
+
+**Step**, **Balanced** and **Dense** work in Async where the ladder supports them. Both-pass modes pause in Async and resume in Sync. Local motion is independent of foveation and pauses in Sync. **Pin App** saves the choices. [Equal-grid study](docs/COMPOSITOR.md#equal-grid-fidelity-study) · [Motion measurements](docs/ATTENTION_AND_TEMPORAL.md#async-first-pass-foveation)
 
 ## Essential In-Game Hotkeys
 
@@ -222,7 +255,7 @@ Both Preset A and B use these steps on a standard five-grid bundle. No model rec
 | **`Ctrl+Alt+P`** | Save lossless matched **`_raw` / `_enhanced` / `_split` PNG trio** (`results\snapshots\`) |
 | **`Ctrl+Alt+H`** | Toggle **Highlight / White HUD Text Protection** |
 | **`Ctrl+Alt+A`** | Toggle **Auto-Cadence Preset Governor** |
-| **`Ctrl+Alt+S`** | Switch between Sync and Async. Foveated NR needs single-pass Sync. Local motion needs Async. |
+| **`Ctrl+Alt+S`** | Switch between Sync and Async. Local motion needs Async. First-pass 2× foveation works in either mode in r7. |
 | **`Ctrl+Alt+F8`** | Toggle **ON ↔ Bypass** (`0` NPU calls & idle power relaxation when bypassed) |
 | **`Ctrl+Alt+F9` / `F10`** | Strength `-10%` / `+10%` *(saved in `overlay_prefs.json`)* |
 | **`Ctrl+Alt+F11`** | Cycle Boost (`1.00× / 1.35× / 1.75× / 0.75×`) |
@@ -232,8 +265,8 @@ Both Preset A and B use these steps on a standard five-grid bundle. No model rec
 
 ## Quick Troubleshooting
 
-- **No Fovea tab** — Exit the old tray process with **Ctrl+Alt+F12**, run **HexEn-Tray.cmd** from the extracted r6 folder and expand the full panel. The r5 portable predates this option.
-- **Foveated NR is checked but inactive** — Check the Fovea footer, enable Effect and Sync, and select a compatible 1× grid. Try 448 on a full bundle. If the picture looks squeezed, clear **Preview input**.
+- **No Fovea tab** — Exit the old tray process with **Ctrl+Alt+F12**, run **HexEn-Tray.cmd** from the extracted r7 folder and expand the full panel. Portable r5 has no Fovea tab and r6 only supports 1×.
+- **Foveated NR is checked but inactive** — Check the Fovea footer and enable Effect. For 1× or both-pass modes enable Sync. Try 1× 448 on a full bundle. For 2×, select a mode in either row. If the picture looks squeezed, clear **Preview input**.
 
 - **HexEn appears only after Alt+Tab in Skyrim SE** — Enable both **Windowed Mode** and **Borderless** in the game launcher, then restart Skyrim. Check `bFull Screen=0` and `bBorderless=1` in the active profile. HexEn's `--force-borderless` only restyles a window. See the [DX11 capture and visibility checks](docs/GAME_COMPATIBILITY_DLSS45_AND_HOOK_PATTERNS.md#skyrim-se-shows-hexen-only-after-alttab).
 - **Hotkeys don't trigger while a game is focused**: If the game runs as Administrator, right-click `HexEn.cmd` → **Run as administrator** so Windows UIPI lets global hotkeys and overlays interact with the elevated window.
