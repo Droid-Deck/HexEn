@@ -1,6 +1,6 @@
 # HexEn overlay plan
 
-**Current implementation** — Portable r5 includes the preset panel, Compact, Image, Tools, Capture and the status pill. Current source builds add [Foveated NR](../QUICKSTART.md#foveated-nr-experimental) in the full panel. See [using the controls](../QUICKSTART.md#tuning-the-picture), the [DX11 regression test](GAME_COMPATIBILITY_DLSS45_AND_HOOK_PATTERNS.md#dx11-regression-test) and [CPU results](COMPOSITOR.md#independent-image-controls).
+**Current implementation** — Portable r5 includes the preset panel, Compact, Image, Tools, Capture and the status pill. Portable r6 adds [Foveated NR](../QUICKSTART.md#foveated-nr-experimental) in the full panel. See [using the controls](../QUICKSTART.md#tuning-the-picture), the [DX11 regression test](GAME_COMPATIBILITY_DLSS45_AND_HOOK_PATTERNS.md#dx11-regression-test) and [CPU results](COMPOSITOR.md#independent-image-controls).
 
 The [original layout study](overlay-preview.html) is an illustrative design proposal. Actual navigation retains the ladder and Tools. History controls, held comparisons, semantic controls, automatic per-monitor scaling and advanced sharpening remain design ideas. Store A and Swap A/B currently exchange the four new edit sliders only.
 

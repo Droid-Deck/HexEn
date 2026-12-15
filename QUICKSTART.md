@@ -6,7 +6,7 @@
 
 [Setup](#3-step-setup) · [Image tuning](#tuning-the-picture) · [Foveated NR](#foveated-nr-experimental) · [Hotkeys](#essential-in-game-hotkeys) · [Troubleshooting](#quick-troubleshooting)
 
-This player manual covers r5 and current source builds. **Foveated NR requires a [newer source build](BUILD_AND_PUBLISHING.md#23-build-native-arm64-binaries)**. The r5 ZIP has no Fovea tab.
+**Upgrading to [portable r6](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261215-r6)?** Exit HexEn with **Ctrl+Alt+F12**. Extract r6 into a fresh folder, copy your existing local model folders into its `models` directory and start **HexEn-Tray.cmd**. You can try [Foveated NR](#foveated-nr-experimental) without recompiling the app or converting your models again.
 
 **HexEn** adds neural lighting and detail to a captured game image on Windows 11 ARM64. Hexagon V81 runs the neural network and Oryon blends the result. Adreno runs no HexEn inference shaders. Capture, presentation and shared memory can still affect game performance.
 
@@ -21,10 +21,10 @@ This player manual covers r5 and current source builds. **Foveated NR requires a
 Download the Windows ARM64 ZIP and its matching `.sha256` file from the [latest release](https://github.com/Wildbiftek/HexEn/releases/latest). From the download folder, run this PowerShell command with the filename for your release.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20261215-r5-win-arm64.zip
+Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20261215-r6-win-arm64.zip
 ```
 
-Compare the full hash with the one on the release page. If they differ, stop and [report the mismatch](SECURITY.md). The r5 executables are unsigned. Extract the entire ZIP to a writable folder before launching. The portable build includes both native executables and needs no C++ compiler.
+Compare the full hash with the one on the release page. If they differ, stop and [report the mismatch](SECURITY.md). The r6 executables are unsigned. Extract the entire ZIP to a writable folder before launching. The portable build includes both native executables and needs no C++ compiler.
 
 **Prerequisites on your PC:**
 1. **Windows 11 ARM64** (`24H2` / build `26100+` recommended) with up-to-date **Qualcomm Hexagon V81 NPU** (`30.0.230.10000+`) and **Adreno** (`32.0.181.0+`) drivers.
@@ -170,7 +170,7 @@ Lighting, Color and Detail range from 0 to 150%. Highlight guard ranges from 0 t
 
 ## Foveated NR (experimental)
 
-**Off by default in the current source build.** HexEn runs a smaller neural grid while keeping the selected grid's sampling density across a rectangle you choose. The edges get fewer samples and still receive enhancement. Your game keeps its full display resolution. The rectangle stays fixed on screen without eye tracking.
+**Off by default in portable r6.** HexEn runs a smaller neural grid while keeping the selected grid's sampling density across a rectangle you choose. The edges get fewer samples and still receive enhancement. Your game keeps its full display resolution. The rectangle stays fixed on screen without eye tracking.
 
 ### Try it in one lap
 
@@ -232,7 +232,7 @@ Both Preset A and B use these steps on a standard five-grid bundle. No model rec
 
 ## Quick Troubleshooting
 
-- **No Fovea tab** — The r5 portable predates this option. With a [current build](BUILD_AND_PUBLISHING.md#23-build-native-arm64-binaries), exit the old tray process with **Ctrl+Alt+F12**, open the rebuilt **HexEn.exe** and expand the full panel.
+- **No Fovea tab** — Exit the old tray process with **Ctrl+Alt+F12**, run **HexEn-Tray.cmd** from the extracted r6 folder and expand the full panel. The r5 portable predates this option.
 - **Foveated NR is checked but inactive** — Check the Fovea footer, enable Effect and Sync, and select a compatible 1× grid. Try 448 on a full bundle. If the picture looks squeezed, clear **Preview input**.
 
 - **HexEn appears only after Alt+Tab in Skyrim SE** — Enable both **Windowed Mode** and **Borderless** in the game launcher, then restart Skyrim. Check `bFull Screen=0` and `bBorderless=1` in the active profile. HexEn's `--force-borderless` only restyles a window. See the [DX11 capture and visibility checks](docs/GAME_COMPATIBILITY_DLSS45_AND_HOOK_PATTERNS.md#skyrim-se-shows-hexen-only-after-alttab).

@@ -139,7 +139,7 @@ python -m scripts.run_universal_overlay --model-dir models\dlss5_presetb_unified
 
 ### Choosing a bundle for Foveated NR
 
-The [Fovea controls](../QUICKSTART.md#foveated-nr-experimental) in current source builds reuse existing 1× graphs from the same model family. They require no new weights, special calibration or extra export flag. For the widest choice, use the default unified ladder.
+The [Fovea controls](../QUICKSTART.md#foveated-nr-experimental) in portable r6 reuse existing 1× graphs from the same model family. They require no new weights, special calibration or extra export flag. For the widest choice, use the default unified ladder.
 
 | Bundle | Eligible selected → working grids in Sync |
 | --- | --- |

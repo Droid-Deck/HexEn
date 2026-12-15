@@ -1,6 +1,6 @@
 # HexEn — Build, Onboarding, Key Findings, & Public Publishing Guide
 
-This guide covers clean Windows ARM64 builds, local model import, verification and publishing. [Portable r5](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261215-r5) predates Foveated NR. Build from the current source to test the Fovea tab.
+This guide covers clean Windows ARM64 builds, local model import, verification and publishing. [Portable r6](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261215-r6) includes [Foveated NR](QUICKSTART.md#foveated-nr-experimental) in the prebuilt overlay.
 
 ---
 

@@ -1,6 +1,6 @@
 # HexEn change log
 
-## Unreleased
+## December 15, 2026 · Portable r6
 
 - Added optional [Foveated NR](../QUICKSTART.md#foveated-nr-experimental) for single-pass Sync. The Fovea tab controls the protected center, packed-input preview and outline. Eligible presets use one smaller installed graph. Ordinary sampling remains the default.
 - Pin App stores the center size, offset and enable switch. Outline and preview stay out of profiles and snapshots. Async, 2×, tiled 4K and incompatible grid pairs resume uniform sampling.

@@ -12,7 +12,7 @@ I inspected the experimental `wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass` fork at
 
 ## How HexEn uses the idea
 
-HexEn's [Foveated NR](../QUICKSTART.md#foveated-nr-experimental) is an opt-in single-pass Sync feature in the source build. The [fork's compression guide](https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass/blob/a8a7a950c9fc1fe553a28bc607149a1178fe1a95/docs/NR-SPATIAL-COMPRESSION.md) credits [Yuri Grib's mapping](https://github.com/BeliyG3/optimizer-fps-dlss5/tree/64902dd6a02460e5f6b778504ec2a4005faf4d9c). With compression enabled, the fork defaults to an 80% center and 90% working extent per axis. HexEn starts at a 60% center and takes its working dimensions from a smaller precompiled graph in the loaded context.
+HexEn's [Foveated NR](../QUICKSTART.md#foveated-nr-experimental) is an opt-in single-pass Sync feature in portable r6. The [fork's compression guide](https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass/blob/a8a7a950c9fc1fe553a28bc607149a1178fe1a95/docs/NR-SPATIAL-COMPRESSION.md) credits [Yuri Grib's mapping](https://github.com/BeliyG3/optimizer-fps-dlss5/tree/64902dd6a02460e5f6b778504ec2a4005faf4d9c). With compression enabled, the fork defaults to an 80% center and 90% working extent per axis. HexEn starts at a 60% center and takes its working dimensions from a smaller precompiled graph in the loaded context.
 
 For example, a 2880 × 1800 capture fits about 410 × 256 samples into the 448 × 256 reference grid. The warp uses the full 384 × 224 working grid, including columns that uniform aspect fitting would pad. Sampling stays dense in the center. The outer image still contributes to inference. The CPU maps the signed correction back during composition.
 
