@@ -59,7 +59,7 @@ PUBLIC_ART_SHA256 = {
     "docs/images/hexen_logo.png": "f6436abd645bbbdf03999ba58a5ec2f36664d52d2fbc7e8e4a997c918e3dc823",
     "docs/images/hexen_logo_wordmark.png": "5b897a41cd8375f76b7da79a734f3b4f9c80f81bce29407ccf696e2dc5568eef",
     "docs/images/hexen_social_preview.png": "664621c9bbc6cacfc3da453997f2ba930e15a957a67f9d0d1ef745ff33df6643",
-    "native/hexen.ico": "6bceef389eea2d9d2829408ea0df0c805f49ec27e96b10c7d58d6d1f67e90b0e",
+    "native/hexen.ico": "9310803ee94f43e25ba97ee8dd875930b619d3f789f522d6aeee3f58f5638cd5",
 }
 
 ALLOWED_EXES: frozenset[str] = frozenset({
