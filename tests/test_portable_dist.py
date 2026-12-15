@@ -17,6 +17,29 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class TestPortableDistribution(unittest.TestCase):
+    def test_readme_comparisons_are_repository_only(self):
+        for rel in dist_mod.README_ONLY_SHA256:
+            with self.subTest(rel=rel):
+                with self.assertRaisesRegex(RuntimeError, "Unreviewed artwork"):
+                    dist_mod.audit_public_source(rel, b"replacement", repository=True)
+                with self.assertRaisesRegex(RuntimeError, "Unexpected public file type"):
+                    dist_mod.check_public_name(rel)
+        with self.assertRaises(RuntimeError):
+            dist_mod.check_public_name("docs/images/kcd2-extra.png", repository=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "portable"
+            dist_mod.stage_portable_dist(folder, include_native_binaries=False, run_smoke_test=False)
+            for rel in dist_mod.README_ONLY_SHA256:
+                self.assertFalse((folder / rel).exists())
+            manual = (folder / "README.md").read_text(encoding="utf-8")
+            self.assertNotIn("docs/images/kcd2-", manual)
+            self.assertIn("https://github.com/Wildbiftek/HexEn#photo-finish", manual)
+            (folder / next(iter(dist_mod.README_ONLY_SHA256))).write_bytes(b"fixture")
+            archive = Path(tmp) / "portable.zip"
+            with self.assertRaisesRegex(RuntimeError, "Unexpected public file type"):
+                dist_mod.create_portable_zip(folder, archive)
+            self.assertFalse(archive.exists())
+
     def test_publication_rejects_media_models_and_disguised_data(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp) / "release"

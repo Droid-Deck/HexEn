@@ -227,6 +227,16 @@ the same game PID. A negative power difference can reflect route variation
 or meter noise. Each energy figure uses one rail. Never sum battery, system,
 SoC and NPU readings.
 
+### Kingdom Come performance check
+
+To measure gameplay separately from the [still comparisons](https://github.com/Wildbiftek/HexEn#photo-finish), start a borderless session, close the tray overlay and stand at a fixed viewpoint. Warm up the scene, then repeat the same camera path during each 60-second interval. This example uses stock Preset B at the 640 grid. The stills record the grid and pass count only.
+
+```powershell
+.\HexEn.ps1 --qnn-session --title "Kingdom Come: Deliverance II" --preset 1x_640 --seconds 60 --rounds 2 --arms bypass sync
+```
+
+Keep the display resolution, game settings, frame cap and power source fixed. Compare game presents per second and the 95th percentile interval between game presents in both rounds. Report fresh corrections per second separately. Include the change in SoC watts relative to bypass only when both runs have valid readings from the same provider. Leave missing measurements blank. Capture intervals and the FPS digits in a still cannot establish the game's performance cost.
+
 ### X2 Elite Extreme replay check
 
 Two seven-second rounds on B384 sustained about 60 fresh corrections per

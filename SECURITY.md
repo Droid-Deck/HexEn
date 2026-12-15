@@ -18,7 +18,7 @@ Keep proprietary DLLs, archives containing them, extracted weights, compiled con
 
 ## Safe setup
 
-Download the portable ZIP from [HexEn releases](https://github.com/Wildbiftek/HexEn/releases). Compare its SHA-256 with the release notes before extracting it. Stop if the values differ. The r4 executables are unsigned. A matching digest checks file contents against the published value. It does not prove publisher identity.
+Download the portable ZIP from [HexEn releases](https://github.com/Wildbiftek/HexEn/releases). Compare its SHA-256 with the release notes before extracting it. Stop if the values differ. The r4 and r5 executables are unsigned. A matching digest checks file contents against the published value. It does not prove publisher identity.
 
 Use trusted SDKs, drivers and model sources. The importer parses the supplied NVIDIA DLL as data. The overlay loads native runtime libraries and consumes compiled models, so keep the installation folder and SDK search paths under your control.
 

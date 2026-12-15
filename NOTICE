@@ -17,6 +17,11 @@ to redistribute the source files or derived model bundles.
 NVIDIA and DLSS are trademarks of NVIDIA Corporation. HexEn is independent
 and is not sponsored or endorsed by NVIDIA, Qualcomm or Microsoft.
 
+The online README uses three Kingdom Come: Deliverance II comparisons for
+technical commentary. Warhorse Studios developed the game and Deep Silver
+published it. Game imagery belongs to its respective rights holders and
+is excluded from the MIT license and the portable distribution.
+
 Native JSON parsing uses nlohmann/json (single-header native/third_party/json.hpp),
 MIT licensed (Copyright (c) 2013-2025 Niels Lohmann); the full license text is
 retained in licenses/nlohmann-json-MIT.txt.

@@ -7,7 +7,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Wildbiftek/HexEn/releases">Portable releases</a> &nbsp; · &nbsp;
+  <a href="https://github.com/Wildbiftek/HexEn/releases/latest"><img src="docs/images/download.svg" width="368" alt="Download latest release for Windows ARM64" /></a>
+</p>
+
+<p align="center">
+  <a href="#photo-finish">In-game comparisons</a> &nbsp; · &nbsp;
   <a href="QUICKSTART.md">Quickstart</a> &nbsp; · &nbsp;
   <a href="docs/BYO_DLSS5_GUIDE.md">Weight import</a> &nbsp; · &nbsp;
   <a href="docs/HEXAGON_V81_X2EE_DLSS5_SOTA.md">Benchmarks</a> &nbsp; · &nbsp;
@@ -17,6 +21,13 @@
 # HexEn · Player 3 has entered the race
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
+
+> [!IMPORTANT]
+> **Before you download** · Windows 11 ARM64 on Snapdragon X2 Elite or Elite Extreme, updated Hexagon V81 and Adreno drivers, Python 3.11+ and Qualcomm QAIRT 2.51.40+ (tested with 2.53).
+>
+> **Bring your own weights.** You'll need a local `nvngx_dlssnr.dll` you're authorized to obtain, convert and use. HexEn reads it as data. [Import terms](docs/BYO_DLSS5_GUIDE.md#before-you-import) · [Setup and SHA-256 check](QUICKSTART.md#check-the-download)
+>
+> Pick the **win-arm64.zip** under [release assets](https://github.com/Wildbiftek/HexEn/releases/latest). The executables are **unsigned**. Check the published hash before extracting. Start with a **borderless windowed** game.
 
 Flip through the benchmark pages. CPU gets a lap time. GPU gets a lap time. Anybody remember to open the third garage?
 
@@ -30,8 +41,32 @@ On the Snapdragon X2 Elite Extreme, there's a Hexagon NPU rated at [**80 TOPS** 
 
 One small detail. Tuning a laptop for peak TOPS alone is like building an **F1 car without brakes**. Spectacular down the straight. Terrible at the first hairpin. So we gave Hexagon a [brake pedal](#pit-stop--who-ordered-the-brakes).
 
-> [!IMPORTANT]
-> **Bring your own weights.** HexEn is an independent project. It ships without NVIDIA DLLs or weights. Only import a copy of `nvngx_dlssnr.dll` that you're authorized to obtain, convert and use. HexEn reads it locally as data and builds models for your PC. [What the MIT license covers](docs/BYO_DLSS5_GUIDE.md#before-you-import).
+## Photo finish
+
+<!-- online-comparisons -->
+**Kingdom Come: Deliverance II** · Original on the **left**, HexEn on the **right**. Each comparison uses one captured 2880 × 1800 frame and a single pass at the 640 setting. Open an image for the full-resolution PNG.
+
+**A toast in the doorway** · The gold line divides one frame. Follow the dappled light across the plaster and the folds in the shirts. Each half shows a different part of the scene. For a comparison of the very same pixels, try the two pairs below.
+
+[![Two villagers drinking by a doorway, with original lighting on the left and HexEn on the right](docs/images/kcd2-doorway.png)](https://raw.githubusercontent.com/Wildbiftek/HexEn/main/docs/images/kcd2-doorway.png)
+
+<details>
+<summary><strong>Two full side-by-side comparisons</strong> · 5760 × 1800 each</summary>
+
+**Inn courtyard** · Compare the ground beneath the roof with the sunlit field beyond the fence. Across the frame, pixels in the darkest range (original luma below 60 out of 255) average about 33 before and 36 after. Bright pixels above 210 average 228 before and 215 after.
+
+[![The same inn courtyard shown twice, original left and enhanced right](docs/images/kcd2-courtyard.png)](https://raw.githubusercontent.com/Wildbiftek/HexEn/main/docs/images/kcd2-courtyard.png)
+
+**Hans Capon** · Look along the shaded cheek, the edge of the sleeve and the grain of the table. Zoom in on the boundary between hair and grass to judge how well the lighting follows a fine edge.
+
+[![Hans Capon seated in patchy sunlight, original left and enhanced right](docs/images/kcd2-hans-capon.png)](https://raw.githubusercontent.com/Wildbiftek/HexEn/main/docs/images/kcd2-hans-capon.png)
+
+</details>
+
+Game imagery from [Kingdom Come: Deliverance II](https://store.steampowered.com/app/1771300/Kingdom_Come_Deliverance_II/), developed by Warhorse Studios and published by Deep Silver. These three images illustrate HexEn's image processing. The game artwork belongs to its respective rights holders and is excluded from HexEn's MIT license and portable ZIP.
+<!-- /online-comparisons -->
+
+Still frames show changes to lighting and detail. For motion, FPS, frame times and power, [run a matched game test](docs/NPU_DEADLINES.md#matched-qnn-sessions). No live game performance or battery-life claim is based on these shots.
 
 ## Stage 1 · Start your engines
 

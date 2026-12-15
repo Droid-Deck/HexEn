@@ -1,6 +1,10 @@
 # HexEn change log
 
-## Unreleased
+## December 15, 2026 · Portable r5
+
+- Added a download button, compatibility checklist and three matched Kingdom Come: Deliverance II comparisons to the [online README](https://github.com/Wildbiftek/HexEn#photo-finish). The portable ZIP excludes game images. The comparison check accepts only the three reviewed files in the repository.
+- Added automated Windows tests without weights on pushes and pull requests. The host compiler probe and path checks now handle the hosted Windows environment.
+- The r5 tag identifies the source used to build the unsigned ARM64 package. The inference and overlay code is unchanged from the refreshed r4 build. Existing r4 users can keep their compiled models.
 
 - File Explorer and the Windows tray now show the red X inside a hexagonal loupe with a transparent background at 14 sizes from 16 to 256 pixels.
 - The portable builder and project health checks now verify the MinGW-w64 runtime, winpthreads and LLVM notices against the toolchain copies. A missing or modified notice blocks packaging.

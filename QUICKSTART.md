@@ -12,14 +12,15 @@
 
 ## 3-Step Setup
 
+<a id="check-the-download"></a>
 ### Step 1 — Copy the Folder & Check Your System
-Download the Windows ARM64 ZIP from [Releases](https://github.com/Wildbiftek/HexEn/releases). From its download folder, run this PowerShell command with the filename for your release.
+Download the Windows ARM64 ZIP and its matching `.sha256` file from the [latest release](https://github.com/Wildbiftek/HexEn/releases/latest). From the download folder, run this PowerShell command with the filename for your release.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20261214-r4-win-arm64.zip
+Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20261215-r5-win-arm64.zip
 ```
 
-Compare the full hash with the one on the release page. If they differ, stop and [report the mismatch](SECURITY.md). The r4 executables are unsigned. Extract the entire ZIP to a writable folder before launching. The portable build includes both native executables and needs no C++ compiler.
+Compare the full hash with the one on the release page. If they differ, stop and [report the mismatch](SECURITY.md). The r5 executables are unsigned. Extract the entire ZIP to a writable folder before launching. The portable build includes both native executables and needs no C++ compiler.
 
 **Prerequisites on your PC:**
 1. **Windows 11 ARM64** (`24H2` / build `26100+` recommended) with up-to-date **Qualcomm Hexagon V81 NPU** (`30.0.230.10000+`) and **Adreno** (`32.0.181.0+`) drivers.

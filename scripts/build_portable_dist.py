@@ -62,6 +62,14 @@ PUBLIC_ART_SHA256 = {
     "native/hexen.ico": "9310803ee94f43e25ba97ee8dd875930b619d3f789f522d6aeee3f58f5638cd5",
 }
 
+# Three approved README comparisons. Never add these to PUBLIC_ART_SHA256,
+# which doubles as the list of artwork required in portable packages.
+README_ONLY_SHA256 = {
+    "docs/images/kcd2-courtyard.png": "668d2b11de3b723e5cb84797b8b7aa7b09b7e17f0933af5835a49fa273466a60",
+    "docs/images/kcd2-hans-capon.png": "d2b4c147873f9edce2101391bc77ac6961ce2531dfe373a8c12dc5f7a000d843",
+    "docs/images/kcd2-doorway.png": "72a6319ce748c321945100ca42557f5dc928f65a307796a1abb61f1d3a0d1f87",
+}
+
 ALLOWED_EXES: frozenset[str] = frozenset({
     "bin/universal_hexagon_overlay.exe",
     "bin/teacher_v35_unified_bench.exe",
@@ -97,24 +105,27 @@ PRIVATE_DOC_PARTS = frozenset({
 })
 
 
-def check_public_name(rel: str) -> None:
+def check_public_name(rel: str, *, repository: bool = False) -> None:
     """Reject private output trees and unapproved file types before copying or reading."""
     path = Path(rel)
     if PRIVATE_DOC_PARTS.intersection(part.lower() for part in path.parts[:-1]) or (
         rel.lower().startswith(("scripts/archive/", "native/archive/", "models/")) and rel != "models/README.md"
     ):
         raise RuntimeError(f"Private file in publication: {rel}")
+    if repository and rel in README_ONLY_SHA256:
+        return
     if (rel not in PUBLIC_ART_SHA256 and rel not in {"LICENSE", "NOTICE", ".gitignore", ".gitattributes"}
             and path.suffix.lower() not in TEXT_AUDIT_EXTS):
         raise RuntimeError(f"Unexpected public file type: {rel}")
 
 
-def audit_public_source(rel: str, source: Path | bytes) -> None:
+def audit_public_source(rel: str, source: Path | bytes, *, repository: bool = False) -> None:
     """Check a repository or portable source file, including HTML and SVG."""
-    check_public_name(rel)
+    check_public_name(rel, repository=repository)
     data = source.read_bytes() if isinstance(source, Path) else source
-    if rel in PUBLIC_ART_SHA256:
-        if sha256(data).hexdigest() != PUBLIC_ART_SHA256[rel]:
+    expected = PUBLIC_ART_SHA256.get(rel) or README_ONLY_SHA256.get(rel)
+    if expected:
+        if sha256(data).hexdigest() != expected:
             raise RuntimeError(f"Unreviewed artwork: {rel}")
         return
     try:
@@ -171,6 +182,7 @@ def audit_staged_package(out_dir: Path, *, expect_prebuilt_exes: bool) -> dict:
         "AGENTS.md",
         "README.md",
         "models/README.md",
+        "docs/images/download.svg",
         "docs/images/hexen_grand_prix.svg",
         "docs/SNAPDRAGON_X2_EE_SILICON_REVIEW.md",
     ]
@@ -310,7 +322,7 @@ def create_portable_zip(out_dir: Path, zip_path: Path) -> Path:
     """Zip staged portable directory with a clean top-level folder prefix."""
     if zip_path.exists():
         raise FileExistsError(zip_path)
-    verify_runtime_notices(out_dir)
+    audit_staged_package(out_dir, expect_prebuilt_exes=(out_dir / "bin").is_dir())
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     top = out_dir.name
     with zipfile.ZipFile(zip_path, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
@@ -353,6 +365,14 @@ def stage_portable_dist(
             raise FileNotFoundError(f"Missing required root file for portable dist: {src}")
         _copy_file(src, out_dir / rel)
 
+    # Keep the offline manual usable without fetching game images.
+    manual = out_dir / "README.md"
+    before, start, rest = manual.read_text(encoding="utf-8").partition("<!-- online-comparisons -->")
+    _, end, after = rest.partition("<!-- /online-comparisons -->")
+    if start and end:
+        manual.write_text(before + "[View the three matched comparisons on GitHub]"
+                          "(https://github.com/Wildbiftek/HexEn#photo-finish)" + after, encoding="utf-8")
+
     # 2. Empty models/ folder with README.md (zero proprietary bundles)
     _copy_file(ROOT / "models" / "README.md", out_dir / "models" / "README.md")
 
@@ -387,7 +407,10 @@ def stage_portable_dist(
         rel_parts = p.relative_to(docs_root).parts
         if PRIVATE_DOC_PARTS.intersection(part.lower() for part in rel_parts):
             continue
-        check_public_name(p.relative_to(ROOT).as_posix())
+        rel = p.relative_to(ROOT).as_posix()
+        if rel in README_ONLY_SHA256:
+            continue
+        check_public_name(rel)
         _copy_file(p, out_dir / "docs" / p.relative_to(docs_root))
 
     # 7. Third-party open-source license texts

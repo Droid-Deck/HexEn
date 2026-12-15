@@ -2,3 +2,7 @@
 licenses/COPYING.MinGW-w64-runtime.txt text eol=lf whitespace=-blank-at-eol,-space-before-tab
 licenses/COPYING.winpthreads.txt text eol=lf
 licenses/LLVM-LICENSE.txt text eol=lf whitespace=-blank-at-eof
+# These three comparisons are for the online README only.
+docs/images/kcd2-courtyard.png binary export-ignore
+docs/images/kcd2-hans-capon.png binary export-ignore
+docs/images/kcd2-doorway.png binary export-ignore

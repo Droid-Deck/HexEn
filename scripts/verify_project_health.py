@@ -92,10 +92,11 @@ def check_git_candidates(root: Path) -> None:
         if path.is_symlink():
             raise RuntimeError(f"Linked Git entry: {rel}")
         if path.is_file():
-            audit_public_source(rel, path)
+            audit_public_source(rel, path, repository=True)
     for rel in names("diff", "--cached", "--name-only", "--diff-filter=ACMRT"):
-        check_public_name(rel)
-        audit_public_source(rel, subprocess.check_output(["git", "cat-file", "blob", ":" + rel], cwd=root))
+        check_public_name(rel, repository=True)
+        audit_public_source(rel, subprocess.check_output(["git", "cat-file", "blob", ":" + rel], cwd=root),
+                            repository=True)
 
 
 def check_repo_hygiene() -> None:

@@ -193,7 +193,7 @@ Everything discovered across hundreds of live Snapdragon X2 Elite Extreme silico
 
 ---
 
-## 5. Pre-Publish Audit & GitHub Publishing Runbook (Not Yet Published)
+## 5. Pre-Publish Audit & GitHub Publishing Runbook
 
 Run these checks from the repository root (your local `HexEn` directory) **before** creating any public commit or pushing to GitHub.
 
@@ -215,7 +215,9 @@ Run these checks from the repository root (your local `HexEn` directory) **befor
 ### 5.2 Manual Dry-Run Inspection of What Git Would Publish
 Run `.\.venv\Scripts\python.exe -B -m scripts.verify_project_health` before committing. In a Git checkout this checks tracked and non-ignored files plus staged versions, including partially staged edits. The portable builder checks the staged folder separately. Both checks reject unapproved media, binary data in text and personal profile paths in HTML and SVG.
 
-When deliberately replacing the logo, wordmark, social preview or icon, inspect the artwork and its metadata first. Update the corresponding SHA-256 in `PUBLIC_ART_SHA256` in `scripts/build_portable_dist.py` after review. Keep captures under `results/`.
+When deliberately replacing the logo, wordmark, social preview or icon, inspect the artwork and its metadata first. Update the corresponding SHA-256 in `PUBLIC_ART_SHA256` in `scripts/build_portable_dist.py` after review. Keep captures private. Only the three existing, hash-pinned Kingdom Come comparisons in `README_ONLY_SHA256` are approved for the online README. The portable builder omits them and checks again before compression.
+
+GitHub Actions runs repository hygiene and unit tests on Windows with Python 3.12 and the runtime dependencies for pushes and pull requests to `main`. The hosted job has read-only repository access and uses no local weights, driver or QAIRT SDK. Run the full health and hardware checks locally.
 
 Make sure Git is installed (`winget install Git.Git` if not already on `PATH`), then inspect the exact file list **before** committing:
 
