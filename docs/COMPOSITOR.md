@@ -1,5 +1,27 @@
 # ARM64 composition and NPU idle behavior
 
+## Foveated NR
+
+The [peripheral compression design in Wilsjo2's OptiScaler fork](https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass/blob/a8a7a950c9fc1fe553a28bc607149a1178fe1a95/docs/NR-SPATIAL-COMPRESSION.md) credits [Yuri Grib's spatial mapping](https://github.com/BeliyG3/optimizer-fps-dlss5/tree/64902dd6a02460e5f6b778504ec2a4005faf4d9c). HexEn uses the same idea with a fixed, manually positioned center. There is no eye tracking. The original game pixels stay at display resolution.
+
+The reference is the selected 1× preset. The next smaller installed 1× grid must keep at least 80% of both dimensions. The engine fits the source aspect ratio to the reference and reuses available padding on the smaller grid. In each axis the center translates by a whole number of samples. For distance `d` outside it, the packed distance is `d / (1 + k·d)`, where `k` is the difference of the reciprocal packed and source margins. This preserves the slope at the boundary. The inverse changes the sign of `k`.
+
+The worker builds forward and inverse coordinate tables on geometry changes. The four-tap NEON input sampler and existing Surface Match or RGB-JBU compositor use those tables. No additional neural pass is required. Preview and outline draw after snapshots. Changing the mapping clears temporal and exact-reuse state with the async producer paused. The static-pixel history gate remains available. Global temporal shift estimation is suspended on the warped grid because a constant pan changes scale near the edges.
+
+### Prototype measurements
+
+Snapdragon X2 Elite Extreme, 2880 × 1800, stock Preset B, Sync, eight threads, one pass, Surface Match, 60% center on each axis. Six alternating rounds of 23 local frames after warmup. Medians cover input preparation through composition, excluding capture and presentation.
+
+| Selected → working grid | Selected uniform | Smaller uniform | Foveated |
+| --- | ---: | ---: | ---: |
+| 448 → 384 | 12.22 ms | 10.17 ms | 10.22 ms |
+| 512 → 448 | 15.73 ms | 12.22 ms | 12.22 ms |
+| 640 → 512 | 23.64 ms | 15.73 ms | 15.69 ms |
+
+The smaller graph accounts for the speedup. For 448 → 384, mean absolute RGB error in the center relative to the uniform 448 result fell from 1.60 to 1.45 levels out of 255 compared with uniform 384. The outer region worsened on the three Kingdom Come frames and the 640 → 512 case showed the largest edge penalty overall. These still comparisons measure similarity to another model output. They do not measure game FPS, battery life or perceived quality.
+
+For headless comparisons, a `--render-batch` job accepts `"foveation": {"enabled": true, "width": 60, "height": 60, "x": 0, "y": 0}`. Compare `preset` and `working_preset` in the report to check which graph ran. The live session records the selection as `preset`, the saved geometry in `foveation` and the active smaller grid as `foveated_preset`. An empty `foveated_preset` means uniform sampling. See the [self-test checks](../BUILD_AND_PUBLISHING.md#check-the-fovea-tab).
+
 ## Independent image controls
 
 **Image** tunes the signed RGB edit on the display side after local alignment. For edit `E`, compute `Y = (R + 2G + B) / 4`. A separable [1, 2, 1] / 4 blur with replicated borders gives broad light `L`. With gains expressed as fractions, the output edit is `lighting × L + detail × (Y − L) + color × (E − Y)`. The highlight guard attenuates positive components in proportion to the strongest source proxy channel from 80% to white. Negative components stay unchanged. The original compositors still apply strength, boost, surface confidence and final rounding. HUD Guard, split and diagnostics follow composition.

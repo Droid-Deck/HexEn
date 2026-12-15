@@ -4,6 +4,10 @@
 
 # HexEn Quickstart — Copy Into Any Folder & Run (No Installer)
 
+[Setup](#3-step-setup) · [Image tuning](#tuning-the-picture) · [Foveated NR](#foveated-nr-experimental) · [Hotkeys](#essential-in-game-hotkeys) · [Troubleshooting](#quick-troubleshooting)
+
+This player manual covers r5 and current source builds. **Foveated NR requires a [newer source build](BUILD_AND_PUBLISHING.md#23-build-native-arm64-binaries)**. The r5 ZIP has no Fovea tab.
+
 **HexEn** adds neural lighting and detail to a captured game image on Windows 11 ARM64. Hexagon V81 runs the neural network and Oryon blends the result. Adreno runs no HexEn inference shaders. Capture, presentation and shared memory can still affect game performance.
 
 **Bring your own weights.** HexEn is independent and ships without NVIDIA DLLs or weights. Use only a local copy you are authorized to obtain, convert and run. [Read the import terms](docs/BYO_DLSS5_GUIDE.md#before-you-import) before setup.
@@ -94,7 +98,7 @@ in the selected SDK. A custom ADSP_LIBRARY_PATH takes priority when present.
 
 Double-click **HexEn.exe** in a built development folder or **HexEn-Tray.cmd** in the portable folder. The native overlay executable in `bin` also starts in tray mode when opened directly. To build the desktop executable from source with LLVM-MinGW installed, run `.\HexEn.ps1 --build-tray`.
 
-- Tray startup loads the selected model once and starts with enhancement paused. Click the tray icon or press **Insert** for controls. Open **Model** to change families or **Tools** for HUD, Auto, X-Ray, snapshots and per-app settings.
+- Tray startup loads the selected model once and starts with enhancement paused. Click the tray icon or press **Insert** for controls. When multiple families are installed, use **Models** to switch. Use **Image** to tune the picture, **Tools** for motion and comparisons, and **Capture** for recovery.
 - Press **Ctrl+Alt+F8** to enable or pause enhancement. Click **Compact** for fewer controls. **Ctrl+Alt+N** collapses either layout to the status pill and brings it back. Closing the panel hides it. Choose **Exit HexEn** or press **Ctrl+Alt+F12** to stop the worker.
 - Launching tray mode again opens the existing panel. This does not install a Windows service or enable login startup. Use a normal unlocked desktop with Windows Explorer running.
 - For immediate enhancement use `.\HexEn.ps1 --tray --start-on`. The regular foreground command remains `.\HexEn.ps1`.
@@ -137,7 +141,7 @@ motion compensation**. It starts off. Switching to Sync or a tiled still preset
 suspends it and keeps your selection. You can also launch with
 `.\HexEn.ps1 --async --local-motion`. See [examples and measurements](docs/ATTENTION_AND_TEMPORAL.md#local-motion-for-async).
 
-To try camera-motion alignment of previous neural edits, run
+To try camera-motion alignment of previous neural edits with uniform sampling, run
 `.\HexEn.ps1 --sync --temporal-reprojection`. Omit the flag to restore the
 standard temporal filter. See [pan tests and attention profiling](docs/ATTENTION_AND_TEMPORAL.md).
 
@@ -164,6 +168,45 @@ Lighting, Color and Detail range from 0 to 150%. Highlight guard ranges from 0 t
 
 **Capture** shows the requested mode, current route, age of the latest frame and present, and last error. Choose **Retry capture** after a stall. **Lock in 3 seconds** gives you time to focus the game. **Whole display** uses the target's monitor. You can also right-click the tray icon for these actions. Try **Auto** first. **DXGI** is an explicit fallback and can produce feedback on some displays.
 
+## Foveated NR (experimental)
+
+**Off by default in the current source build.** HexEn runs a smaller neural grid while keeping the selected grid's sampling density across a rectangle you choose. The edges get fewer samples and still receive enhancement. Your game keeps its full display resolution. The rectangle stays fixed on screen without eye tracking.
+
+### Try it in one lap
+
+1. Press **Insert**. From the pill click **+**, then **Expand** if Compact is active. Turn on **Effect** and **Sync**.
+2. Choose **Preset B · 1× · 448** on the preset panel. For a repeatable comparison, leave **Auto** off. Open **Fovea** and check **Foveated NR**.
+3. With the game visible, look for **1x 448 → 384x224** and **FOV** in the full panel. The first number is your selection. The second is the grid actually running on Hexagon.
+4. Check **Show outline** to place the cyan rectangle. Try **Preview input** briefly, then clear it to see the enhanced frame. Pan past grass, railings or text near the edges.
+
+| Fovea control | Default | How to use it |
+| --- | --- | --- |
+| Foveated NR | Off | Toggle the smaller grid. Turning it off restores the selected preset and clears both inspection views. |
+| Center width / Center height | 60% each | Set each axis from 20% to 75%. The default protects 36% of the picture area. Larger rectangles squeeze the edges harder. |
+| X offset / Y offset | 0% each | Positive values move right or down. At 60% the range is ±18% of that screen dimension. The range narrows as the rectangle grows. |
+| Show outline | Off | Mark the protected area in the current view. |
+| Preview input | Off | Show the compressed RGB input scaled to fill the display. **INPUT** in the header means this view is active. |
+| Reset center and views | — | Restore 60% × 60% at the center and clear preview and outline. Leave the enable switch as it is. |
+| Pin App | — | Save enablement, size and position for the focused game. Preview and outline are temporary and stay out of **Ctrl+Alt+P** snapshots. |
+
+Release a slider to apply the new geometry. HexEn resets history for the new mapping. **Store A / Swap A/B** compares only the four Image sliders. For a foveation comparison, toggle Foveated NR yourself.
+
+### Which grid runs?
+
+Both Preset A and B use these steps on a standard five-grid bundle. No model reconversion is needed.
+
+| Selected 1× preset | Grid with Foveated NR active |
+| --- | --- |
+| 320 | 320 × 192, uniform only |
+| 384 | 320 × 192 |
+| 448 | 384 × 224 |
+| 512 | 448 × 256 |
+| 640 | 512 × 288 |
+
+**Async, 2× and tiled 4K** suspend foveation. A shorter ladder can also leave it inactive. The next smaller installed 1× grid must retain at least 80% of **both** dimensions. Return to an eligible Sync preset to resume. Local motion runs in Async only. Foveated Sync keeps the normal static-pixel history filter and suspends global temporal reprojection.
+
+**Compare at similar cost** by switching between foveated 448 and uniform 384. **Compare at the same selected grid** by toggling foveation at 448. Split shows the original game beside the current effect. If fine edges shimmer, reduce the protected width or height, or turn the feature off. [Measurements and limits](docs/COMPOSITOR.md#foveated-nr).
+
 ## Essential In-Game Hotkeys
 
 | Hotkey | Action |
@@ -179,7 +222,7 @@ Lighting, Color and Detail range from 0 to 150%. Highlight guard ranges from 0 t
 | **`Ctrl+Alt+P`** | Save lossless matched **`_raw` / `_enhanced` / `_split` PNG trio** (`results\snapshots\`) |
 | **`Ctrl+Alt+H`** | Toggle **Highlight / White HUD Text Protection** |
 | **`Ctrl+Alt+A`** | Toggle **Auto-Cadence Preset Governor** |
-| **`Ctrl+Alt+S`** *(or **`[✓] Sync`**)* | Toggle **`[✓] Sync`** (0-lag lockstep + 1-shot `4K` still images) ↔ **Async** (unblocked native panel FPS) |
+| **`Ctrl+Alt+S`** | Switch between Sync and Async. Foveated NR needs single-pass Sync. Local motion needs Async. |
 | **`Ctrl+Alt+F8`** | Toggle **ON ↔ Bypass** (`0` NPU calls & idle power relaxation when bypassed) |
 | **`Ctrl+Alt+F9` / `F10`** | Strength `-10%` / `+10%` *(saved in `overlay_prefs.json`)* |
 | **`Ctrl+Alt+F11`** | Cycle Boost (`1.00× / 1.35× / 1.75× / 0.75×`) |
@@ -188,6 +231,9 @@ Lighting, Color and Detail range from 0 to 150%. Highlight guard ranges from 0 t
 ---
 
 ## Quick Troubleshooting
+
+- **No Fovea tab** — The r5 portable predates this option. With a [current build](BUILD_AND_PUBLISHING.md#23-build-native-arm64-binaries), exit the old tray process with **Ctrl+Alt+F12**, open the rebuilt **HexEn.exe** and expand the full panel.
+- **Foveated NR is checked but inactive** — Check the Fovea footer, enable Effect and Sync, and select a compatible 1× grid. Try 448 on a full bundle. If the picture looks squeezed, clear **Preview input**.
 
 - **HexEn appears only after Alt+Tab in Skyrim SE** — Enable both **Windowed Mode** and **Borderless** in the game launcher, then restart Skyrim. Check `bFull Screen=0` and `bBorderless=1` in the active profile. HexEn's `--force-borderless` only restyles a window. See the [DX11 capture and visibility checks](docs/GAME_COMPATIBILITY_DLSS45_AND_HOOK_PATTERNS.md#skyrim-se-shows-hexen-only-after-alttab).
 - **Hotkeys don't trigger while a game is focused**: If the game runs as Administrator, right-click `HexEn.cmd` → **Run as administrator** so Windows UIPI lets global hotkeys and overlays interact with the elevated window.

@@ -5,6 +5,10 @@ This directory holds **your locally compiled Hexagon V81 DLSS 5 bundles** genera
 - **Zero proprietary weights are tracked in Git**: `.gitignore` ignores everything inside `models/*` except this `README.md`.
 - **Automatic live HUD discovery**: Every compiled bundle placed in `models/<bundle_name>/` (containing `context/context.bin`, `session.json`, and `unified_manifest.json`) is automatically discovered at launch as a clickable **Model Family** tab inside the HexEn **`Insert`** control panel (and via `Ctrl+Alt+F5`).
 
+## Reuse an existing bundle
+
+[Foveated NR](../QUICKSTART.md#foveated-nr-experimental) runs one smaller installed 1× graph from the same family in Sync. On a standard five-grid bundle, select 448 to run 384 × 224. There is no separate foveated model to install. See [which grid pairs are available](../docs/BYO_DLSS5_GUIDE.md#choosing-a-bundle-for-foveated-nr) for shorter ladders.
+
 ## Onboard Your Own Weights
 ```powershell
 # Interactive file picker (or pass --preset both on 310.9.16+ DLLs for Preset B + Preset A):

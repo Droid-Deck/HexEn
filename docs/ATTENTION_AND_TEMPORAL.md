@@ -5,7 +5,9 @@ the isolated experiments below to full-model execution and proxy RGB comparisons
 
 ## Local motion for Async
 
-Start with the full panel (**Insert**, then **+** if compact). Clear **Sync**, open **Tools** and check **Local motion compensation**. The checkbox starts clear. HexEn saves your choice in overlay preferences and pinned game profiles. Sync and tiled still presets suspend local motion without clearing your choice. To start directly with both local display alignment and temporal reprojection, exit the running tray first and use
+[**Foveated NR**](../QUICKSTART.md#foveated-nr-experimental) runs in single-pass Sync. Switching to Async restores uniform sampling and allows Local motion. Changing the sampling map resets history. While the map is active, the static-pixel history gate still works, but global temporal reprojection pauses because a pan moves different distances in the center and at the edges.
+
+Start with the full panel (**Insert**, **+** from the pill, then **Expand** from Compact). Clear **Sync**, open **Tools** and check **Local motion compensation**. The checkbox starts clear. HexEn saves your choice in overlay preferences and pinned game profiles. Sync and tiled still presets suspend local motion without clearing your choice. To start directly with both local display alignment and temporal reprojection, exit the running tray first and use
 
 ~~~powershell
 .\HexEn.ps1 --tray --async --preset 1x_512 --threads 8 --temporal-reprojection --local-motion

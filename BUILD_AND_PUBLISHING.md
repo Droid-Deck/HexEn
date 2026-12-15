@@ -1,6 +1,6 @@
 # HexEn — Build, Onboarding, Key Findings, & Public Publishing Guide
 
-This document explains how to build **HexEn** (*Hex*agon Neural Visual *En*hancer) from a clean checkout, how end users onboard their own local NVIDIA DLSS 5 weights (with **zero proprietary NVIDIA assets** shipped in this repository), the most important silicon & mathematical findings preserved in the repo, and the step-by-step pre-release audit and publishing checklist for making the repository public.
+This guide covers clean Windows ARM64 builds, local model import, verification and publishing. [Portable r5](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261215-r5) predates Foveated NR. Build from the current source to test the Fovea tab.
 
 ---
 
@@ -12,7 +12,7 @@ This document explains how to build **HexEn** (*Hex*agon Neural Visual *En*hance
 - If you add a visual comparison, capture an original test scene you can distribute. Match the camera, exposure and crop. Label the model, grid, pass count and whether the image is a live capture. Keep game footage and downloadable weights out of the repository.
 - Keep the agents' short hardware anecdotes next to their measurements. Link out to long diagnostics. For future performance updates record the backend, device, warm-up count and whether the timer includes frame presentation.
 
-### Before the first public release
+### Before each public release
 
 - Run the tests from a clean checkout and build the release ZIP there. Use a separate empty directory when extracting it. Check the archive for private captures, model files, developer paths and credentials. Inspect the history as well as the latest tree before changing visibility.
 - In desktop PowerShell, run `.\HexEn.ps1 --check-tray` with no model, then again after importing. Confirm that the empty install requests weights and that the populated one loads the expected family and presets. Switch models, toggle the effect and exit while a borderless game runs.
@@ -25,7 +25,7 @@ This document explains how to build **HexEn** (*Hex*agon Neural Visual *En*hance
 ```text
 HexEn/
 ├── README.md                          # Project overview, live V81 benchmarks, quickstart, hotkeys
-├── QUICKSTART.md                      # 1-page zero-installer user guide (copy anywhere -> onboard -> play)
+├── QUICKSTART.md                      # Player manual, setup, Foveated NR, hotkeys and troubleshooting
 ├── AGENTS.md                          # AI coding agent & automation runbook (CLI contracts, exit codes, invariants)
 ├── BUILD_AND_PUBLISHING.md            # This guide: build, portable dist, BYO onboarding, findings, & release runbook
 ├── HexEn.cmd / HexEn.ps1              # 1-click launchers + automatic first-run .venv bootstrap & BYO onboarding
@@ -50,7 +50,8 @@ HexEn/
 │
 ├── native/                            # Self-contained ARM64 NEON + QNN HTP V81 + DirectComposition C++17 engine
 │   ├── universal_hexagon_overlay.cpp  # Self-healing WGC/DXGI capture + Hexagon V81 + w×(h+2) DComp overlay
-│   ├── unified_overlay_panel.hpp      # Floating Insert HUD (1x+2x ladder, Preset B/A tabs, Split-Screen A/B wipe)
+│   ├── unified_overlay_panel.hpp      # Insert panel, preset ladder, Fovea controls and diagnostics
+│   ├── foveated_nr.hpp                # Grid selection and invertible per-axis sampling maps
 │   ├── universal_teacher_engine.hpp   # Oryon ARM64 FP16 NEON W_lift, vld4q_u16 decoder, Surface-Match & 4-Tap JBU
 │   ├── teacher_v35_unified_bench.cpp  # Multi-graph QNN HTP V81 compiler, latency bencher, & live PSNR verifier
 │   ├── qnn_ion_shm.hpp                # Zero-copy FastRPC cached ION shared memory (libcdsprpc.dll heap 25)
@@ -118,6 +119,8 @@ Every outdated or missing driver, SDK, compiler, or Python package prints a dire
    ```
    Compiles `native/universal_hexagon_overlay.cpp` with `-std=c++17 -O3 -ffp-contract=off -static -municode -Wl,--stack,8388608 -march=armv8.6-a+fp16+dotprod+i8mm` into `results\universal_hexagon_overlay\universal_hexagon_overlay.exe` (`8 MB` PE thread stack reserve).
 
+   For the double-clickable tray app, also run `.\HexEn.ps1 --build-tray` in the checkout. Exit any running copy with **Ctrl+Alt+F12** and launch the rebuilt `HexEn.exe`. The tray and console binaries are separate build targets. Importing new weights is unnecessary when the existing bundle has compatible 1× grids.
+
 2. **Build the Multi-Graph Hexagon V81 Compiler/Bencher (`teacher_v35_unified_bench.exe`)**:
    Compiled automatically on first run of `scripts.convert_dlss5_weights`, or explicitly via:
    ```powershell
@@ -146,7 +149,7 @@ On a fresh clone with no bundles in `models\`, `HexEn.ps1` automatically launche
 
 ### Option 2 — Direct CLI Conversion (Single or Dual Preset)
 ```powershell
-# Convert BOTH Preset B (5-res unified ladder) & Preset A (3-res flicker-free ladder) from one 310.9.16+ DLL:
+# Build both five-grid unified ladders from an authorized file containing both presets:
 .\.venv\Scripts\python.exe -m scripts.convert_dlss5_weights `
   --weights "C:\path\to\nvngx_dlssnr.dll" `
   --preset both
@@ -182,7 +185,7 @@ Everything discovered across hundreds of live Snapdragon X2 Elite Extreme silico
 4. **QNN HTP V81 Silicon Pitfalls & Wins**:
    - **Single-op `Gelu(0.61400·x)·2.91784`** on `U8` FFN blocks gains **`+4.05 dB`** over 2-op `Sigmoid+Mul` matching native `cubic_silu`; **never** use QNN HTP's `U16 Gelu` kernel (loses `-1.69 to -4.05 dB` with zero speedup — keep `Sigmoid+Mul` on all `U16` FFNs).
    - **`W4-MSE` (`BW_AXIS_SCALE_OFFSET`, `bitwidth=4`)** on the `100.7M`-param `C=1024` ViT accelerates the bottleneck **`1.86×`** and saves `~51 MB` per graph.
-   - **`QAIRT 2.53.0` Tuning**: Per-graph `ENABLE_DLBC` on spill-bearing resolutions (`384..640`, off on `0 MB`-spill `320`), `HMX_TIMEOUT_INTERVAL_US = 30000`, `sleepLatency = 10`, and `rpc_polling_us = 9999` + `BURST` DCVS.
+   - **`QAIRT 2.53.0` Tuning**: Per-graph `ENABLE_DLBC` on spill-bearing resolutions (`384..640`, off on `0 MB`-spill `320`), `HMX_TIMEOUT_INTERVAL_US = 30000`, `sleepLatency = 10`, and a 1000 µs FastRPC polling default (800 µs for the short-strip B `2x_320` preset). See [the Sync deadline guard](docs/NPU_DEADLINES.md#in-game-controls).
    - **Always batch-1 per head (`[1, n_win, 64, head_dim]`)** in Swin attention (batch `>1` triggers QNN HTP `optim_extfunc.cc` `bad concat`).
 5. **Oryon ARM64 NEON vs. SME / SVE2**:
    HexEn uses 8-wide FP16 ARM64 NEON (`armv8.6-a+fp16+dotprod+i8mm`) across 4–8 `BELOW_NORMAL` threads (`0.42 ms` lift + `1.41 ms` compose at `2880×1800`). Shared SME units do not help here (streaming-mode transition tax on tiny `32×16` tiles, and Windows 11 ARM64 build `28000` does not expose `ID_AA64PFR1_EL1.SME` to user-mode), and SVE2's `128-bit` vector width matches NEON.
@@ -212,6 +215,10 @@ Run these checks from the repository root (your local `HexEn` directory) **befor
 .\.venv\Scripts\python.exe -m scripts.run_universal_overlay --sync --threads 8 --self-test
 ```
 
+#### Check the Fovea tab
+
+With a standard unified bundle, run the Sync self-test above and inspect `foveation_roundtrip_ok`, `foveation_still_tested` and `multi_res_matrix.foveated_grids_tested` in the report. Expect four eligible steps on the five-grid ladder. A null round-trip result means no eligible pair was exercised. The live checks cover changing offsets on a held frame, repainting inspection views without new inference, switching to Async and 2×, and restoring uniform sampling. See the [player manual](QUICKSTART.md#foveated-nr-experimental) for the visual check.
+
 ### 5.2 Manual Dry-Run Inspection of What Git Would Publish
 Run `.\.venv\Scripts\python.exe -B -m scripts.verify_project_health` before committing. In a Git checkout this checks tracked and non-ignored files plus staged versions, including partially staged edits. The portable builder checks the staged folder separately. Both checks reject unapproved media, binary data in text and personal profile paths in HTML and SVG.
 
@@ -235,7 +242,7 @@ The final command **must return zero lines** (empty output).
 
 ### 5.3 Publishing checklist
 
-1. Check [LICENSE](LICENSE), [NOTICE](NOTICE) and the [contribution guide](CONTRIBUTING.md). Review the staged diff and run the checks above. Confirm the commit email is suitable for public use.
+1. Check [LICENSE](LICENSE), [NOTICE](NOTICE) and the [contribution guide](CONTRIBUTING.md). Review the staged diff and run the checks above. Check both author and committer emails before pushing. GitHub web edits use the account's web commit email independently of local Git settings. Verify no-reply addresses on both paths.
 2. Before changing [repository visibility](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/managing-repository-settings/setting-repository-visibility), review every branch, tag, published asset, issue, workflow log and artifact for private data. Check older downloads separately from the source tree.
 3. On the default branch, check the issue chooser, pull request template and [security policy](SECURITY.md). After publication, [enable private vulnerability reporting](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/configure-vulnerability-reporting/configure-for-a-repository) and confirm that **Report a vulnerability** appears. Review branch protections and [set the social preview](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/customizing-your-repositorys-social-media-preview).
 4. For each release, use a new tag at the tested commit. Build into a fresh folder, extract the ZIP separately and test first launch without models. Verify that `models/` contains only `README.md`. Attach only the audited ARM64 ZIP and matching SHA-256 file. Confirm the uploaded digest and tag before publishing.

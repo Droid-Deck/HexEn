@@ -14,6 +14,11 @@ rate. The overlay saves changes with its preferences and pinned profiles.
 Old profiles inherit the global setting. Command-line rate overrides apply
 to the current launch until changed in the panel.
 
+With [Foveated NR](../QUICKSTART.md#foveated-nr-experimental), the guard
+uses the grid that actually runs. For **448 → 384×224**, compare the
+deadline behavior with uniform 384 at the same source rate. Record both
+grids and the center size when reporting timing or power.
+
 | Panel status | Meaning |
 |---|---|
 | BURST | Running at the usual active setting while checking for enough headroom. |

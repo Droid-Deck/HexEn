@@ -169,6 +169,7 @@ SOURCES = [
     NATIVE_DIR / "universal_hexagon_overlay.cpp",
     NATIVE_DIR / "unified_overlay_panel.hpp",
     NATIVE_DIR / "overlay_post_view.hpp",
+    NATIVE_DIR / "foveated_nr.hpp",
     NATIVE_DIR / "overlay_extras.hpp",
     NATIVE_DIR / "overlay_tray.hpp",
     NATIVE_DIR / "hexen.ico",

@@ -509,7 +509,29 @@ inline ImageTuning read_image(const Json& j) {
     return {pct("lighting",100), pct("color",100), pct("detail",100), pct("highlights",0,100)};
 }
 
+inline Json foveation_json(foveated::Settings s) {
+    return {{"enabled",s.enabled},{"width",s.width},{"height",s.height},{"x",s.x},{"y",s.y}};
+}
+inline foveated::Settings read_foveation(const Json& j) {
+    foveated::Settings s;
+    if (!j.contains("foveation") || !j["foveation"].is_object()) return s;
+    const auto& f=j["foveation"];
+    s.enabled=f.contains("enabled") && f["enabled"].is_boolean() && f["enabled"].get<bool>();
+    auto read=[&](const char* key,int fallback) {
+        auto it=f.find(key);
+        return it!=f.end() && it->is_number_integer() ?
+            int(std::clamp(it->get<double>(),-100.,100.)) : fallback;
+    };
+    s.width=std::clamp(read("width",60),20,75);
+    s.height=std::clamp(read("height",60),20,75);
+    s.x=read("x",0);
+    s.y=read("y",0);
+    s.normalize();
+    return s;
+}
+
 struct AppProfileEntry {
+    foveated::Settings foveation{};
     ImageTuning image{};
     bool enabled = true;
     std::string family_id;
@@ -538,6 +560,7 @@ struct AppProfileEntry {
             {"hud_guard", hud_guard},
             {"local_motion", local_motion},
             {"image", image_json(image)},
+            {"foveation", foveation_json(foveation)},
             {"auto_preset", auto_preset},
         };
     }
@@ -545,6 +568,7 @@ struct AppProfileEntry {
     static AppProfileEntry from_json(const Json& j) {
         AppProfileEntry e;
         e.image = read_image(j);
+        e.foveation = read_foveation(j);
         e.enabled = j.value("enabled", true);
         e.family_id = j.value("family_id", std::string(""));
         e.preset_id = j.value("preset_id", std::string(""));

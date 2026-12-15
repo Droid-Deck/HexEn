@@ -12,7 +12,8 @@
 
 <p align="center">
   <a href="#photo-finish">In-game comparisons</a> &nbsp; · &nbsp;
-  <a href="QUICKSTART.md">Quickstart</a> &nbsp; · &nbsp;
+  <a href="QUICKSTART.md">Player manual</a> &nbsp; · &nbsp;
+  <a href="QUICKSTART.md#foveated-nr-experimental">Foveated NR</a> &nbsp; · &nbsp;
   <a href="docs/BYO_DLSS5_GUIDE.md">Weight import</a> &nbsp; · &nbsp;
   <a href="docs/HEXAGON_V81_X2EE_DLSS5_SOTA.md">Benchmarks</a> &nbsp; · &nbsp;
   <a href="BUILD_AND_PUBLISHING.md">Build from source</a>
@@ -21,6 +22,8 @@
 # HexEn · Player 3 has entered the race
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
+
+**New on the starting grid** · [Foveated NR](#bonus-lap--eyes-on-the-apex) is available in [builds from main](BUILD_AND_PUBLISHING.md#23-build-native-arm64-binaries). The [r5 portable](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261215-r5) uses uniform sampling and has no Fovea tab.
 
 > [!IMPORTANT]
 > **Before you download** · Windows 11 ARM64 on Snapdragon X2 Elite or Elite Extreme, updated Hexagon V81 and Adreno drivers, Python 3.11+ and Qualcomm QAIRT 2.51.40+ (tested with 2.53).
@@ -87,6 +90,7 @@ If you dismissed setup, look under the **^** beside the clock. **Import weights.
 | Keep the most-used controls on screen | **Compact** in the panel header or `--compact-panel` |
 | Collapse to the status pill and return | **Ctrl+Alt+N** |
 | Tune the neural edit or compare settings | **Image** → **Store A** and **Swap A/B** |
+| Spend more of the neural samples near the center | **Sync** → **1× 448** → **Fovea** → **Foveated NR** (source build) |
 | Recover a missing picture | **Capture** or the tray menu → **Retry capture** |
 | Stop HexEn entirely | **Ctrl+Alt+F12** |
 | Test tray model loading without capture | `.\HexEn.ps1 --check-tray` |
@@ -99,6 +103,16 @@ If you dismissed setup, look under the **^** beside the clock. **Import weights.
 **Moving characters and foreground objects.** Press **Insert**, expand the panel with **+** if needed, clear **Sync** and check **Tools → [Local motion compensation](docs/ATTENTION_AND_TEMPORAL.md#local-motion-for-async)**. It starts off and remembers your selection.
 
 **Two-pass bonus.** In uncapped Async with local motion or reprojection enabled, HexEn can wait briefly for a newer frame after repeated scene changes. In a [60 Hz B512 replay with frequent cuts](docs/ATTENTION_AND_TEMPORAL.md#two-pass-correction-age), that brought the age of the displayed correction at the 95th percentile down from **68.10 to 51.61 ms**. On a steady pan the automatic setting left timing almost unchanged.
+
+## Bonus lap · Eyes on the apex
+
+Watch the driver ahead. Now watch the fence posts flying past. Which one deserves more of Hexagon's attention?
+
+On a current source build, press **Insert**, click **Expand** if you're in Compact, turn on **Sync** and pick **B · 1× · 448**. Open **Fovea** and enable **Foveated NR**. The panel should read **1x 448 → 384x224**. HexEn fits the whole scene into the smaller grid, keeping the larger grid's sampling density in the middle. Your game keeps its display resolution.
+
+**Show outline** marks the protected rectangle. **Preview input** lets you see the squeeze. Turn Preview off to judge the result. The starting rectangle spans 60% of each axis. You can move it to frame a cockpit or a character. It stays where you put it.
+
+**Run a time trial.** Compare against ordinary **B384** for similar cost, then ordinary **B448** for the full-grid reference. In our [prototype replay](docs/COMPOSITOR.md#prototype-measurements), processing took 10.22 ms foveated, 10.17 ms at 384 and 12.22 ms at 448, excluding capture and presentation. Watch the fence again during a pan. If it shimmers, reduce the protected area or return to uniform sampling. [Full controls and fallback rules](QUICKSTART.md#foveated-nr-experimental).
 
 ## Stage 3 · Beat the clock
 

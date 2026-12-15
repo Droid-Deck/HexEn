@@ -124,7 +124,7 @@ Every compiled bundle is self-contained and relocatable:
 | :--- | :--- |
 | `HexEn.cmd` / `HexEn.ps1` | Primary launcher + automatic first-run `.venv` bootstrapper + auto-onboarding trigger |
 | `Onboard-DLSS5.cmd` / `Check-System.cmd` | 1-click Windows launchers for BYO weight onboarding and system/driver readiness |
-| `QUICKSTART.md` | 1-page human guide for zero-installer portable setup, onboarding, and hotkeys |
+| `QUICKSTART.md` | Player manual covering setup, onboarding, [Foveated NR](QUICKSTART.md#foveated-nr-experimental), hotkeys and troubleshooting |
 | `bin/` *(in portable dist)* | Prebuilt `-static` MIT native ARM64 executables (`universal_hexagon_overlay.exe`, `teacher_v35_unified_bench.exe`) + `BUILD_INFO.json` |
 | `models/` | User-onboarded Hexagon V81 bundles (`dlss5_presetb_unified/`, `dlss5_preseta_unified/`, etc.; gitignored) |
 | `scripts/build_portable_dist.py` | Builds, audits (zero weights / zero personal paths), and smoke-tests `dist/HexEn-Portable` (+ `.zip`) |
@@ -138,6 +138,7 @@ Every compiled bundle is self-contained and relocatable:
 | `native/universal_teacher_engine.hpp` | Oryon ARM64 FP16 NEON `W_lift`, `vld4q_u16` temporal decode, Surface-Match & 4-Tap RGB-JBU |
 | `native/overlay_post_view.hpp` & `native/overlay_extras.hpp` | L1-hot HUD Guard, Neural X-Ray, Cursor/Loupe, WIC PNG trio, App Profiles, & PDH `NPU`/`SOC` Watt meter |
 | `native/unified_overlay_panel.hpp` | Focus-safe floating `Insert` HUD & `244×28` Corner Mini-Pill |
+| `native/foveated_nr.hpp` | Optional Sync 1× grid selection, center bounds and coordinate maps. See the [self-test checks](BUILD_AND_PUBLISHING.md#check-the-fovea-tab). |
 | `native/qnn_ion_shm.hpp` & `native/qnn_dep_check.hpp` | Zero-copy FastRPC cached `ION` allocator (`rpcmem` heap `25`) & native Win32 QAIRT/driver resolver |
 | `docs/HEXAGON_V81_X2EE_DLSS5_SOTA.md` | Authoritative living ledger of every silicon-verified Hexagon V81 & X2 EE optimization |
 | `docs/SNAPDRAGON_X2_EE_SILICON_REVIEW.md` | Full Antigravity & NEON Snapdragon X2 EE hardware review, scorecard, X3 wish list, & Mojo/MLIR analysis |

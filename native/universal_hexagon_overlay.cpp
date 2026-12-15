@@ -1441,6 +1441,8 @@ struct AnyStudentEngine {
     std::vector<float> u_proxy_hi;
     std::vector<float> u_next_hi;
     overlay_extras::LastNpuInput last_sync_input;
+    int foveated_preset = -1;
+    foveated::Layout foveated_layout{};
     bool reused_sync_first_only = false;
     // One extra raw correction for a repeated scene interrupted by a short
     // change. No allocation/copy for a stream of distinct inputs. The normal
@@ -1507,6 +1509,7 @@ struct AnyStudentEngine {
 
     void configure(int w, int h) {
         if (w != last_w || h != last_h) {
+            foveated_preset = -1; // configure() rebuilds all uniform tables below.
             last_sync_input = {};
             recent.invalidate();
             hex.reset_state();
@@ -1520,6 +1523,62 @@ struct AnyStudentEngine {
     }
 
     int last_w = 0, last_h = 0;
+
+    // Call only at a frame boundary with the producer paused. Never change the
+    // user's chosen preset, even when a smaller installed graph does the work.
+    void set_foveation(int selected,bool sync,int passes,foveated::Settings settings) {
+        const int next=foveated::resolve(hex.unified_presets,unified_engines,selected,sync,passes,
+                                         last_w,last_h,settings,foveated_layout);
+        if (next<0 && foveated_preset<0) return;
+        auto remap=[&](int preset,const foveated::Layout* layout) {
+            auto& e=*unified_engines[hex.unified_presets[preset].pass1_idx];
+            e.configure_layout(last_w,last_h,layout);
+        };
+        if (foveated_preset>=0 && next!=foveated_preset) remap(foveated_preset,nullptr);
+        if (next>=0) remap(next,&foveated_layout);
+        foveated_preset=next;
+        reset_temporal(); // Also invalidates both exact-input caches and the bridge.
+    }
+
+    // Diagnostic views are applied only to the display buffer, after snapshotting.
+    void inspect_foveation(foveated::Settings s,uint8_t* dst,int pitch,returnal_fast::ThreadPool& pool) {
+        if (foveated_preset<0 || (!s.preview && !s.outline)) return;
+        auto& e=*unified_engines[hex.unified_presets[foveated_preset].pass1_idx];
+        const auto& proxy=e.slot(0).proxy;
+        const int w=last_w,h=last_h;
+        if (s.preview) {
+            pool.parallel_for([&](int band,int bands) {
+                for (int y=h*band/bands; y<h*(band+1)/bands; ++y) {
+                    const int gy=e.off_y()+y*e.fit_h()/h;
+                    const float* src=proxy.data()+3*(gy*e.grid_w()+e.off_x());
+                    auto* line=reinterpret_cast<uint32_t*>(dst+size_t(y)*pitch);
+                    auto channel=[](float v){return uint32_t(std::clamp(v*255.f+.5f,0.f,255.f));};
+                    int first=0;
+                    for (int i=0;i<e.fit_w();++i,src+=3) {
+                        const int end=((i+1)*w+e.fit_w()-1)/e.fit_w();
+                        std::fill(line+first,line+end,0xff000000u|(channel(src[0])<<16)|
+                                  (channel(src[1])<<8)|channel(src[2]));
+                        first=end;
+                    }
+                }
+            });
+        }
+        if (s.outline) {
+            auto bound=[&](const foveated::Axis& a,int n,double edge) {
+                const double t=s.preview ? (edge+a.translation)/a.work : edge/a.reference;
+                return std::clamp(int(std::lround(t*n)),0,n-1);
+            };
+            const auto& x=foveated_layout.x;
+            const auto& y=foveated_layout.y;
+            const int l=bound(x,w,x.left), r=bound(x,w,x.right);
+            const int t=bound(y,h,y.left), b=bound(y,h,y.right);
+            for (int j=t;j<=b;++j) {
+                auto* line=reinterpret_cast<uint32_t*>(dst+size_t(j)*pitch);
+                if (j==t || j==b) std::fill(line+l,line+r+1,0xff44ffedu);
+                else line[l]=line[r]=0xff44ffedu;
+            }
+        }
+    }
 
     void reset_temporal() {
         last_sync_input = {};
@@ -2571,6 +2630,8 @@ struct OverlayState {
     std::atomic<bool> local_motion{false};
     hexen::PairPolicy pair_policy = hexen::PairPolicy::Auto;
     std::atomic<overlay_extras::ImageTuning> image{overlay_extras::ImageTuning{}};
+    std::atomic<foveated::Settings> foveation{foveated::Settings{}};
+    std::atomic<int> foveated_preset{-1};
     std::atomic<int> xray_mode{0}; // 0=Off, 1=4x Signed Delta, 2=AO Cyan / Bounce Amber Heatmap
     std::atomic<bool> snapshot_requested{false};
     std::atomic<bool> snapshot_busy{false};
@@ -2825,6 +2886,7 @@ overlay_extras::AppProfileEntry capture_current_app_profile(OverlayState& st) {
     e.deadline_hz = st.deadline_hz.load(std::memory_order_relaxed);
     e.hud_guard = st.hud_guard.load(std::memory_order_relaxed);
     e.image = st.image.load();
+    e.foveation = st.foveation.load();
     e.local_motion = st.local_motion.load(std::memory_order_relaxed);
     e.auto_preset = st.auto_preset.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> g(st.lock);
@@ -2850,6 +2912,7 @@ void apply_app_profile(OverlayState& st, const std::string& exe, const overlay_e
     st.hud_guard.store(prof.hud_guard, std::memory_order_release);
     if (st.panel_ptr) st.panel_ptr->cancel_drag();
     st.image.store(prof.image);
+    st.foveation.store(prof.foveation);
     st.local_motion.store(prof.local_motion, std::memory_order_release);
     st.auto_preset.store(prof.auto_preset, std::memory_order_release);
     int new_fam = prev_fam;
@@ -2919,6 +2982,7 @@ void save_overlay_prefs(OverlayState& st) {
             {"mini_panel", st.mini_panel.load(std::memory_order_relaxed)},
             {"compact_panel", st.compact_panel.load()},
             {"image", overlay_extras::image_json(st.image.load())},
+            {"foveation", overlay_extras::foveation_json(st.foveation.load())},
             {"hud_guard", st.hud_guard.load(std::memory_order_relaxed)},
             {"local_motion", st.local_motion.load(std::memory_order_relaxed)},
             {"auto_preset", st.auto_preset.load(std::memory_order_relaxed)},
@@ -4830,8 +4894,12 @@ struct SessionTelemetry {
         SYSTEM_POWER_STATUS sps{};
         const bool have_sps = (GetSystemPowerStatus(&sps) != FALSE);
         std::string preset_id;
+        std::string foveated_id;
         {
             const int pidx = st.active_preset_idx.load(std::memory_order_relaxed);
+            const int work = st.foveated_preset.load();
+            if (hex.is_unified && work>=0 && work<int(hex.unified_presets.size()))
+                foveated_id=hex.unified_presets[work].id;
             if (hex.is_unified && pidx >= 0 && pidx < int(hex.unified_presets.size())) {
                 preset_id = hex.unified_presets[size_t(pidx)].id;
             }
@@ -4881,6 +4949,8 @@ struct SessionTelemetry {
                 {"pair_policy", st.pair_policy == hexen::PairPolicy::Always ? "fresh" :
                                 st.pair_policy == hexen::PairPolicy::Off ? "off" : "auto"},
                 {"image", overlay_extras::image_json(st.image.load())},
+                {"foveation", overlay_extras::foveation_json(st.foveation.load())},
+                {"foveated_preset", foveated_id},
                 {"fast_npu_lift", st.fast_npu_lift.load(std::memory_order_relaxed)},
             }},
             {"process_cpu", {
@@ -5237,12 +5307,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     int split_mode = 0, xray_mode = 0, cursor_qx = -1, cursor_qy = -1;
                     bool native = false, sync = false, hud_guard = false, local_motion = false;
                     overlay_extras::ImageTuning image{};
+                    foveated::Settings foveation{};
                     bool same_infer_cfg(const FrameConfigKey& o) const {
                         return w == o.w && h == o.h && preset == o.preset && family == o.family &&
-                               passes == o.passes && sync == o.sync;
+                               passes == o.passes && sync == o.sync && foveation.same_geometry(o.foveation);
                     }
                     bool operator==(const FrameConfigKey& o) const {
-                        return same_infer_cfg(o) && strength == o.strength && boost_idx == o.boost_idx &&
+                        return same_infer_cfg(o) && foveation==o.foveation && strength == o.strength && boost_idx == o.boost_idx &&
                                split_x == o.split_x && split_mode == o.split_mode && xray_mode == o.xray_mode &&
                                cursor_qx == o.cursor_qx && cursor_qy == o.cursor_qy &&
                                native == o.native && hud_guard == o.hud_guard && local_motion == o.local_motion && image == o.image;
@@ -5383,7 +5454,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     if (hex.deadline_preset >= 0 &&
                         (!st.sync_mode.load(std::memory_order_relaxed) ||
                          st.deadline_hz.load(std::memory_order_relaxed) != hex.deadline_rate ||
-                         st.active_preset_idx.load(std::memory_order_relaxed) != hex.deadline_preset)) {
+                         // The deadline tracks the dispatched grid. Compare UI
+                         // changes against the previous request, not that grid.
+                         st.active_preset_idx.load(std::memory_order_relaxed) != prev_cfg_key.preset ||
+                         !st.foveation.load().same_geometry(prev_cfg_key.foveation))) {
                         hex.select_deadline_preset(-1, 0);
                         st.deadline_state.store(overlay_extras::DeadlineState::Burst, std::memory_order_relaxed);
                     }
@@ -5647,6 +5721,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             xm_now != prev_cfg_key.xray_mode ||
                             hg_now != prev_cfg_key.hud_guard ||
                             !(st.image.load() == prev_cfg_key.image) ||
+                            !(st.foveation.load() == prev_cfg_key.foveation) ||
                             (!sync_cur && st.local_motion.load() != prev_cfg_key.local_motion) ||
                             st.strength_pct.load(std::memory_order_relaxed) != prev_cfg_key.strength ||
                             st.boost_idx.load(std::memory_order_relaxed) != prev_cfg_key.boost_idx ||
@@ -5928,7 +6003,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     const int active_preset_cur = hex.is_unified
                         ? std::clamp(st.active_preset_idx.load(std::memory_order_acquire), 0, int(hex.unified_presets.size()) - 1)
                         : 0;
-                    const std::string active_preset_tag =
+                    std::string active_preset_tag =
                         (hex.is_unified && active_preset_cur >= 0 && active_preset_cur < int(hex.unified_presets.size()))
                             ? hex.unified_presets[size_t(active_preset_cur)].id
                             : hex.graph_name;
@@ -5944,8 +6019,20 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         boost_idx_cur, split_x, passes, split_mode_cur, xray_mode_cur,
                         (split_mode_cur >= 4 ? (cur_client_x / 2) : -1),
                         (split_mode_cur == 5 ? (cur_client_y / 2) : -1),
-                        use_native, sync_now, hud_guard_cur, local_motion, pv.image
+                        use_native, sync_now, hud_guard_cur, local_motion, pv.image, st.foveation.load()
                     };
+                    if (!cur_cfg_key.same_infer_cfg(prev_cfg_key) || prev_src_sig.empty()) {
+                        if (hex.is_unified && (engine.foveated_preset>=0 ||
+                                               (sync_now && cur_cfg_key.foveation.enabled))) {
+                            pipe.flush();
+                            engine.set_foveation(active_preset_cur,sync_now,passes,cur_cfg_key.foveation);
+                            last_sync_out_gidx=-1;
+                        }
+                        st.foveated_preset.store(engine.foveated_preset);
+                    }
+                    const int dispatched_preset = engine.foveated_preset>=0 ? engine.foveated_preset : active_preset_cur;
+                    if (engine.foveated_preset>=0)
+                        active_preset_tag += "_fov_" + hex.unified_presets[dispatched_preset].id;
                     const int sig_step_y = std::max(1, std::min(8, ch));
                     const int sig_step_x = std::max(1, std::min(8, cw));
                     const size_t sig_ny = size_t((ch + sig_step_y - 1) / sig_step_y);
@@ -6049,7 +6136,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     const int frame_deadline = hex.is_unified && sync_now && !force_sync_preset
                         ? st.deadline_hz.load(std::memory_order_relaxed) : 0;
                     if (hex.is_unified) {
-                        hex.select_deadline_preset(frame_deadline ? active_preset_cur : -1, frame_deadline);
+                        hex.select_deadline_preset(frame_deadline ? dispatched_preset : -1, frame_deadline);
                     }
                     if (!recording && first_present_committed && !view_only_recompose && identical_streak >= 2) {
                         if (!is_async_path || !pipe.has_pending_or_undisplayed()) {
@@ -6488,7 +6575,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     }
 
                     if (hex.is_unified) {
-                        const int pidx = active_preset_cur;
+                        const int pidx = dispatched_preset;
                         const bool is_4k_tile = hex.unified_presets[size_t(pidx)].is_tile_ref;
                         int out_gidx = last_sync_out_gidx;
                         if (!reuse_sync_edit) {
@@ -6533,6 +6620,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 launch_snapshot_trio(src_ptr, src_pitch, dst_bgra.data(), dst_pitch, cw, ch, active_preset_tag);
                             }
                         }
+                        engine.inspect_foveation(cur_cfg_key.foveation,dst_bgra.data(),dst_pitch,pool);
                     } else for (int p = 0; p < passes; ++p) {
                         const uint8_t* cur_src = (p == 0) ? src_ptr : pass_bgra.data();
                         const int cur_pitch = (p == 0) ? src_pitch : dst_pitch;
@@ -7203,6 +7291,8 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
     bool matrix_ok = true;
     bool split_wipe_ok = true;
     bool sync_async_2x_parity_ok = true;
+    int focus_reference=-1, focus_work=-1, focus_pair=-1;
+    bool focus_roundtrip_ok=true;
     bool deterministic_still_output_ok = true;
     bool zero_copy_ion_ok = false;
     std::string model_graph_name;
@@ -7438,6 +7528,46 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
                 preset_mat[pr.id] = ps;
             }
             matrix_results["unified_preset_ladder_1280x720"] = preset_mat;
+
+            // Check both the reference grid and the borrowed grid after an
+            // on/off transition. No graph or compositor may retain a warped map.
+            engine.configure(tw,th);
+            int focus_count=0;
+            for (int i=0;i<int(hex.unified_presets.size());++i) {
+                if (hex.unified_presets[i].is_2x && !hex.unified_presets[i].is_tile_ref && focus_pair<0)
+                    focus_pair=i;
+                foveated::Settings f{true};
+                foveated::Layout layout;
+                const int work=foveated::resolve(hex.unified_presets,engine.unified_engines,i,true,1,tw,th,f,layout);
+                if (work<0) continue;
+                if (focus_reference<0 || hex.unified_presets[i].id=="1x_448") {
+                    focus_reference=i;
+                    focus_work=work;
+                }
+                ++focus_count;
+                auto render=[&](int preset,bool jbu) {
+                    engine.reset_temporal();
+                    double p,q,d,c;
+                    engine.run_unified_sync(preset,src.data(),tw,th,pitch,dst.data(),pitch,
+                        255.f,1.f,0.f,jbu,pool,p,q,d,c,dummy_npu2);
+                    return fnv1a_64(dst.data(),dst.size());
+                };
+                const auto ref=render(i,false), small=render(work,true);
+                engine.set_foveation(i,true,1,f);
+                const auto warped=render(work,true);
+                focus_roundtrip_ok &= engine.foveated_preset==work && warped!=small;
+                const auto calls=dummy_npu2.load();
+                f.preview=true;
+                engine.inspect_foveation(f,dst.data(),pitch,pool);
+                const auto preview=fnv1a_64(dst.data(),dst.size());
+                f.outline=true;
+                engine.inspect_foveation(f,dst.data(),pitch,pool);
+                focus_roundtrip_ok &= preview!=warped && preview!=fnv1a_64(dst.data(),dst.size()) &&
+                                      calls==dummy_npu2.load();
+                engine.set_foveation(i,false,1,f);
+                focus_roundtrip_ok &= engine.foveated_preset<0 && small==render(work,true) && ref==render(i,false);
+            }
+            matrix_results["foveated_grids_tested"]=focus_count;
 
             // Verify SYNC == ASYNC bit-identical corrections on every 2x preset (guards against same-res proxy aliasing!)
             {
@@ -7748,6 +7878,42 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
         const bool neutral=repaint({});
         image_recompose_ok=tuned && neutral && st.npu_calls.load()==calls;
     }
+    const bool test_focus=focus_reference>=0 && sync_mode && passes==1;
+    if (test_focus) {
+        const int saved=st.active_preset_idx.exchange(focus_reference);
+        auto show=[&](foveated::Settings settings,int expected) {
+            const auto before=st.presented_frames.load();
+            st.foveation.store(settings);
+            for (int i=0;i<80;++i) {
+                pump_still_ms(10);
+                if (st.presented_frames.load()>before && st.foveated_preset.load()==expected) return true;
+            }
+            return false;
+        };
+        foveated::Settings f{true};
+        focus_roundtrip_ok &= show(f,focus_work);
+        const auto calls=st.npu_calls.load();
+        f.preview=true;
+        focus_roundtrip_ok &= show(f,focus_work);
+        f.outline=true;
+        focus_roundtrip_ok &= show(f,focus_work);
+        focus_roundtrip_ok &= st.npu_calls.load()==calls;
+        f.x=8;
+        focus_roundtrip_ok &= show(f,focus_work) && st.npu_calls.load()>calls;
+        f.preview=f.outline=false;
+        if (focus_pair>=0) {
+            st.active_preset_idx.store(focus_pair);
+            focus_roundtrip_ok &= show(f,-1);
+            st.active_preset_idx.store(focus_reference);
+            focus_roundtrip_ok &= show(f,focus_work);
+        }
+        st.sync_mode.store(false);
+        focus_roundtrip_ok &= show(f,-1);
+        st.sync_mode.store(true);
+        focus_roundtrip_ok &= show(f,focus_work);
+        focus_roundtrip_ok &= show({},-1);
+        st.active_preset_idx.store(saved);
+    }
     st.selftest_latch_still_frame.store(false, std::memory_order_release);
 
     const bool still_latched_gate_ok =
@@ -7813,6 +7979,8 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
         {"deterministic_still_output_ok", deterministic_still_output_ok},
         {"still_image_stable_ok", still_image_stable_ok},
         {"image_recompose_without_inference", test_image ? Json(image_recompose_ok) : Json(nullptr)},
+        {"foveation_roundtrip_ok", focus_reference>=0 ? Json(focus_roundtrip_ok) : Json(nullptr)},
+        {"foveation_still_tested",test_focus},
         {"still_latched_350ms_extra_presents", latched_extra_presents},
         {"still_latched_350ms_extra_npu_calls", latched_extra_npu},
         {"still_latched_350ms_quiescent_skips", latched_quiescent_skips},
@@ -7865,7 +8033,7 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
         sync_async_2x_parity_ok &&
         deterministic_still_output_ok &&
         still_image_stable_ok &&
-        image_recompose_ok &&
+        image_recompose_ok && focus_roundtrip_ok &&
         panel_zorder_ok &&
         title_auto_attach_ok &&
         npu_during_bypass == 0 &&
@@ -8577,7 +8745,7 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
 
     for (const auto& job : spec.at("jobs")) {
         const std::string jname = job.value("name", std::string("job"));
-        const int pidx = resolve_preset(job.value("preset", def_preset));
+        const int requested = resolve_preset(job.value("preset", def_preset));
         const bool legacy_br = job.value("legacy_bridge", false);
         const float boost = job.value("boost", 1.0f);
         const float strength = float(job.value("strength_pct", 100)) * (255.0f / 100.0f);
@@ -8595,6 +8763,9 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
         const double source_fps = job.value("source_fps", 60.0);
         const double npu_latency_ms = job.value("npu_latency_ms", 17.3);
 
+        const auto foveation = overlay_extras::read_foveation(job);
+        engine.set_foveation(requested,async_cadence_fps<=0,1,foveation);
+        const int pidx=engine.foveated_preset>=0 ? engine.foveated_preset : requested;
         engine.reset_temporal();
         const auto& pr = hex.unified_presets[size_t(pidx)];
         const int out_gidx = (pr.is_2x && pr.pass2_idx >= 0) ? pr.pass2_idx : pr.pass1_idx;
@@ -8704,7 +8875,9 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
         }
         results.push_back({
             {"name", jname},
-            {"preset", pr.id},
+            {"preset", hex.unified_presets[requested].id},
+            {"working_preset", pr.id},
+            {"foveation", overlay_extras::foveation_json(foveation)},
             {"legacy_bridge", legacy_br},
             {"boost", boost},
             {"temporal_reprojection", job.value("temporal_reprojection", false)},
@@ -11301,6 +11474,7 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
         st.auto_preset.store(false);
         st.deadline_hz.store(90);
         st.current_app_exe = "returnal-win64-shipping.exe";
+        st.foveation.store(foveated::Settings{true,58,62,-4,6,true,true});
         st.current_app_pinned = true;
         save_overlay_prefs(st);
 
@@ -11326,7 +11500,8 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
             const bool restored = st.enabled.load() && st.hud_guard.load() &&
                                   (std::fabs(st.boost.load() - 1.75f) < 1e-3f) &&
                                   (st.active_preset_idx.load() == pidx);
-            roundtrip_ok = bypassed && restored && st.deadline_hz.load() == 90;
+            roundtrip_ok = bypassed && restored && st.deadline_hz.load() == 90 &&
+                st.foveation.load()==foveated::Settings{true,58,62,-4,6} && !p_np.foveation.enabled;
             // An explicit attention comparison must survive an app change
             // and leave the original model and ladder selection on disk.
             st.families.push_back({"variant", "B Narrow", hexagon_dir});
@@ -11647,6 +11822,9 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
         int test_hz = overlay_extras::default_deadline_hz;
         unified_panel::OverlayControlPanel pnl;
         unified_panel::PanelHooks hooks;
+        foveated::Settings focus;
+        hooks.get_foveation=[&]{return focus;};
+        hooks.set_foveation=[&](foveated::Settings value){focus=value;};
         hooks.get_sync = [&]() { return sync_state.load(std::memory_order_relaxed); };
         hooks.set_sync = [&](bool v) { sync_state.store(v, std::memory_order_release); };
         hooks.get_deadline = [&]() { return test_hz; };
@@ -11687,6 +11865,19 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
             click(toggle_rc);
             deadline_controls_ok = changed && off && test_hz == 72 && !sync_state.load();
         }
+        auto press=[&](const char* label) {
+            RECT r{};
+            if (!pnl.find_button(label,r)) return false;
+            const auto pos=MAKELPARAM((r.left+r.right)/2,(r.top+r.bottom)/2);
+            SendMessageW(pnl.hwnd(),WM_LBUTTONDOWN,MK_LBUTTON,pos);
+            SendMessageW(pnl.hwnd(),WM_LBUTTONUP,0,pos);
+            return true;
+        };
+        if (!press("Fovea") || !press("Foveated NR") || !focus.enabled ||
+            !press("Center width") || focus.width==60 || !press("Preview input") || !focus.preview ||
+            !press("Show outline") || !focus.outline || !press("Reset center and views") ||
+            !(focus==foveated::Settings{true}) || !press("Foveated NR") || focus.enabled)
+            throw std::runtime_error("Foveated NR panel controls failed");
         pnl.destroy();
 
         // Verify AutoPresetGovernor never auto-steps away from or onto a tile_ref preset
@@ -12330,6 +12521,7 @@ int wmain(int argc, wchar_t** argv) {
                 if (!has_mini_arg) mini_panel = pj.value("mini_panel", mini_panel);
                 st.compact_panel.store(pj.value("compact_panel",false));
                 st.image.store(overlay_extras::read_image(pj));
+                st.foveation.store(overlay_extras::read_foveation(pj));
                 if (!has_hud_arg) hud_guard = pj.value("hud_guard", hud_guard);
                 if (!has_motion_arg) local_motion = pj.value("local_motion", false);
                 if (!has_auto_arg) auto_preset = pj.value("auto_preset", auto_preset);
@@ -12483,6 +12675,8 @@ int wmain(int argc, wchar_t** argv) {
                 save_overlay_prefs(st);
             };
             hooks.get_image = [&st] { return st.image.load(); };
+            hooks.get_foveation = [&st] { return st.foveation.load(); };
+            hooks.set_foveation = [&st](foveated::Settings s) { s.normalize(); st.foveation.store(s); };
             hooks.set_image = [&st](overlay_extras::ImageTuning t) { st.image.store(t); };
             hooks.preview_strength = [&st](int strength) { st.strength_pct.store(strength); };
             hooks.save_settings = [&st] { save_overlay_prefs(st); };
@@ -12608,7 +12802,8 @@ int wmain(int argc, wchar_t** argv) {
                     t.current_app_exe = st.current_app_exe;
                     t.capture_target += st.monitor_mode.load() ? "   Whole display" : "   "+st.current_app_exe;
                     t.current_app_pinned = st.current_app_pinned;
-                    const int pidx = st.active_preset_idx.load(std::memory_order_relaxed);
+                    t.foveated_preset = st.foveated_preset.load();
+                    const int pidx = t.foveated_preset>=0 ? t.foveated_preset : st.active_preset_idx.load(std::memory_order_relaxed);
                     if (pidx >= 0 && pidx < int(st.presets.size()) && st.presets[size_t(pidx)].gop > 0.0) {
                         gop = st.presets[size_t(pidx)].gop;
                     }

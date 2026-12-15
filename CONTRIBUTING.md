@@ -31,6 +31,8 @@ Some tests skip when local models, hardware or optional research tools are unava
 
 ## Make a performance result reproducible
 
+For [Foveated NR](QUICKSTART.md#foveated-nr-experimental), include both the selected and working grids, center dimensions and offsets. Compare against uniform sampling at each grid. Turn off both inspection views before timing.
+
 Keep neural inference on Hexagon and pixel composition on Oryon NEON. Review the [hardware and numerical constraints](AGENTS.md) before changing graph layouts, precision or capture. Use the [full-ladder checks](docs/NPU_STRIP_TUNING.md#validate-a-complete-stock-ladder) for proposals to change stock schedules.
 
 Compare the baseline and candidate on the same device, scene and power source. Record the Windows build, drivers, QAIRT version, preset, grid, pass count, Sync or Async, capture route and source rate. Report the number of rounds, median and p95, and whether the outputs matched. Separate model timing, headless replay and live game measurements.

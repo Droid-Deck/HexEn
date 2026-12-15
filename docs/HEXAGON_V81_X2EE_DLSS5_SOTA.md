@@ -210,6 +210,8 @@ In B `2x_320` replay at 60 Hz, both policies delivered 60.00 fresh effects/s. Gu
 
 ## 3. Combined End-to-End DLSS 5 (`preset-b` & `preset-a`) Architecture & Live Silicon Ledger
 
+**Foveated NR in single-pass Sync.** The [coordinate maps](COMPOSITOR.md#foveated-nr) reuse the existing NEON sampler and compositor. The live self-test exercised four eligible steps on the standard five-grid ladder. Switching back to uniform sampling reproduced r5 output in 22 synthetic comparisons across A and B. The [prototype timings](COMPOSITOR.md#prototype-measurements) reflect a smaller dispatch. The stock graph schedules and default sampling are unchanged.
+
 ### 3.1 Clean Reset-Lane Input Invariant (Zero Blue/Cyan Halos)
 Without native game-engine motion vectors, DLSS 5's history lanes `[7:10]` **must match current RGB lanes `[4:7]`** (reset mode, `lanes[11:13] = +1.0`, `lanes[13:15] = -1.0`), and temporal EMA smoothing (`temporal = 0.30`) must smooth **only `edit_grid`** under a strict static-pixel gate (`md < 0.03`). Feeding unwarped previous frames into DLSS 5's history lanes causes blue/cyan disocclusion halos on moving silhouettes.
 

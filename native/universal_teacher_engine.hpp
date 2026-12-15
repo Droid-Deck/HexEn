@@ -33,6 +33,7 @@
 #include "returnal_fast_pool.hpp"
 #include "overlay_post_view.hpp"
 #include "local_motion.hpp"
+#include "foveated_nr.hpp"
 
 namespace universal_teacher {
 
@@ -284,6 +285,12 @@ public:
 
     void configure(int src_w, int src_h) {
         if (src_w == src_w_ && src_h == src_h_) return;
+        configure_layout(src_w,src_h,nullptr);
+    }
+
+    // Only the display worker changes the mapping, with the async producer fenced.
+    void configure_layout(int src_w, int src_h, const foveated::Layout* mapping) {
+        foveated_grid_ = mapping != nullptr;
         src_w_ = src_w;
         src_h_ = src_h;
         has_prev_ = false;
@@ -293,6 +300,10 @@ public:
         const double sy = double(src_h) * double(grid_w_) / double(src_w);
         fit_w_ = std::clamp(int(std::lround(std::min(double(grid_w_), sx))), 16, grid_w_);
         fit_h_ = std::clamp(int(std::lround(std::min(double(grid_h_), sy))), 16, grid_h_);
+        if (mapping) {
+            fit_w_=mapping->x.work;
+            fit_h_=mapping->y.work;
+        }
         off_x_ = (grid_w_ - fit_w_) / 2;
         off_y_ = (grid_h_ - fit_h_) / 2;
 
@@ -310,6 +321,10 @@ public:
         init_axis(grid_h_, src_h, float(off_y_), float(fit_h_), ynat_lo_, ynat_hi_, ynat_frac_);
         init_axis(grid_w_, src_w, float(off_x_), float(fit_w_), xnat_lo_, xnat_hi_, xnat_frac_);
 
+        if (mapping) {
+            mapping->x.tables(src_w,off_x_,grid_w_,pack_x0_,pack_x1_,xnat_lo_,xnat_hi_,xnat_frac_);
+            mapping->y.tables(src_h,off_y_,grid_h_,pack_y0_,pack_y1_,ynat_lo_,ynat_hi_,ynat_frac_);
+        }
         gx_off0_.resize(grid_w_);
         gx_off1_.resize(grid_w_);
         for (int x = 0; x < grid_w_; ++x) {
@@ -2035,7 +2050,9 @@ private:
                               float max_alpha,
                               returnal_fast::ThreadPool& pool) const {
         int dx = 0, dy = 0;
-        if (use_temp && temporal_reprojection_)
+        // A uniform pan is position-dependent in compressed coordinates.
+        // Retain the normal static-pixel history gate, without a global shift.
+        if (use_temp && temporal_reprojection_ && !foveated_grid_)
             use_temp = estimate_shift_data(prev_proxy_ptr, base_proxy_ptr, dx, dy, true);
         if (dx || dy)
             decode_history<true>(src_npu_u16, add_proxy_ptr, base_proxy_ptr, prev_proxy_ptr,
@@ -2799,6 +2816,7 @@ private:
     std::shared_ptr<const PublishedEffect> prev_published_;
     bool has_prev_ = false;
     bool temporal_reprojection_ = false;
+    bool foveated_grid_ = false;
     bool temporal_sigmoid_skip_ = true;
     bool fast_host_pipeline_ = true;
     bool fast_npu_lift_ = true;

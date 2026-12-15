@@ -137,13 +137,26 @@ python -m scripts.run_universal_overlay --model-dir models\dlss5_presetb_unified
 python -m scripts.run_universal_overlay --model-dir models\dlss5_presetb_unified --preset 1x_384 --split 50 --sync --threads 8
 ```
 
+### Choosing a bundle for Foveated NR
+
+The [Fovea controls](../QUICKSTART.md#foveated-nr-experimental) in current source builds reuse existing 1× graphs from the same model family. They require no new weights, special calibration or extra export flag. For the widest choice, use the default unified ladder.
+
+| Bundle | Eligible selected → working grids in Sync |
+| --- | --- |
+| Unified (A or B) | 384 → 320, 448 → 384, 512 → 448, 640 → 512 |
+| Fast (320, 384, 512) | 384 → 320. The gap from 512 to 384 is too large. |
+| HQ (384, 512, 640) | 640 → 512 |
+| Custom | The next smaller installed 1× grid must have at least 80% of the selected width and height. |
+
+Async, 2× and tiled still-image presets use their usual grids. The 1× label in the panel remains your selection even when the working grid changes.
+
 ### Real-Time Overlay Controls & Hotkeys
 - **`Insert`** or **`Ctrl+Alt+M`**: Show / Hide the floating **`1× + 2×` Ladder & Model Family Control Panel** (shows active Preset A/B + zero-copy `ION` telemetry, excluded from capture via `WDA_EXCLUDEFROMCAPTURE`, clickable without stealing game focus, draggable by title bar with persistent position).
 - **`Ctrl+Alt+F5`** (or click top **Model Family** tabs): Hot-swap live between **Preset B ↔ Preset A ↔ User `models\*` Bundles** without losing game window capture.
 - **`Ctrl+Alt+PgUp` / `Ctrl+Alt+PgDn`**: Step UP / DOWN through all `1×` and `2×` presets live (`0.0 ms` switch).
 - **`Ctrl+Alt+2`**: Quick toggle between **`1×` ↔ `2×`** pass look.
-- **`Ctrl+Alt+C`** (or click **`[Split]`**): Cycle live **Split-Screen A/B Comparison Wipe** (`OFF → 50% → 25% → 75%`; raw game on left, DLSS 5 Hexagon V81 on right).
-- **`Ctrl+Alt+S`** (or **`[✓] Sync`** checkbox in the `Insert` panel): Live toggle **`[✓] Sync`** (0-lag lockstep + crisp 1-shot still-image & `4K` rendering) ↔ **Async** (unblocked native panel FPS).
+- **Ctrl+Alt+C** cycles through Off, 50%, 25%, 75%, cursor wipe and loupe. Clear **Preview input** before comparing the original with the enhancement.
+- **Ctrl+Alt+S** switches between Sync and Async. Choose Sync for Foveated NR or Async for Local motion. Tiled 4K stills always run synchronously.
 - **`Ctrl+Alt+F8`**: Toggle Enhancement ON / Bypass (`0%` NPU when bypassed).
 - **`Ctrl+Alt+F7`**: Toggle Fast Surface-Match FP16 Bilinear ↔ Native 4-Tap 3-Channel FP16 RGB-JBU.
 - **`Ctrl+Alt+F9` / `F10`**: Strength `-10%` / `+10%` (persisted automatically in `overlay_prefs.json`; pass `--no-prefs` to disable).

@@ -47,7 +47,7 @@ body:
     id: settings
     attributes:
       label: Preset, grid, timing mode and capture route
-      description: Mention local motion and reprojection if enabled.
+      description: Mention local motion and reprojection if enabled. For Foveated NR, include both grids, center size and offsets.
       placeholder: "B, 1×384, Sync, Auto capture"
   - type: textarea
     id: comparison

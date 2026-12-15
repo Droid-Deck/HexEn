@@ -60,14 +60,14 @@ A live session log now has a `capture` object with requested and actual routes, 
 
 ### DX11 regression test
 
-Run on an unlocked interactive desktop with the native compiler, a local B384 bundle and the SDK installed.
+Run from a source checkout on an unlocked interactive desktop with the native compiler, a local B384 bundle and the SDK installed.
 
 ~~~powershell
 $env:HEXEN_TEST_DX11_BUNDLE = 'models\dlss5_presetb_unified'
 .\.venv\Scripts\python.exe -B -m unittest tests.test_dx11_capture -v
 ~~~
 
-The [fixture](../tests/dx11_capture.cpp) creates two separate 960×540 DX11 windows, one decorated legacy discard and one borderless flip-discard. Each runs for a three-second measurement. Both produced 60 successful overlay presents through Window WGC on the X2 Elite Extreme. The fixture uses `--always-visible` to isolate capture and presentation from focus gating. It does not test exclusive fullscreen, physical visibility over a game or a particular Skyrim installation. See [implementation status](OVERLAY_PLAN.md).
+The [DX11 fixture on GitHub](https://github.com/Wildbiftek/HexEn/blob/main/tests/dx11_capture.cpp) creates two separate 960×540 DX11 windows, one decorated legacy discard and one borderless flip-discard. Each runs for a three-second measurement. Both produced 60 successful overlay presents through Window WGC on the X2 Elite Extreme. The fixture uses `--always-visible` to isolate capture and presentation from focus gating. It does not test exclusive fullscreen, physical visibility over a game or a particular Skyrim installation. See [implementation status](OVERLAY_PLAN.md).
 
 ---
 

@@ -6,7 +6,7 @@ working directory and run immediately:
   - Prebuilt MIT native ARM64 executables in `bin/` (`universal_hexagon_overlay.exe` &
     `teacher_v35_unified_bench.exe`) so end users do NOT need `llvm-mingw` or Windows SDK headers
   - Double-clickable `.cmd` + auto-bootstrapping `HexEn.ps1` launchers
-  - 1-page `QUICKSTART.md` for humans + `AGENTS.md` technical runbook for AI coding agents
+  - `QUICKSTART.md` player manual + `AGENTS.md` technical runbook for AI coding agents
   - Strict post-stage audit guaranteeing ZERO proprietary NVIDIA weights/DLLs/bins and ZERO
     personal `C:\\Users\\<user>\\` paths, plus isolated working-directory smoke tests.
 

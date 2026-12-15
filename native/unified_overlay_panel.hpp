@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 #include "overlay_idle.hpp"
+#include "foveated_nr.hpp"
 #include "overlay_post_view.hpp"
 #include "overlay_tray.hpp"
 
@@ -48,6 +49,7 @@ struct ModelFamilyTab {
 };
 
 struct PanelTelemetry {
+    int foveated_preset = -1;
     overlay_extras::DeadlineState deadline_state = overlay_extras::DeadlineState::Burst;
     double fps = 0.0;
     double npu_ms = 0.0;
@@ -103,6 +105,8 @@ struct PanelHooks {
     std::function<void(HexEnTray::Action)> capture;
     std::function<overlay_extras::ImageTuning()> get_image;
     std::function<void(overlay_extras::ImageTuning)> set_image;
+    std::function<foveated::Settings()> get_foveation;
+    std::function<void(foveated::Settings)> set_foveation;
     std::function<void(int)> preview_strength;
     std::function<void()> save_settings;
     std::function<bool()> get_auto_preset;
@@ -289,7 +293,8 @@ public:
     }
 
 private:
-    bool compact_ = false, image_open_ = false, capture_open_ = false;
+    bool compact_ = false, image_open_ = false, capture_open_ = false, fovea_open_ = false;
+    foveated::Settings pending_focus_{};
     int drag_ = -1;
     overlay_extras::ImageTuning stored_image_{};
     bool have_stored_image_ = false;
@@ -325,6 +330,7 @@ private:
         ToggleMini,
         Compact, StepPreset, CurrentPreset, Image, Capture, CaptureAction,
         Slider, ResetImage, StoreImage, RestoreImage,
+        Fovea, Foveation, PreviewInput, Outline, ResetFocus,
         Models,
         Tools,
         Family,
@@ -394,7 +400,7 @@ private:
         }
         int y = 104;
         const bool multi = families_.size() > 1;
-        const int count = multi ? 4 : 3;
+        const int count = multi ? 5 : 4;
         int col = 0;
         auto tab = [&](BtnKind kind, const char* name) {
             const int x0=pad+col*(inner_w+6)/count;
@@ -403,15 +409,31 @@ private:
         };
         if (multi) tab(BtnKind::Models,"Models");
         tab(BtnKind::Image,"Image");
+        tab(BtnKind::Fovea,"Fovea");
         tab(BtnKind::Tools,"Tools");
         tab(BtnKind::Capture,"Capture");
         y += 34;
-        if (image_open_ || capture_open_) {
+        if (image_open_ || capture_open_ || fovea_open_) {
             buttons_.push_back({{pad,y,pad+110,y+26},BtnKind::ToggleEnabled,0,"Effect",""});
             buttons_.push_back({{pad+116,y,pad+206,y+26},BtnKind::ToggleSync,0,"Sync",""});
             buttons_.push_back({{pad+212,y,pad+inner_w,y+26},BtnKind::CycleSplit,0,"Split",""});
             y += 36;
-            if (image_open_) {
+            if (fovea_open_) {
+                buttons_.push_back({{pad,y,pad+inner_w,y+28},BtnKind::Foveation,0,"Foveated NR",""});
+                y+=36;
+                const char* labels[]={"Center width","Center height","X offset","Y offset"};
+                for (int i=0;i<4;++i) {
+                    buttons_.push_back({{pad,y,pad+inner_w,y+32},BtnKind::Slider,5+i,labels[i],""});
+                    y+=38;
+                }
+                buttons_.push_back({{pad,y,pad+col2_w,y+28},BtnKind::PreviewInput,0,"Preview input",""});
+                buttons_.push_back({{pad+col2_w+col_gap,y,pad+inner_w,y+28},BtnKind::Outline,0,"Show outline",""});
+                y+=36;
+                buttons_.push_back({{pad,y,pad+inner_w,y+26},BtnKind::ResetFocus,0,"Reset center and views",""});
+                y+=34;
+                buttons_.push_back({{pad,y,pad+inner_w,y+26},BtnKind::PinApp,0,"Pin App",""});
+                y+=32;
+            } else if (image_open_) {
                 const char* labels[]={"Strength","Lighting","Color","Detail","Highlight guard"};
                 for (int i=0;i<5;++i) {
                     buttons_.push_back({{pad,y,pad+inner_w,y+32},BtnKind::Slider,i,labels[i],""});
@@ -574,10 +596,12 @@ private:
                 break;
             case BtnKind::CurrentPreset:
             case BtnKind::Image:
+            case BtnKind::Fovea:
             case BtnKind::Capture: {
                 const bool was_compact=compact_;
                 compact_=false;
                 image_open_ = b.kind==BtnKind::Image && (was_compact || !image_open_);
+                fovea_open_ = b.kind==BtnKind::Fovea && !fovea_open_;
                 capture_open_ = b.kind==BtnKind::Capture && (was_compact || !capture_open_);
                 models_open_=tools_open_=false;
                 if (was_compact && hooks_.set_compact) hooks_.set_compact(false);
@@ -588,9 +612,29 @@ private:
                 if (hooks_.capture) hooks_.capture(HexEnTray::Action(b.param));
                 break;
             case BtnKind::Slider:
+                if (b.param>=5 && hooks_.get_foveation) pending_focus_=hooks_.get_foveation();
                 drag_=idx;
                 SetCapture(hwnd_);
                 return;
+            case BtnKind::Foveation:
+            case BtnKind::PreviewInput:
+            case BtnKind::Outline:
+            case BtnKind::ResetFocus:
+                if (hooks_.get_foveation && hooks_.set_foveation) {
+                    auto s=hooks_.get_foveation();
+                    if (b.kind==BtnKind::Foveation) {
+                        s.enabled=!s.enabled;
+                        if (!s.enabled) s.outline=s.preview=false;
+                    } else if (b.kind==BtnKind::ResetFocus) s=foveated::Settings{s.enabled};
+                    else if (s.enabled) {
+                        if (b.kind==BtnKind::PreviewInput) s.preview=!s.preview;
+                        else s.outline=!s.outline;
+                    }
+                    hooks_.set_foveation(s);
+                    if (hooks_.save_settings && (b.kind==BtnKind::Foveation || b.kind==BtnKind::ResetFocus))
+                        hooks_.save_settings();
+                }
+                break;
             case BtnKind::StoreImage:
                 if (hooks_.get_image) { stored_image_=hooks_.get_image(); have_stored_image_=true; }
                 break;
@@ -608,12 +652,12 @@ private:
                 break;
             case BtnKind::Models:
                 models_open_ = !models_open_;
-                image_open_=capture_open_=tools_open_=false;
+                image_open_=capture_open_=fovea_open_=tools_open_=false;
                 reflow();
                 break;
             case BtnKind::Tools:
                 tools_open_ = !tools_open_;
-                image_open_=capture_open_=models_open_=false;
+                image_open_=capture_open_=fovea_open_=models_open_=false;
                 reflow();
                 break;
             case BtnKind::Family:
@@ -683,17 +727,30 @@ private:
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
-    static int slider_max(int param) { return param==0 || param==4 ? 100 : 150; }
+    static int slider_max(int param,foveated::Settings s) {
+        if (param>=7) return foveated::Settings::limit(param==7?s.width:s.height);
+        if (param>=5) return 75;
+        return param==0 || param==4 ? 100 : 150;
+    }
+    static int slider_min(int param,int hi) {
+        return param>=7 ? -hi : param>=5 ? 20 : param==0 ? 10 : 0;
+    }
     int track_left(const Button& b) const { return b.rc.left + (compact_ ? 66 : 112); }
     void update_drag(int x) {
         if (drag_<0 || drag_>=int(buttons_.size())) return;
         const auto& b=buttons_[size_t(drag_)];
         const int left=track_left(b), width=b.rc.right-48-left;
-        const int minval=b.param==0 ? 10 : 0;
-        const int value=minval+MulDiv(std::clamp(x-left,0,width),slider_max(b.param)-minval,width);
+        const int hi=slider_max(b.param,pending_focus_), minval=slider_min(b.param,hi);
+        const int value=minval+MulDiv(std::clamp(x-left,0,width),hi-minval,width);
         if (!b.param) {
             if (hooks_.preview_strength) hooks_.preview_strength(value);
             else if (hooks_.set_strength) hooks_.set_strength(value);
+        } else if (b.param>=5) {
+            if (b.param==5) pending_focus_.width=value;
+            if (b.param==6) pending_focus_.height=value;
+            if (b.param==7) pending_focus_.x=value;
+            if (b.param==8) pending_focus_.y=value;
+            pending_focus_.normalize();
         } else if (hooks_.get_image && hooks_.set_image) {
             auto t=hooks_.get_image();
             if (b.param==1) t.lighting=uint8_t(value);
@@ -706,6 +763,10 @@ private:
     }
     void finish_drag() {
         if (drag_<0) return;
+        // Publish the new sampling tables once, on release, to avoid clearing
+        // the temporal history on every mouse move.
+        if (drag_<int(buttons_.size()) && buttons_[drag_].param>=5 && hooks_.set_foveation)
+            hooks_.set_foveation(pending_focus_);
         cancel_drag();
         if (hooks_.save_settings) hooks_.save_settings();
     }
@@ -767,6 +828,7 @@ private:
         }
         if (mini_mode_ && tel.capture_denied) return std::string(buf) + "|wait";
         std::string signature(buf);
+        signature+="|fov"+std::to_string(tel.foveated_preset);
         signature += "|" + tel.capture_status;
         if (capture_open_ && !compact_) signature += tel.capture_detail + tel.capture_target + tel.capture_error + std::to_string(tel.capture_mode);
         if (hooks_.get_image && !mini_mode_) {
@@ -814,6 +876,17 @@ private:
                 active_lbl.erase(active_lbl.size()-4,3);
         }
 
+        const bool tiled = cur_p >= 0 && cur_p < int(presets_.size()) && presets_[size_t(cur_p)].is_tile_ref;
+        auto focus=hooks_.get_foveation ? hooks_.get_foveation() : foveated::Settings{};
+        if (fovea_open_ && drag_>=0 && drag_<int(buttons_.size()) && buttons_[drag_].param>=5)
+            focus=pending_focus_;
+        const bool focused=focus.enabled && is_sync && !active_is_2x && !tiled &&
+                           tel.foveated_preset>=0 && tel.foveated_preset<int(presets_.size());
+        if (focused) {
+            const auto& work=presets_[tel.foveated_preset];
+            active_lbl=active_short+" -> "+work.res_label+(focus.preview ? "  INPUT" : "  FOV");
+            active_short=work.short_label+" FOV";
+        }
         if (mini_mode_) {
             RECT full{0, 0, panel_w_, panel_h_};
             fill_round(dc, full, 10, RGB(18, 22, 30), RGB(72, 88, 116));
@@ -907,7 +980,7 @@ private:
             whdr = L"HexEn   /   " + to_wide(families_[cur_f].short_label);
         DrawTextW(dc, whdr.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-        const bool show_ladder = !compact_ && !image_open_ && !capture_open_;
+        const bool show_ladder = !compact_ && !image_open_ && !capture_open_ && !fovea_open_;
         if (!compact_) {
             // 3-line Telemetry box
             RECT tbox{12, 38, panel_w_ - 12, 98};
@@ -1025,7 +1098,6 @@ private:
         }
         const int deadline = hooks_.get_deadline ? hooks_.get_deadline() : 0;
         const bool local_motion = hooks_.get_local_motion && hooks_.get_local_motion();
-        const bool tiled = cur_p >= 0 && cur_p < int(presets_.size()) && presets_[size_t(cur_p)].is_tile_ref;
         if (show_ladder && hooks_.get_deadline && hooks_.set_deadline) {
             using State = overlay_extras::DeadlineState;
             const wchar_t* status = L"BURST";
@@ -1051,8 +1123,11 @@ private:
             const auto& b = buttons_[size_t(i)];
             const bool hov = (i == hover_idx_);
             const bool motion_button = b.kind == BtnKind::ToggleLocalMotion;
-            const bool checkbox = motion_button || b.kind == BtnKind::ToggleSync || b.kind == BtnKind::ToggleDeadline;
-            const bool checked = motion_button ? local_motion : b.kind == BtnKind::ToggleSync ? is_sync : deadline > 0;
+            const bool focus_check=b.kind==BtnKind::Foveation || b.kind==BtnKind::PreviewInput || b.kind==BtnKind::Outline;
+            const bool checkbox = focus_check || motion_button || b.kind == BtnKind::ToggleSync || b.kind == BtnKind::ToggleDeadline;
+            const bool checked = b.kind==BtnKind::Foveation ? focus.enabled :
+                b.kind==BtnKind::PreviewInput ? focus.preview : b.kind==BtnKind::Outline ? focus.outline :
+                motion_button ? local_motion : b.kind == BtnKind::ToggleSync ? is_sync : deadline > 0;
             COLORREF bg = hov ? RGB(44, 56, 76) : RGB(30, 38, 52);
             COLORREF bd = hov ? RGB(105, 130, 170) : RGB(56, 68, 90);
             COLORREF fg = RGB(225, 234, 248);
@@ -1060,8 +1135,8 @@ private:
 
             if (b.kind==BtnKind::Slider) {
                 const auto t=hooks_.get_image ? hooks_.get_image() : overlay_extras::ImageTuning{};
-                const int values[]={str_pct,t.lighting,t.color,t.detail,t.highlights};
-                const int v=values[b.param], minval=b.param==0 ? 10 : 0, maxval=slider_max(b.param);
+                const int values[]={str_pct,t.lighting,t.color,t.detail,t.highlights,focus.width,focus.height,focus.x,focus.y};
+                const int v=values[b.param], maxval=slider_max(b.param,focus), minval=slider_min(b.param,maxval);
                 const int left=track_left(b), right=b.rc.right-48, cy=(b.rc.top+b.rc.bottom)/2;
                 const int x=left+MulDiv(v-minval,right-left,maxval-minval);
                 const bool active=hov || drag_==i;
@@ -1082,7 +1157,10 @@ private:
                 DrawTextW(dc,(std::to_wstring(v)+L"%").c_str(),-1,&value,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
                 continue;
             }
-            if (b.kind==BtnKind::Image || b.kind==BtnKind::Capture) {
+            if (b.kind==BtnKind::Fovea) {
+                if (focus.enabled) label+=" *";
+                if (fovea_open_) { bg=RGB(22,66,84); bd=RGB(70,189,222); }
+            } else if (b.kind==BtnKind::Image || b.kind==BtnKind::Capture) {
                 const bool image=b.kind==BtnKind::Image;
                 bool open=!compact_ && (image?image_open_:capture_open_);
                 if (compact_ && !image) label=tel.toast_text.empty()?tel.capture_status:tel.toast_text;
@@ -1220,6 +1298,9 @@ private:
                 SetTextColor(dc, fg);
                 RECT rcb{cb.right + 6, b.rc.top, b.rc.right - 4, b.rc.bottom};
                 const wchar_t* caption = b.kind == BtnKind::ToggleSync ? L"Sync" : L"NPU deadline";
+                if (focus_check)
+                    caption=b.kind==BtnKind::Foveation ? L"Foveated NR   /   one grid down" :
+                            b.kind==BtnKind::Outline ? L"Show outline" : L"Preview input";
                 if (motion_button) {
                     caption = compact_ ? (tiled || is_sync ? L"Motion (paused)" : L"Local motion") :
                               tiled ? L"Local motion (paused for stills)" :
@@ -1258,6 +1339,13 @@ private:
         SetTextColor(dc, RGB(124, 138, 162));
         RECT rf{8, y_footer_, panel_w_ - 8, panel_h_ - 4};
         const std::wstring footer=compact_ ? to_wide(active_short+"    "+std::to_string(int(tel.fps+.5))+" FPS    "+(is_sync?"Sync":"Async"))
+            : fovea_open_ ? (!is_sync ? L"Paused   /   enable Sync to use Foveated NR" :
+                active_is_2x || tiled ? L"Paused   /   choose a single-pass 1x preset" :
+                !focus.enabled ? L"Keep center density on the next smaller grid" :
+                !is_on ? L"Enable Effect to check the working grid" :
+                !focused ? L"Inactive   /   needs a compatible smaller 1x grid" :
+                focus.preview ? L"Packed input preview   /   snapshots stay clean" :
+                L"Center protected   /   edges use fewer samples")
             : image_open_ ? L"Lighting, color and detail affect the neural edit only"
             : capture_open_ ? L"DXGI is manual. Use Auto if the picture flickers."
             : to_wide(tel.capture_status.empty() ? "Insert   Menu      Ctrl+Alt+N   Mini      Ctrl+Alt+F12   Exit" : tel.capture_status);

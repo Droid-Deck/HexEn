@@ -1,5 +1,11 @@
 # HexEn change log
 
+## Unreleased
+
+- Added optional [Foveated NR](../QUICKSTART.md#foveated-nr-experimental) for single-pass Sync. The Fovea tab controls the protected center, packed-input preview and outline. Eligible presets use one smaller installed graph. Ordinary sampling remains the default.
+- Pin App stores the center size, offset and enable switch. Outline and preview stay out of profiles and snapshots. Async, 2×, tiled 4K and incompatible grid pairs resume uniform sampling.
+- The panel and batch results distinguish the selected preset from the working grid. The [self-test](../BUILD_AND_PUBLISHING.md#check-the-fovea-tab) checks geometry changes, still-frame updates and the return to uniform output.
+
 ## December 15, 2026 · Portable r5
 
 - Added a download button, compatibility checklist and three matched Kingdom Come: Deliverance II comparisons to the [online README](https://github.com/Wildbiftek/HexEn#photo-finish). The portable ZIP excludes game images. The comparison check accepts only the three reviewed files in the repository.
