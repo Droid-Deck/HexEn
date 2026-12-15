@@ -846,16 +846,19 @@ public:
     // Match the immutable published edit with the frame about to be displayed.
     // This is independent of filtering the producer's previous neural output.
     bool align_display(const std::vector<float>& edit_proxy, ProxyView current,
-                       int& dx, int& dy, bool local = false) const {
+                       int& dx, int& dy, bool local = false, bool recover_display=false,
+                       bool* recovered=nullptr) const {
+        if (recovered) *recovered=false;
         dx = dy = 0;
         const size_t need = size_t(grid_h_) * size_t(grid_w_) * 3;
         if (edit_proxy.size() != need || current.size() != need) return !local && !temporal_reprojection_;
-        return estimate_shift_data(edit_proxy.data(), current.data(), dx, dy, local || temporal_reprojection_);
+        return estimate_shift_data(edit_proxy.data(), current.data(), dx, dy, local || temporal_reprojection_, local && recover_display, recovered);
     }
 
     // Return false on a hard cut. Match previous RGB to current RGB.
     bool estimate_shift_data(const float* edit_proxy, const float* cur_proxy,
-                             int& out_dx, int& out_dy, bool history) const {
+                             int& out_dx, int& out_dy, bool history,
+                             bool recover_display=false, bool* recovered=nullptr) const {
 
         const int y_beg = grid_h_ / 8, y_end = grid_h_ - grid_h_ / 8;
         const int x_beg = grid_w_ / 8, x_end = grid_w_ - grid_w_ / 8;
@@ -1010,6 +1013,53 @@ public:
                 shortlist(false, threshold);
             if (best >= threshold && grid_w_ >= 192 && grid_h_ >= 128)
                 shortlist(true, threshold * 0.5f);
+            // A foreground object can cover several of the eight landmarks.
+            // On a rejected display match only, look for a small pan using a
+            // separate lattice. Keep the original whole-image RGB check.
+            if (best>=0.20f && recover_display && grid_w_>=128 && grid_h_>=96) {
+                const float bound=std::min(0.18f, original*0.50f);
+                float winner=bound*48.f;
+                int sx=0, sy=0;
+                auto error=[&](int x,int y,int dx,int dy) {
+                    const int i=(y*grid_w_+x)*3;
+                    const int j=i-3*(dy*grid_w_+dx);
+                    return std::abs(edit_proxy[j]-cur_proxy[i])+
+                           std::abs(edit_proxy[j+1]-cur_proxy[i+1])+
+                           std::abs(edit_proxy[j+2]-cur_proxy[i+2]);
+                };
+                for (int y=-6;y<=6;++y) for (int x=-8;x<=8;++x) {
+                    if (!x && !y) continue;
+                    float cost=0;
+                    for (int k=0;k<48 && cost<winner;++k) {
+                        const int px=grid_w_*(2*(k%8)+3)/20;
+                        const int py=grid_h_*(2*(k/8)+3)/16;
+                        cost+=error(px,py,x,y);
+                    }
+                    if (cost<winner) { winner=cost; sx=x; sy=y; }
+                }
+                if ((sx || sy) && sad2d(sx,sy,bound)<bound) {
+                    // Require the translation to explain at least three
+                    // quadrants on independent, denser samples. Reject cuts,
+                    // stationary UI and foreground-only changes.
+                    int supported=0;
+                    for (int q=0;q<4;++q) {
+                        float zero=0,shifted=0;
+                        int n=0;
+                        for(int y=grid_h_*(1+2*(q/2))/6+3;y<grid_h_*(3+2*(q/2))/6;y+=7)
+                            for(int x=grid_w_*(1+2*(q%2))/6+3;x<grid_w_*(3+2*(q%2))/6;x+=7) {
+                                zero+=error(x,y,0,0);
+                                shifted+=error(x,y,sx,sy);
+                                ++n;
+                            }
+                        if (zero>.06f*n && shifted<std::min(.16f*n,zero*.55f)) ++supported;
+                    }
+                    if (supported>=3) {
+                        out_dx=sx; out_dy=sy;
+                        if (recovered) *recovered=true;
+                        return true;
+                    }
+                }
+            }
             if (best < threshold) {
                 out_dx = bx;
                 out_dy = by;

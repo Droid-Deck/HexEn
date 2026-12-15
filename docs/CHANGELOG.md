@@ -1,5 +1,14 @@
 # HexEn change log
 
+## December 15, 2026 · Portable r8
+
+- Added [window capture timing](../QUICKSTART.md#window-capture-timing). **Async only** requests a 1 ms minimum where supported. Sync defaults to Windows timing. Choose **System** to restore r7 timing.
+- Added experimental **Adaptive** and **Eco** modes. Both can limit sustained high refresh and skip a blocking wait on repeated frames. Battery savings remain unverified.
+- Added a [pass inspector](../QUICKSTART.md#pass-inspector) with separate input previews, protected-region outlines and paired Async inspection.
+- Added optional [pipeline calibration](PIPELINE_TUNING.md) for Sync and Async. **Tools → Auto: CAL** can step between measured choices and return to ordinary Auto under sustained overload.
+- Session reports distinguish game submissions, displayed frames, overlay updates and fresh corrections. They show stage timings, suppression causes and per-grid counts. Sparse source timestamps no longer produce latency estimates.
+- Added a [source-only DX11 benchmark](PIPELINE_TUNING.md#adaptive-capture) and a [pan recovery experiment](PIPELINE_TUNING.md#pan-recovery-experiment) for replay. Experimental matches cannot be installed into Auto. [Early refresh](PIPELINE_TUNING.md#low-frame-rates-and-early-refresh) remains off by default.
+
 ## December 15, 2026 · Portable r7
 
 - Added [two-pass Foveated NR](../QUICKSTART.md#two-pass-foveation) in the Fovea tab. Choose a compressed first pass or compress both, preview the grid choices and save a mode per game. Existing profiles default to **1x only**.

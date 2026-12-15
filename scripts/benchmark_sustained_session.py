@@ -14,6 +14,7 @@ Supports two modes:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 import json
 import math
@@ -38,6 +39,15 @@ REPLAY_EXE = ROOT / "results" / "probes" / "returnal_replay_player.exe"
 DEFAULT_OUT_DIR = ROOT / "results" / "probes" / "sustained_pacing"
 
 ARMS: dict[str, list[str]] = {
+    "pipeline_uniform": ["--async", "--local-motion", "--wgc-interval", "system"],
+    "pipeline_fast": ["--async", "--local-motion", "--wgc-interval", "1"],
+    "pipeline_adaptive": ["--async", "--local-motion", "--wgc-interval", "adaptive"],
+    "pipeline_eco": ["--async", "--local-motion", "--wgc-interval", "eco"],
+    "pipeline_auto_adaptive": ["--async", "--local-motion", "--auto-preset", "--benchmark-calibration", "--wgc-interval", "adaptive"],
+    "pipeline_auto_eco": ["--async", "--local-motion", "--auto-preset", "--benchmark-calibration", "--wgc-interval", "eco"],
+    "pipeline_wake": ["--async", "--local-motion", "--auto-preset", "--benchmark-calibration", "--early-refresh", "--wgc-interval", "system"],
+    "pipeline_auto": ["--async", "--local-motion", "--auto-preset", "--benchmark-calibration", "--wgc-interval", "system"],
+    "pipeline_auto_fast": ["--async", "--local-motion", "--auto-preset", "--benchmark-calibration", "--wgc-interval", "auto"],
     "sync": ["--sync", "--no-npu-deadline"],
     "sync_reproject_60": ["--sync", "--npu-deadline-hz", "60", "--temporal-reprojection"],
     "sync_deadline_60": ["--sync", "--npu-deadline-hz", "60"],
@@ -74,7 +84,13 @@ ARMS: dict[str, list[str]] = {
 }
 
 
-def verify_replay_mode(arm: str, session: dict) -> None:
+FAST_WINDOW_ARMS = {"pipeline_fast", "pipeline_auto_fast"}
+PACED_ARMS = {"pipeline_adaptive": 3, "pipeline_auto_adaptive": 3,
+              "pipeline_eco": 4, "pipeline_auto_eco": 4}
+WINDOW_ARMS = FAST_WINDOW_ARMS.union(PACED_ARMS)
+
+
+def verify_replay_mode(arm: str, session: dict, *, compare_interval=False) -> None:
     """Reject mislabeled timings from older executables that forced async."""
     expected = "--sync" in ARMS[arm]
     actual = session.get("config", {}).get("sync_mode")
@@ -83,6 +99,32 @@ def verify_replay_mode(arm: str, session: dict) -> None:
             f"Replay arm {arm} expected sync_mode={expected}, got {actual!r}. "
             "Rebuild the overlay before comparing timings."
         )
+    if arm.startswith("pipeline_"):
+        stages = session.get("live_stages_ms") or {}
+        if arm in WINDOW_ARMS or compare_interval:
+            if (session.get("capture") or {}).get("actual") != "Window WGC" or not stages.get("samples"):
+                raise RuntimeError("Capture interval comparisons require live Window WGC samples")
+            if session["capture"].get("retries") or session.get("overall", {}).get("overlay_presents_occluded"):
+                raise RuntimeError("Capture interrupted or occluded during interval comparison")
+        if arm in PACED_ARMS:
+            counters = stages.get("pacing", {})
+            if (session.get("wgc_interval_policy") != PACED_ARMS[arm] or not counters.get("fast")
+                    or counters.get("failures") != 0 or stages.get("interval_after") not in (10000, 160000)):
+                raise RuntimeError("Adaptive window capture unavailable or failed")
+        elif arm in FAST_WINDOW_ARMS:
+            if stages.get("interval_after") != 10000:
+                raise RuntimeError("The timed window did not report a 1 ms WGC interval")
+        elif session.get("wgc_interval_policy", 0) != 0:
+            raise RuntimeError("Expected system WGC timing")
+        cfg = session["config"]
+        if not cfg["local_motion"] or not cfg["native_mode"] or cfg["temporal_reprojection"]:
+            raise RuntimeError("Pipeline comparison requires Native and Local motion without reprojection")
+        if "--benchmark-calibration" not in ARMS[arm] and (cfg["foveated_preset"] or session.get("calibrated_frames")):
+            raise RuntimeError("Uniform baseline changed")
+        if bool(session.get("early_refresh")) != (arm == "pipeline_wake"):
+            raise RuntimeError("Unexpected early refresh policy")
+        if "--benchmark-calibration" in ARMS[arm] and not session.get("calibrated_frames"):
+            raise RuntimeError("No calibrated frames. Check installed profile, frame dimensions and controls")
     if "--temporal-reprojection" in ARMS[arm] and not session["config"].get("temporal_reprojection"):
         raise RuntimeError(f"Replay arm {arm} did not activate temporal reprojection")
     policies = {"pair_control": "off", "pair_fresh": "fresh", "pair_auto": "auto"}
@@ -547,6 +589,7 @@ def run_arm(
     direct_replay: bool = False,
     native_power: bool = False,
     game: tuple[int, int] | None = None,
+    compare_interval: bool = False,
 ) -> dict[str, object]:
     out_dir.mkdir(parents=True, exist_ok=True)
     sess_json = out_dir / f"{arm}_session.json"
@@ -622,7 +665,7 @@ def run_arm(
             "--hide-menu",
             "--preset",
             preset,
-            "--fast",
+            "--native" if arm.startswith("pipeline_") else "--fast",
             "--boost",
             f"{boost:.2f}",
             "--strength",
@@ -635,6 +678,8 @@ def run_arm(
             str(seconds),
         ] + ARMS[arm]
 
+    if compare_interval and arm.startswith("pipeline_"):
+        cmd += ["--capture", "wgc"]
     if direct_replay:
         cmd += ["--no-synth-pan", "--warmup-seconds", "2"]
     mode_lbl = "headless-60Hz" if (headless_replay and replay_list is not None) else "WGC+Present1(1)"
@@ -669,8 +714,8 @@ def run_arm(
             print("  [ov]", ln, flush=True)
 
     sess_data = json.loads(sess_json.read_text(encoding="utf-8"))
-    verify_replay_mode(arm, sess_data)
-    if sess_data["config"]["preset"] != preset:
+    verify_replay_mode(arm, sess_data, compare_interval=compare_interval)
+    if "--benchmark-calibration" not in ARMS[arm] and sess_data["config"]["preset"] != preset:
         raise RuntimeError("Selected preset changed during measurement")
     if game and bool(sess_data["config"]["enabled"]) != ("--start-off" not in ARMS[arm]):
         raise RuntimeError("Overlay enable state changed during measurement")
@@ -697,6 +742,32 @@ def run_arm(
     return sess_data
 
 
+@contextmanager
+def scrolling_target(exe):
+    """Own one timed synthetic window. Never fall back to a desktop or game."""
+    import ctypes
+    if not is_on_input_desktop():
+        raise RuntimeError("Synthetic window capture needs an active desktop")
+    with subprocess.Popen([exe, "scroll"], stdout=subprocess.PIPE, text=True) as child:
+        hwnd = 0
+        try:
+            hwnd = int(child.stdout.readline())
+            yield hwnd, child.pid
+        finally:
+            if child.poll() is None and hwnd:
+                owner = ctypes.c_ulong()
+                user = ctypes.windll.user32
+                handle = ctypes.c_void_p(hwnd)
+                user.GetWindowThreadProcessId(handle, ctypes.byref(owner))
+                if owner.value == child.pid:
+                    user.PostMessageW(handle, 0x0010, 0, 0)
+            try:
+                child.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                child.terminate()
+                child.wait(timeout=5)
+
+
 def select_game(title, windows):
     match = title.strip().casefold()
     candidates = [w for w in windows if match and match in w["title"].casefold()]
@@ -713,6 +784,14 @@ def session_order(arms, rounds, compare=False):
     pairs = [(arm, variant) for arm in arms for variant in variants]
     return [(i, arm, variant) for i in range(rounds)
             for arm, variant in (pairs if i % 2 == 0 else reversed(pairs))]
+
+
+def source_age_reliable(overall):
+    """Require representative timestamps for a source-to-present comparison."""
+    if "overlay_presents_ok" not in overall:
+        return False
+    accepted = overall["overlay_presents_ok"] - overall.get("suppressed_edits", 0)
+    return accepted > 0 and overall.get("source_age_samples", 0) >= .8 * accepted
 
 
 def paired_work(arms):
@@ -735,6 +814,8 @@ def paired_work(arms):
                 deltas.setdefault(key, []).append(b - a)
         for field in ("qnn_ms_p95", "correction_age_p95_ms", "fresh_corrections_per_s",
                       "source_to_present_p95_ms", "correction_age_p99_ms", "suppressed_edits"):
+            if field == "source_to_present_p95_ms" and not all(source_age_reliable(r["overall"]) for r in (old,new)):
+                continue
             add(field, lambda r: r["overall"].get(field))
         add("graph_ms_per_fresh", lambda r: (r.get("unified_graph_work") or {}).get("execute_ms_per_fresh"))
         for name, rail in new["correction_energy"]["rails"].items():
@@ -757,6 +838,9 @@ def session_table(summary):
              "A fallback means the timing guard returned to BURST.", "",
              "| Run | Source p95 ms | Game FPS | Game p95 ms | QNN p95 ms | Age p95 ms | Age p99 ms | Capture lead p95 ms | Source age p95 ms | Timestamped | Suppressed | Fresh/s | Graph ms/fresh | CPU ms/fresh | Calls | Reused calls | Returns | Duty | NPU mJ | SoC mJ | System mJ | Battery mJ |",
              "|---|" + "---:|" * 21]
+    if summary.get("mode") == "synthetic_scroll_2880x1800":
+        lines[0] = f"# HexEn synthetic DX11 scroll at {summary['preset']}"
+        lines[2] = "Game columns measure the generated scrolling window. The fixture does not run a game."
     notes = set()
     def fmt(value):
         return "-" if value is None else f"{value:.2f}"
@@ -767,6 +851,9 @@ def session_table(summary):
         for info in (game, energy):
             if info.get("reason"):
                 notes.add(info["reason"].replace("\n", " "))
+        usable = source_age_reliable(ov)
+        if not usable and ov.get("overlay_presents_ok"):
+            notes.add("Under 80% valid source timestamps. Capture lead and source age omitted for affected runs.")
         graph_work = data.get("unified_graph_work") or {}
         total_cpu = (data.get("process_cpu") or {}).get("total_ms")
         fresh = ov.get("fresh_corrections")
@@ -775,7 +862,7 @@ def session_table(summary):
                fmt(ov["qnn_ms_p95"] if counters["npu_calls"] else None),
                fmt(ov["correction_age_p95_ms"] if ov["distinct_enhanced_presents"] else None),
                fmt(ov.get("correction_age_p99_ms") if ov["distinct_enhanced_presents"] else None),
-               fmt(ov.get("capture_lead_p95_ms")), fmt(ov.get("source_to_present_p95_ms")),
+               fmt(ov.get("capture_lead_p95_ms") if usable else None), fmt(ov.get("source_to_present_p95_ms") if usable else None),
                str(ov.get("source_age_samples", "-")), str(ov.get("suppressed_edits", "-")),
                fmt(ov.get("fresh_corrections_per_s")), fmt(graph_work.get("execute_ms_per_fresh")),
                fmt(total_cpu / fresh if fresh and total_cpu is not None else None), str(counters["npu_calls"]),
@@ -790,6 +877,101 @@ def session_table(summary):
         row.extend(fmt(energy["rails"].get(rail, {}).get("gross_mj_per_fresh"))
                    for rail in POWER_RAILS)
         lines.append("| " + " | ".join(row) + " |")
+    live = [(key, row["live_stages_ms"]) for key,row in summary["arms"].items()
+            if (row.get("live_stages_ms") or {}).get("samples")]
+    if live:
+        lines.extend(["", "## New capture timing", "",
+                      "Milliseconds at p95 for successful presentations of newly captured frames. "
+                      "Wait includes idle time. Copy includes releasing the capture surface. "
+                      "Map measures CPU time waiting for read access. Present excludes upload. "
+                      "Redraws reuse an earlier capture and are counted separately.", "",
+                      "| Run | New | Redraws | Drained | Wait | Acquire | Copy | Map | Host | Compose | Upload | Present | Dispatch |",
+                      "|---|" + "---:|" * 12])
+        for key,s in live:
+            row = [key, str(s["samples"]), str(s["redraws"]), str(s["drained_older"])]
+            row.extend(fmt(s[k]["p95"]) for k in ("wait","acquire","copy","map","host","compose","upload","present","dispatch"))
+            lines.append("| " + " | ".join(row) + " |")
+        lines.extend(["", "Slow means dispatch exceeded 12 ms. The next two means use only those frames. "
+                      "The remaining columns compare readback after a redraw with other frames.", "",
+                      "| Run | Slow | Mean Map | Mean Present | After redraw | Map p95 after redraw | Map p95 otherwise |",
+                      "|---|---:|---:|---:|---:|---:|---:|"])
+        for key,s in live:
+            row = [key, str(s["slow"])]
+            row.extend(fmt(s[k]["slow_mean"] if s["slow"] else None) for k in ("map","present"))
+            row.extend([str(s.get("after_redraw","-")), fmt(s.get("map_after_redraw_p95")),
+                        fmt(s.get("map_regular_p95"))])
+            lines.append("| " + " | ".join(row) + " |")
+        lines.extend(["", "## Capture clock and Async handoff", "",
+                      "Offset is host dispatch minus the source timestamp. Negative means Windows "
+                      "reported a future time. Input age keeps the original dispatch time on a redraw. "
+                      "Handoff measures fresh publication through the first accepted Present return.", "",
+                      "| Run | WGC min ms | Offset p50 ms | Future stamps | Input age p95 ms | Handoff p95 ms |",
+                      "|---|---:|---:|---:|---:|---:|"])
+        for key,s in live:
+            ticks=s.get("interval_after",-1)
+            lines.append("| " + " | ".join([key, fmt(ticks/10000 if ticks>=0 else None),
+                fmt(s.get("source_offset",{}).get("p50")), str(s.get("future_timestamps","-")),
+                fmt(s.get("input_age",{}).get("p95")),fmt(s.get("publication_to_present",{}).get("p95"))]) + " |")
+    game_rows = [(key, row) for key, row in summary["arms"].items() if row.get("renderer")]
+    if game_rows:
+        lines.extend(["", "## Game and overlay rates", "",
+                      "Shown estimates game frames reaching display from PresentMon display times. "
+                      "Overlay counts successful HexEn presents, including reused corrections. "
+                      "Fresh counts newly computed corrections accepted for display.", "",
+                      "| Run | Game submits/s | Shown/s | Dropped | Overlay/s | Fresh/s | Fresh age p95 ms |",
+                      "|---|---:|---:|---:|---:|---:|---:|"])
+        for key,row in game_rows:
+            game = row["renderer"]
+            o = row["overall"]
+            overlay_rate = o.get("overlay_presents_ok", 0) / row["elapsed_s"] if row.get("elapsed_s") else None
+            lines.append("| " + " | ".join([key, fmt(game.get("fps")), fmt(game.get("displayed_fps")),
+                str(game.get("dropped", "-")), fmt(overlay_rate), fmt(o.get("fresh_corrections_per_s")),
+                fmt(o.get("fresh_age_p95_ms") if o.get("fresh_corrections") else None)]) + " |")
+    measured = [(key, row["live_stages_ms"]) for key,row in summary["arms"].items()
+                if (row.get("live_stages_ms") or {}).get("rejections")
+                and (row["live_stages_ms"].get("samples") or row.get("async_handoff"))]
+    if measured:
+        lines.extend(["", "## Adaptive capture and correction suppression", "",
+                      "Fast and limited count arriving frames while the controller is active. "
+                      "Repeat drains avoid a new submission on the first unchanged frame. "
+                      "Grid changes, scene mismatches and invalid inputs explain suppressed edits. "
+                      "Reused is the subset with an older result. Longest counts consecutive suppressions. "
+                      "Recovered counts verified pans accepted after a rejected initial match.", "",
+                      "| Run | Fast | Limited | Changes | Failures | Repeat drains | Grid | Mismatch | Invalid | Reused | Longest | Recovered |",
+                      "|---|" + "---:|" * 11])
+        for key,s in measured:
+            p, r = s.get("pacing", {}), s["rejections"]
+            counts = [p.get(k, "-") for k in ("fast","limited","changes","failures","repeat_drains")]
+            counts += [r.get(k, "-") for k in ("grid","mismatch","invalid","reused","longest_run","recovered")]
+            lines.append("| " + " | ".join([key, *map(str, counts)]) + " |")
+    pipeline = [(key, row) for key, row in summary["arms"].items()
+                if row.get("arm","").startswith("pipeline_")]
+    if pipeline:
+        lines.extend(["", "## Live pipeline", "",
+                      "Counts cover successful overlay presents. Uncalibrated frames include startup "
+                      "and any return to ordinary Auto. Power is gross mean rail power.", "",
+                      "| Run | Calibrated / total | Measured choices (frames) | NPU W | SoC W |",
+                      "|---|---:|---|---:|---:|"])
+        for key, row in pipeline:
+            counts = row.get("calibrated_frames", {})
+            rendered = row["overall"]["overlay_presents_ok"]
+            choices = ", ".join(f"{p} ({n})" for p,n in counts.items()) or "Uniform"
+            rails = row["correction_energy"]["window_power"]
+            watts = [fmt(rails.get(name, {}).get("mean_w")) for name in ("NPU", "SOC")]
+            lines.append(f"| {key} | {sum(counts.values())} / {rendered} | {choices} | {watts[0]} | {watts[1]} |")
+    timing = [(key, row["async_handoff"]) for key, row in pipeline
+              if "dispatch_ms_p50" in (row.get("async_handoff") or {})]
+    if timing:
+        lines.extend(["", "## Low-rate capture timing", "",
+                      "Dispatch runs from host processing start to Present return for a newly captured frame. "
+                      "Compare it with correction age to detect delayed presentation. "
+                      "Game FPS and dispatch measure different work. Neither measures input lag.", "",
+                      "| Run | Gap presents / checks | Dispatch p50 ms | Dispatch p95 ms | Fresh age p95 ms |",
+                      "|---|---:|---:|---:|---:|"])
+        for key, stats in timing:
+            fresh = summary["arms"][key]["overall"]["fresh_age_p95_ms"]
+            lines.append(f"| {key} | {stats.get('gap_presents',0)} / {stats.get('gap_checks',0)} | "
+                         f"{stats['dispatch_ms_p50']:.2f} | {stats['dispatch_ms_p95']:.2f} | {fresh:.2f} |")
     motion = [(key, row["async_handoff"]) for key, row in summary["arms"].items()
               if (row.get("async_handoff") or {}).get("local_motion_frames")]
     if motion:
@@ -845,6 +1027,8 @@ def session_table(summary):
 def main() -> int:
     ap = argparse.ArgumentParser(description="HexEn sustained Present1(1) pacing & thermal benchmark.")
     ap.add_argument("--qnn-session", action="store_true", help="Run matched QNN comparisons with native telemetry")
+    ap.add_argument("--synthetic-scroll", action="store_true",
+                    help="Measure a generated 2880x1800 DX11 window without a game (source build)")
     ap.add_argument("--title", type=str, default=None, help='Live game window title substring (e.g. "Returnal")')
     ap.add_argument("--replay-returnal", action="store_true", help="Run controlled 2880x1800 D3D11 Returnal clip replay")
     ap.add_argument("--headless-replay", action="store_true", help="Use direct 60 Hz async producer/consumer replay + concurrent D3D11 load (auto-selected off interactive Default desktop)")
@@ -864,9 +1048,19 @@ def main() -> int:
     ap.add_argument("--out-dir", type=Path)
     args = ap.parse_args()
     game = None
+    if args.synthetic_scroll and not args.qnn_session:
+        ap.error("--synthetic-scroll requires --qnn-session")
     if args.qnn_session:
-        if bool(args.title) == bool(args.frames_list) or args.replay_returnal or args.headless_replay:
-            ap.error("Specify --title for live gameplay or --frames-list for local replay")
+        if (sum(map(bool, (args.title, args.frames_list, args.synthetic_scroll))) != 1
+                or args.replay_returnal or args.headless_replay):
+            ap.error("Specify one of --title, --frames-list or --synthetic-scroll")
+        if args.synthetic_scroll:
+            if not is_on_input_desktop():
+                ap.error("Synthetic window capture needs an active desktop")
+            args.seconds = 10 if args.seconds is None else args.seconds
+            args.preset = args.preset or "2x_384_512"
+            if not args.arm and not args.arms:
+                args.arms = ["pipeline_adaptive", "pipeline_eco"]
         if args.title:
             if not is_on_input_desktop():
                 ap.error("Live measurement requires an interactive terminal on your gaming desktop")
@@ -890,6 +1084,10 @@ def main() -> int:
 
     seconds = int(round(args.minutes * 60.0)) if args.minutes is not None else int(args.seconds)
     arms = [args.arm] if args.arm else (args.arms if args.arms else ["bypass", "async_uncapped", "async_45hz", "bypass_relax_power"])
+    if args.synthetic_scroll and (seconds > 15 or any(not a.startswith("pipeline_") for a in arms)):
+        ap.error("Use pipeline arms of up to 15 s with the 30 s DX11 fixture")
+    if not game and not args.synthetic_scroll and any(a.startswith("pipeline_") for a in arms):
+        ap.error("Pipeline comparisons require --qnn-session and --title or --synthetic-scroll")
     if game and seconds > 3600:
         ap.error("Live QNN session limit is 60 minutes per arm")
     if args.rounds < 1 or seconds < 1 or len(set(arms)) != len(arms):
@@ -913,6 +1111,14 @@ def main() -> int:
     if args.qnn_session and (out_dir / "sustained_pacing_summary.json").exists():
         ap.error("Use an empty --out-dir or omit it for a timestamped run")
     out_dir.mkdir(parents=True, exist_ok=True)
+    fixture = out_dir / "scroll.exe"
+    if args.synthetic_scroll:
+        source = ROOT / "tests/dx11_capture.cpp"
+        if not source.is_file() or fixture.exists() or fixture.is_symlink():
+            ap.error("Synthetic scroll requires the source checkout and a fresh output directory")
+        build_overlay()
+        subprocess.run([COMPILER, "-std=c++17", "-static", "-municode", "-D_WIN32_WINNT=0x0A00",
+                        source, "-o", fixture, "-ld3d11", "-ldxgi", "-luser32"], check=True, timeout=90)
 
     replay_list = args.frames_list.resolve() if args.frames_list else (
         prepare_replay_frame_list(out_dir) if (args.replay_returnal or args.headless_replay) else None)
@@ -927,6 +1133,7 @@ def main() -> int:
         )
     summary: dict[str, object] = {
         "mode": (
+            "synthetic_scroll_2880x1800" if args.synthetic_scroll else
             "headless_local_frames" if args.frames_list else "headless_60hz_plus_d3d11_gpu_replay_2880x1800"
             if use_headless
             else ("replay_returnal_2880x1800" if args.replay_returnal else f"live_window:{args.title or 'Monitor0'}")
@@ -952,30 +1159,28 @@ def main() -> int:
         destination = out_dir if args.rounds == 1 else out_dir / f"round_{i+1}"
         if args.compare_config:
             destination = destination / variant
-        data = run_arm(
-            arm=arm,
-            seconds=seconds,
-            out_dir=destination,
-            bundle=variants[variant],
-            preset=args.preset,
-            boost=args.boost,
-            title=args.title,
-            replay_list=replay_list,
-            threads=args.threads,
-            headless_replay=use_headless,
-            sdk_htp=args.sdk_htp,
-            native_power=args.native_power,
-            direct_replay=bool(args.frames_list),
-            game=game,
-        )
+        with scrolling_target(fixture) if args.synthetic_scroll else nullcontext(game) as target:
+            data = run_arm(
+                arm=arm, seconds=seconds, out_dir=destination, bundle=variants[variant],
+                preset=args.preset, boost=args.boost, title=args.title, replay_list=replay_list,
+                threads=args.threads, headless_replay=use_headless, sdk_htp=args.sdk_htp,
+                native_power=args.native_power, direct_replay=bool(args.frames_list),
+                game=target, compare_interval=bool(WINDOW_ARMS.intersection(arms)),
+            )
+            if args.synthetic_scroll and data["resolution"] != [2880, 1800]:
+                raise RuntimeError("Synthetic window size changed")
         key = arm if args.rounds == 1 else f"{i+1}_{arm}"
         if args.compare_config:
             key += "_" + variant
         summary["arms"][key] = {
             "variant": variant,
+            "elapsed_s": data["elapsed_s"],
             "arm": arm, "round": i + 1, "resolution": data["resolution"],
             "config": data["config"],
             "renderer": data.get("renderer"),
+            "calibrated_frames": data.get("calibrated_frames", {}),
+            "live_stages_ms": data.get("live_stages_ms", {}),
+            "wgc_interval_policy": data.get("wgc_interval_policy"),
             "correction_energy": data["correction_energy"],
             "overall": data["overall"],
             "opening_window": data["opening_window"],

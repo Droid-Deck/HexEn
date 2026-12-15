@@ -139,7 +139,7 @@ python -m scripts.run_universal_overlay --model-dir models\dlss5_presetb_unified
 
 ### Choosing a bundle for Foveated NR
 
-The [Fovea controls](../QUICKSTART.md#foveated-nr-experimental) in portable r7 reuse existing 1× graphs from the same model family. They require no new weights, special calibration or extra export flag. For the widest choice, use the default unified ladder.
+The [Fovea controls](../QUICKSTART.md#foveated-nr-experimental) in portable r8 reuse existing 1× graphs from the same model family. They require no new weights, special calibration or extra export flag. For the widest choice, use the default unified ladder.
 
 | Bundle | Eligible selected → working grids in Sync |
 | --- | --- |
@@ -156,7 +156,7 @@ Portable r6 keeps Async, 2× and tiled still-image presets on their usual grids.
 - **`Ctrl+Alt+PgUp` / `Ctrl+Alt+PgDn`**: Step UP / DOWN through all `1×` and `2×` presets live (`0.0 ms` switch).
 - **`Ctrl+Alt+2`**: Quick toggle between **`1×` ↔ `2×`** pass look.
 - **Ctrl+Alt+C** cycles through Off, 50%, 25%, 75%, cursor wipe and loupe. Clear **Preview input** before comparing the original with the enhancement.
-- **Ctrl+Alt+S** switches between Sync and Async. Choose Async for Local motion. To combine it with foveation, use a 2× First pass mode in portable r7. Tiled 4K stills always run synchronously.
+- **Ctrl+Alt+S** switches between Sync and Async. Choose Async for Local motion. To combine it with foveation, use a 2× First pass mode in portable r8. Tiled 4K stills always run synchronously.
 - **`Ctrl+Alt+F8`**: Toggle Enhancement ON / Bypass (`0%` NPU when bypassed).
 - **`Ctrl+Alt+F7`**: Toggle Fast Surface-Match FP16 Bilinear ↔ Native 4-Tap 3-Channel FP16 RGB-JBU.
 - **`Ctrl+Alt+F9` / `F10`**: Strength `-10%` / `+10%` (persisted automatically in `overlay_prefs.json`; pass `--no-prefs` to disable).

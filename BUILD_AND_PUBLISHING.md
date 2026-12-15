@@ -1,6 +1,6 @@
 # HexEn — Build, Onboarding, Key Findings, & Public Publishing Guide
 
-This guide covers clean Windows ARM64 builds, local model import, verification and publishing. [Portable r7](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261215-r7) includes [single-pass and two-pass Foveated NR](QUICKSTART.md#foveated-nr-experimental) in the prebuilt overlay.
+This guide covers clean Windows ARM64 builds, local model import, verification and publishing. [Portable r8](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261215-r8) includes [window timing](QUICKSTART.md#window-capture-timing), [pass inspection](QUICKSTART.md#pass-inspector) and [calibrated Auto](QUICKSTART.md#calibrated-auto) in the prebuilt overlay.
 
 ---
 

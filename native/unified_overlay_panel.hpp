@@ -63,7 +63,7 @@ struct PanelTelemetry {
     bool family_switching = false;
     bool capture_denied = false;
     std::string capture_status, capture_detail, capture_target, capture_error;
-    int capture_mode = 0;
+    int capture_mode = 0, wgc_policy = 1;
     unsigned shortcut_failures = 0;
     std::string model_title;
     std::string header_title;
@@ -105,6 +105,7 @@ struct PanelHooks {
     std::function<void(bool)> set_mini;
     std::function<void(bool)> set_compact;
     std::function<void(HexEnTray::Action)> capture;
+    std::function<void(int)> set_wgc_policy;
     std::function<overlay_extras::ImageTuning()> get_image;
     std::function<void(overlay_extras::ImageTuning)> set_image;
     std::function<foveated::Settings()> get_foveation;
@@ -112,6 +113,7 @@ struct PanelHooks {
     std::function<void(int)> preview_strength;
     std::function<void()> save_settings;
     std::function<bool()> get_auto_preset;
+    std::function<bool()> calibrated;
     std::function<void(bool)> set_auto_preset;
     std::function<bool()> get_local_motion;
     std::function<void(bool)> set_local_motion;
@@ -331,7 +333,7 @@ private:
     enum class BtnKind {
         Close,
         ToggleMini,
-        Compact, StepPreset, CurrentPreset, Image, Capture, CaptureAction,
+        Compact, StepPreset, CurrentPreset, Image, Capture, CaptureAction, WindowInterval,
         Slider, ResetImage, StoreImage, RestoreImage,
         Fovea, Foveation, PairMode, PreviewInput, Outline, ResetFocus,
         Models,
@@ -447,11 +449,19 @@ private:
                 const char* labels[]={"Center width","Center height","X offset","Y offset"};
                 for (int i=0;i<4;++i) {
                     buttons_.push_back({{pad,y,pad+inner_w,y+32},BtnKind::Slider,5+i,labels[i],""});
-                    y+=38;
+                    y+=33;
                 }
-                buttons_.push_back({{pad,y,pad+col2_w,y+28},BtnKind::PreviewInput,0,"Preview input",""});
-                buttons_.push_back({{pad+col2_w+col_gap,y,pad+inner_w,y+28},BtnKind::Outline,0,"Show outline",""});
-                y+=36;
+                auto views=[&](BtnKind kind,std::initializer_list<const char*> labels) {
+                    const int left=pad+90, span=inner_w-90, n=int(labels.size());
+                    int j=0;
+                    for (auto label:labels) {
+                        buttons_.push_back({{left+span*j/n,y,left+span*(j+1)/n-3,y+25},kind,j,label,""});
+                        ++j;
+                    }
+                    y+=28;
+                };
+                views(BtnKind::PreviewInput,{"Output","Pass 1","Pass 2"});
+                views(BtnKind::Outline,{"Off","P1","P2","Both"});
                 buttons_.push_back({{pad,y,pad+inner_w,y+26},BtnKind::ResetFocus,0,"Reset center and views",""});
                 y+=34;
                 buttons_.push_back({{pad,y,pad+inner_w,y+26},BtnKind::PinApp,0,"Pin App",""});
@@ -481,6 +491,14 @@ private:
                 action(122,120,HexEnTray::WindowsCapture,"WGC");
                 action(248,124,HexEnTray::Duplication,"DXGI");
                 y+=34;
+                const char* intervals[]={"System","Async only","Always","Adaptive","Eco"};
+                const int widths[]={70,88,68,78,52};
+                int left=pad;
+                for(int i=0;i<5;++i) {
+                    buttons_.push_back({{left,y,left+widths[i],y+27},BtnKind::WindowInterval,i,intervals[i],""});
+                    left+=widths[i]+4;
+                }
+                y+=33;
                 action(0,180,HexEnTray::LockGame,"Lock in 3 seconds");
                 action(186,186,HexEnTray::Monitor,"Whole display");
                 y+=34;
@@ -609,6 +627,15 @@ private:
                                    hooks_.get_sync && hooks_.get_sync());
     }
 
+    bool view_available(int idx,foveated::Settings s,const Button& b) const {
+        if (!b.param) return true;
+        if (!s.enabled) return false;
+        if (b.param==1) return true;
+        if (idx<0 || idx>=int(presets_.size()) || !presets_[idx].is_2x) return false;
+        auto plan=preview_pair(idx,s,int(s.pair));
+        return b.kind==BtnKind::PreviewInput ? plan.active() : plan.second.warped();
+    }
+
     bool pair_available(int idx,foveated::Settings s,int mode) const {
         if (mode && (!hooks_.get_sync || !hooks_.get_sync()) &&
             !foveated::first_only(static_cast<foveated::Pair>(mode))) return false;
@@ -672,6 +699,9 @@ private:
                 reflow();
                 return;
             }
+            case BtnKind::WindowInterval:
+                if (hooks_.set_wgc_policy) hooks_.set_wgc_policy(b.param);
+                break;
             case BtnKind::CaptureAction:
                 if (hooks_.capture) hooks_.capture(HexEnTray::Action(b.param));
                 break;
@@ -699,8 +729,10 @@ private:
                         s.pair=pair;
                     }
                     else if (s.enabled) {
-                        if (b.kind==BtnKind::PreviewInput) s.preview=!s.preview;
-                        else s.outline=!s.outline;
+                        const int current=hooks_.get_preset ? hooks_.get_preset() : -1;
+                        if (!view_available(current,s,b)) break;
+                        if (b.kind==BtnKind::PreviewInput) s.preview=uint8_t(b.param);
+                        else s.outline=uint8_t(b.param);
                     }
                     hooks_.set_foveation(s);
                     if (hooks_.save_settings && (b.kind==BtnKind::Foveation || b.kind==BtnKind::PairMode || b.kind==BtnKind::ResetFocus))
@@ -900,6 +932,7 @@ private:
         }
         if (mini_mode_ && tel.capture_denied) return std::string(buf) + "|wait";
         std::string signature(buf);
+        if (hooks_.calibrated && hooks_.calibrated()) signature+="|cal";
         signature+="|fov"+std::to_string(tel.foveated_preset)+tel.pair_grids+tel.pair_center;
         if (hooks_.get_foveation) {
             auto s=hooks_.get_foveation();
@@ -908,7 +941,7 @@ private:
                 std::to_string(s.height)+"|"+std::to_string(s.x)+"|"+std::to_string(s.y);
         }
         signature += "|" + tel.capture_status;
-        if (capture_open_ && !compact_) signature += tel.capture_detail + tel.capture_target + tel.capture_error + std::to_string(tel.capture_mode);
+        if (capture_open_ && !compact_) signature += tel.capture_detail + tel.capture_target + tel.capture_error + std::to_string(tel.capture_mode)+std::to_string(tel.wgc_policy);
         if (hooks_.get_image && !mini_mode_) {
             auto t=hooks_.get_image();
             signature += "|" + std::to_string(t.lighting) + "|" + std::to_string(t.color) +
@@ -965,7 +998,7 @@ private:
                            (active_is_2x ? tel.foveated_preset==cur_p && !tel.pair_grids.empty() : tel.pair_grids.empty()) &&
                            tel.foveated_preset>=0 && tel.foveated_preset<int(presets_.size());
         if (focused && active_is_2x) {
-            active_lbl=active_short+" -> "+tel.pair_grids+(focus.preview ? "  INPUT" : "  FOV");
+            active_lbl=active_short+" -> "+tel.pair_grids+(focus.preview==2 ? "  IN 2" : focus.preview ? "  IN 1" : "  FOV");
             active_short=tel.pair_grids+" FOV";
         } else if (focused) {
             const auto& work=presets_[tel.foveated_preset];
@@ -1144,11 +1177,16 @@ private:
         }
         if (!compact_ && capture_open_) {
             const char* modes[]={"Auto","WGC","DXGI"};
+            const char* timing[]={"Window timing follows Windows.",
+                "1 ms window capture in Async only.",
+                "1 ms window capture in Sync and Async.",
+                "Async saves power at high rates on battery.",
+                "Async saves power at high rates on AC and battery."};
             std::string info[]={
                 std::string("Requested ")+modes[std::clamp(tel.capture_mode,0,2)]+"    "+tel.capture_target,
                 tel.capture_detail,
                 tel.capture_error.empty() ? "No previous capture errors" : "Last error   "+tel.capture_error,
-                tel.shortcut_failures ? "Shortcut unavailable. Use the tray menu." : "Fullscreen issue? Try borderless windowed mode."
+                tel.shortcut_failures ? "Shortcut unavailable. Use the tray menu." : timing[std::clamp(tel.wgc_policy,0,4)]
             };
             SelectObject(dc,font_small_);
             for (int j=0;j<4;++j) {
@@ -1208,10 +1246,9 @@ private:
             const auto& b = buttons_[size_t(i)];
             const bool hov = (i == hover_idx_);
             const bool motion_button = b.kind == BtnKind::ToggleLocalMotion;
-            const bool focus_check=b.kind==BtnKind::Foveation || b.kind==BtnKind::PreviewInput || b.kind==BtnKind::Outline;
+            const bool focus_check=b.kind==BtnKind::Foveation;
             const bool checkbox = focus_check || motion_button || b.kind == BtnKind::ToggleSync || b.kind == BtnKind::ToggleDeadline;
             const bool checked = b.kind==BtnKind::Foveation ? focus.enabled :
-                b.kind==BtnKind::PreviewInput ? focus.preview : b.kind==BtnKind::Outline ? focus.outline :
                 motion_button ? local_motion : b.kind == BtnKind::ToggleSync ? is_sync : deadline > 0;
             COLORREF bg = hov ? RGB(44, 56, 76) : RGB(30, 38, 52);
             COLORREF bd = hov ? RGB(105, 130, 170) : RGB(56, 68, 90);
@@ -1242,7 +1279,27 @@ private:
                 DrawTextW(dc,(std::to_wstring(v)+L"%").c_str(),-1,&value,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
                 continue;
             }
-            if (b.kind==BtnKind::PairMode) {
+            if (b.kind==BtnKind::WindowInterval) {
+                if (b.param==tel.wgc_policy) {
+                    bg=RGB(22,66,84); bd=RGB(70,189,222); fg=RGB(172,243,255);
+                }
+            } else if (b.kind==BtnKind::PreviewInput || b.kind==BtnKind::Outline) {
+                const bool preview=b.kind==BtnKind::PreviewInput;
+                if (!b.param) {
+                    RECT rc{12,b.rc.top,b.rc.left-3,b.rc.bottom};
+                    SelectObject(dc,font_body_);
+                    SetTextColor(dc,RGB(166,190,211));
+                    DrawTextW(dc,preview ? L"Preview" : L"Outline",-1,&rc,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+                }
+                const bool enabled=view_available(cur_p,focus,b);
+                if (!enabled) fg=RGB(118,132,150);
+                else if ((preview ? focus.preview : focus.outline)==b.param) {
+                    const bool amber=b.param==2;
+                    bg=amber ? RGB(85,56,22) : RGB(22,66,84);
+                    bd=amber ? RGB(255,181,68) : RGB(70,189,222);
+                    fg=amber ? RGB(255,215,167) : RGB(172,243,255);
+                }
+            } else if (b.kind==BtnKind::PairMode) {
                 if (b.param==1 || b.param==4) {
                     RECT rc{12,b.rc.top,b.rc.left-4,b.rc.bottom};
                     SelectObject(dc,font_body_);
@@ -1333,7 +1390,7 @@ private:
                     fg = RGB(255, 255, 255);
                 }
             } else if (b.kind == BtnKind::ToggleAuto) {
-                label = is_auto ? "Auto: ON" : "Auto: OFF";
+                label = is_auto ? (hooks_.calibrated && hooks_.calibrated() ? "Auto: CAL" : "Auto: ON") : "Auto: OFF";
                 if (is_auto) {
                     bg = RGB(24, 92, 64);
                     bd = RGB(84, 224, 154);
@@ -1395,9 +1452,7 @@ private:
                 SetTextColor(dc, fg);
                 RECT rcb{cb.right + 6, b.rc.top, b.rc.right - 4, b.rc.bottom};
                 const wchar_t* caption = b.kind == BtnKind::ToggleSync ? L"Sync" : L"NPU deadline";
-                if (focus_check)
-                    caption=b.kind==BtnKind::Foveation ? L"Foveated NR" :
-                            b.kind==BtnKind::Outline ? L"Show outline" : L"Preview input";
+                if (focus_check) caption=L"Foveated NR";
                 if (motion_button) {
                     caption = compact_ ? (tiled || is_sync ? L"Motion (paused)" : L"Local motion") :
                               tiled ? L"Local motion (paused for stills)" :
@@ -1408,7 +1463,7 @@ private:
             }
             const bool bold_sel = (b.kind == BtnKind::Preset && b.param == cur_p) ||
                                   (b.kind == BtnKind::Family && b.param == cur_f);
-            const bool compact_btn = (b.kind == BtnKind::ToggleAuto || b.kind == BtnKind::ToggleHudGuard ||
+            const bool compact_btn = (b.kind==BtnKind::WindowInterval || b.kind == BtnKind::ToggleAuto || b.kind == BtnKind::ToggleHudGuard ||
                                       b.kind == BtnKind::CycleXray || b.kind == BtnKind::SnapPng ||
                                       b.kind == BtnKind::PinApp);
             SelectObject(dc, bold_sel ? font_bold_ : (compact_btn ? font_small_ : font_body_));
@@ -1448,11 +1503,11 @@ private:
                     L"Dense paused   /   reduce both axes to 65% or less" :
                 !is_on ? L"Enable Effect to check the working grid" :
                 !focused ? L"Uniform   /   no compatible smaller grid for this mode" :
-                active_is_2x ? to_wide((focus.preview ? "Input 1    " : is_sync ? "Grids  " : local_motion ? "Async + motion   " : "Async   ")+tel.pair_grids+"     Center  "+tel.pair_center) :
+                active_is_2x ? to_wide((focus.preview==2 ? "Input 2    " : focus.preview ? "Input 1    " : is_sync ? "Grids  " : local_motion ? "Async + motion   " : "Async   ")+tel.pair_grids+"     Center  "+tel.pair_center) :
                 focus.preview ? L"Packed input preview   /   snapshots stay clean" :
                 L"Center protected   /   edges use fewer samples")
             : image_open_ ? L"Lighting, color and detail affect the neural edit only"
-            : capture_open_ ? L"DXGI is manual. Use Auto if the picture flickers."
+            : capture_open_ ? L"1 ms applies to WGC windows. System restores normal timing."
             : to_wide(tel.capture_status.empty() ? "Insert   Menu      Ctrl+Alt+N   Mini      Ctrl+Alt+F12   Exit" : tel.capture_status);
         DrawTextW(dc, footer.c_str(), -1, &rf,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);

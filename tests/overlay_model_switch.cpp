@@ -271,6 +271,11 @@ static void check_display_controls(const fs::path& root) {
     hooks.set_preset=[&](int p) { preset=p; };
     hooks.save_settings=[&] { ++saves; save_overlay_prefs(state); };
     hooks.capture=[&](HexEnTray::Action action) { command=action; };
+    hooks.set_wgc_policy=[&](int value) {
+        state.wgc_policy=value;
+        state.saved_wgc_policy=value;
+        save_overlay_prefs(state);
+    };
     panel.create(GetModuleHandleW(nullptr),{{"a"},{"b"}},{},std::move(hooks),false);
     auto find=[&](const char* label) {
         RECT r{};
@@ -321,6 +326,16 @@ static void check_display_controls(const fs::path& root) {
     require_switch(state.image.load()==T{},"old drag overwritten new profile");
     click("Capture"); click("Retry capture");
     require_switch(command==HexEnTray::Retry,"retry command");
+    click("System");
+    require_switch(state.wgc_policy==0,"system timing");
+    click("Always");
+    require_switch(state.wgc_policy==2,"responsive window timing");
+    click("Adaptive");
+    require_switch(state.wgc_policy==3 && read_json(state.prefs_path).at("wgc_interval_policy")==3,"adaptive window timing");
+    click("Eco");
+    require_switch(state.wgc_policy==4 && read_json(state.prefs_path).at("wgc_interval_policy")==4,"eco window timing");
+    click("Async only");
+    require_switch(state.wgc_policy==1 && read_json(state.prefs_path).at("wgc_interval_policy")==1,"automatic window timing");
     click("DXGI");
     require_switch(command==HexEnTray::Duplication,"DXGI command");
     state.dcomp_ready.store(true);
@@ -368,6 +383,42 @@ static void check_late_policy() {
     require_switch(runner.late_checks==3 && runner.late_skip==59, "ignored backoff");
 }
 
+static void check_pan_recovery() {
+    using Engine=universal_teacher::UniversalTeacherEngine;
+    constexpr int w=256,h=160;
+    Engine engine(Engine::CompositorCanvasTag{},w,h);
+    std::vector<float> ref(w*h*3), cur(ref.size());
+    unsigned seed=4317;
+    auto noise=[&] {
+        seed=seed*1664525u+1013904223u;
+        return float(seed>>16)/65535.f;
+    };
+    int dx=0,dy=0,recoveries=0;
+    bool recovered=false;
+    for (int n=0;n<24;++n) {
+        for (auto& v:ref) v=noise();
+        for (auto& v:cur) v=noise();
+        require_switch(!engine.align_display(ref,cur,dx,dy,true,true,&recovered) &&
+                       !recovered && !dx && !dy,"pan recovery accepted an unrelated scene");
+        const int sx=n&1 ? 5 : -5, sy=n&2 ? -3 : 3;
+        for (int y=4;y<h-4;++y) for (int x=6;x<w-6;++x)
+            for (int c=0;c<3;++c) cur[(y*w+x)*3+c]=ref[((y-sy)*w+x-sx)*3+c];
+        // Occlude the original sparse landmarks with unrelated colors.
+        for(int k=0;k<8;++k) {
+            int x=w*(2*k+3)/20, y=h*(2*((k*3)%8)+3)/20;
+            for(int c=0;c<3;++c) cur[(y*w+x)*3+c]=noise();
+        }
+        if (engine.align_display(ref,cur,dx,dy,true)) continue;
+        require_switch(engine.align_display(ref,cur,dx,dy,true,true,&recovered) &&
+                       recovered && dx==sx && dy==sy,"verified pan not recovered");
+        ++recoveries;
+    }
+    require_switch(recoveries>0,"pan test did not exercise recovery");
+    cur.clear();
+    require_switch(!engine.align_display(ref,cur,dx,dy,true,true,&recovered) && !recovered,
+                   "pan recovery accepted an incomplete proxy");
+}
+
 static void check_capture_timing() {
     using T = SessionTelemetry;
     require_switch(T::capture_lead(1000,1003)==3 && T::capture_lead(0,1003)<0 &&
@@ -402,6 +453,7 @@ int wmain(int argc, wchar_t** argv) {
         check_display_controls(argv[1]);
         check_late_policy();
         check_capture_timing();
+        check_pan_recovery();
         check_tray();
         check_power_reader();
         check_switches(argv[1]);

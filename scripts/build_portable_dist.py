@@ -252,6 +252,7 @@ def smoke_test_staged_package(out_dir: Path, *, expect_prebuilt_exes: bool) -> d
         ("check_dependencies", _smoke_command("-m", "scripts.check_dependencies", "--json")),
         ("run_universal_overlay", _smoke_command("-m", "scripts.run_universal_overlay", "--help")),
         ("qnn_session", _smoke_command("-m", "scripts.benchmark_sustained_session", "--qnn-session", "--help")),
+        ("tune_pipeline", _smoke_command("-m", "scripts.tune_pipeline", "--help")),
         ("finish_qnn", _smoke_command("-m", "scripts.finish_qnn_ladders", "--help")),
         ("motion", _smoke_command("-m", "scripts.verify_qnn_motion", "--help")),
         ("local_motion", _smoke_command("-m", "scripts.verify_local_motion", "--help")),

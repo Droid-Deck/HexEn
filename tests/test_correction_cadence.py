@@ -37,6 +37,55 @@ class CorrectionCadenceTests(unittest.TestCase):
 #include "correction_cadence.hpp"
 #include <cassert>
 int main() {
+    assert(!hexen::fast_capture(0,false,false,false));
+    assert(hexen::fast_capture(1,false,false,false));
+    assert(!hexen::fast_capture(1,true,false,false));
+    assert(hexen::fast_capture(2,true,false,false));
+    for (int mode : {3,4}) {
+        assert(hexen::fast_capture(mode,false,false,false));
+        assert(!hexen::fast_capture(mode,true,false,false));
+    }
+    assert(hexen::conserve_power(3,0));
+    assert(!hexen::conserve_power(3,1));
+    assert(!hexen::conserve_power(3,255));
+    assert(hexen::conserve_power(4,1));
+    assert(!hexen::conserve_power(1,0));
+    hexen::WindowPacing pacing;
+    double now=0;
+    auto feed=[&](int count,double step,bool save=true){
+        for(int i=0;i<count;++i) pacing.observe(now+=step,save);
+        return pacing.limited;
+    };
+    assert(!feed(300,8,false));     // AC
+    assert(!feed(200,16));          // ~60 Hz never downshifts
+    assert(!feed(95,8));            // one burst
+    assert(feed(210,8));            // sustained ~125 Hz
+    assert(feed(260,16.67));        // 60 Hz cap is stable
+    assert(!feed(52,33));           // recover on a slow scene
+    assert(feed(340,8));
+    assert(!feed(1,8,false));       // plugged back in
+    assert(feed(210,8));
+    assert(!feed(1,300));           // idle break
+    assert(!feed(1,-1));            // clock discontinuity
+    for (int mode : {0,1,2,3,4}) {
+        assert(!hexen::fast_capture(mode,false,true,false));
+        assert(!hexen::fast_capture(mode,false,false,true));
+    }
+    hexen::SlowCapture slow;
+    assert(slow.remaining(0)==0);
+    for(int i=1;i<=25;++i) {
+        slow.capture(i*8.);
+        assert(slow.remaining(i*8.+1)==0);
+    }
+    for(int i=1;i<=8;++i) slow.capture(200.+35*i);
+    assert(slow.remaining(480.)==25);
+    assert(slow.remaining(487.2)==18);
+    assert(slow.remaining(505.)==0);
+    assert(slow.remaining(479.)==0);
+    for(int i=1;i<=8;++i) slow.capture(480.+16*i);
+    assert(slow.remaining(609.)==0);
+    slow.capture(1000.);
+    assert(slow.remaining(1001.)==0);
     hexen::RejectionHistory cuts;
     assert(!cuts.observe(false));
     assert(!cuts.observe(false));

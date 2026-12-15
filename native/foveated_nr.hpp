@@ -22,7 +22,7 @@ struct Settings {
     bool enabled = false;
     uint8_t width = 60, height = 60;
     int8_t x = 0, y = 0;
-    bool preview = false, outline = false;
+    uint8_t preview = 0, outline = 0; // preview 0=output, 1/2=input. Outline uses pass bits.
     Pair pair = Pair::Off;
 
     static int limit(int size) { return (100 - size) / 2 - 2; }

@@ -23,7 +23,7 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**New on the starting grid** · [Portable r7](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261215-r7) brings [Foveated NR](#bonus-lap--eyes-on-the-apex) to two-pass presets, including Async with Local motion. Your existing models work, and uniform sampling stays on by default.
+**New on the starting grid** · [Portable r8](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261215-r8) brings faster Async window capture, a [two-pass inspector](QUICKSTART.md#pass-inspector) and [a stopwatch for Auto](QUICKSTART.md#calibrated-auto). Your existing models are ready to race.
 
 > [!IMPORTANT]
 > **Before you download** · Windows 11 ARM64 on Snapdragon X2 Elite or Elite Extreme, updated Hexagon V81 and Adreno drivers, Python 3.11+ and Qualcomm QAIRT 2.51.40+ (tested with 2.53).
@@ -102,7 +102,7 @@ Watch the driver ahead. Now watch the fence posts flying past. Which one deserve
 
 Press **Insert**, click **Expand** if you're in Compact, turn on **Sync** and pick **B · 1× · 448**. Open **Fovea** and enable **Foveated NR**. The panel should read **1x 448 → 384x224**. HexEn fits the whole scene into the smaller grid, keeping the larger grid's sampling density in the middle. Your game keeps its display resolution.
 
-**Show outline** marks the protected rectangle. **Preview input** lets you see the squeeze. Turn Preview off to judge the result. The starting rectangle spans 60% of each axis. You can move it to frame a cockpit or a character. It stays where you put it.
+**Outline** marks the protected rectangle. Use **Preview** to peek at either pass, then return to **Output** to judge the result. The starting rectangle spans 60% of each axis. You can move it to frame a cockpit or a character. It stays where you put it.
 
 **Run a time trial.** Compare against ordinary **B384** for similar cost, then ordinary **B448** for the full-grid reference. In our [prototype replay](docs/COMPOSITOR.md#prototype-measurements), processing took 10.22 ms foveated, 10.17 ms at 384 and 12.22 ms at 448, excluding capture and presentation. Watch the fence again during a pan. If it shimmers, reduce the protected area or return to uniform sampling. [Full controls and fallback rules](QUICKSTART.md#foveated-nr-experimental).
 
@@ -121,6 +121,10 @@ Press **Insert**, click **Expand** if you're in Compact, turn on **Sync** and pi
 | 640 × 360 | 21.41 ms | 122.42 ms |
 
 **Photo finish.** We mixed two-row and five-row strips in the B512 decoder. The centered layout beat the previous layout in all six rounds, **14.033 → 13.874 ms** at 1×. All 240 rendered frames matched byte for byte. Fresh stock Preset B unified imports get it automatically. Already built yours? See [how to validate, upgrade or roll back](docs/NPU_STRIP_TUNING.md#validate-a-complete-stock-ladder).
+
+**Time trial · Tune your ride.** Give [the pipeline tuner](docs/PIPELINE_TUNING.md) a moving target and a power meter. It counts fresh corrections, watches the edges for image damage and teaches Auto which settings earn a spot on your machine. No pit crew required.
+
+**Bonus round · Beat the stopwatch.** Async window capture now asks Windows for a 1 ms minimum between updates. In [two short KCD II runs](docs/PIPELINE_TUNING.md#window-capture-timing), calibrated Auto delivered 26 fresh corrections a second, up from 18. The game held around 29 FPS. Pick your [window timing](QUICKSTART.md#window-capture-timing) under **Capture**.
 
 ## Pit stop · Who ordered the brakes?
 

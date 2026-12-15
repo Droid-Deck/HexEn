@@ -24,7 +24,7 @@ def renderer_stats(path, pid, session):
             or abs((hi - lo) / freq - duration) > .25):
         raise ValueError("Invalid overlay clock window")
     first = previous = chain = None
-    intervals, display = [], []
+    intervals, display, displayed_at = [], [], []
     dropped = 0
     with Path(path).open(encoding="utf-8-sig", newline="") as stream:
         for row in csv.DictReader(stream):
@@ -53,12 +53,21 @@ def renderer_stats(path, pid, session):
                 if not math.isfinite(delay) or delay < 0:
                     raise ValueError("Invalid display time")
                 display.append(delay)
+                displayed_at.append((tick-lo) / freq + delay * .001)
     if len(intervals) < 2:
         raise ValueError("Insufficient game frames")
     span = previous - first
     if span < .80 * (hi - lo):
         raise ValueError("Game presents cover under 80% of the session")
+    # Submitted frames can exceed refresh. Do not present a partial series
+    # of display timestamps as the game's displayed frame rate.
+    shown_fps = None
+    if len(displayed_at) >= 3 and len(displayed_at) + dropped == len(intervals) + 1:
+        shown_span = max(displayed_at) - min(displayed_at)
+        if shown_span >= .80 * duration:
+            shown_fps = (len(displayed_at) - 1) / shown_span
     return dict(status="measured", pid=pid, presents=len(intervals) + 1, covered_s=span / freq,
+                displayed_fps=shown_fps,
                 fps=len(intervals) * freq / span, dropped=dropped,
                 between_presents_ms=percentiles(intervals), present_to_display_ms=percentiles(display),
                 displayed_samples=len(display))

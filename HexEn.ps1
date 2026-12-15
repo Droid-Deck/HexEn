@@ -131,6 +131,11 @@ if ($CleanArgs.Length -gt 0) {
         & $Py @PyPrefix -m scripts.benchmark_sustained_session --qnn-session @Rest
         exit $LASTEXITCODE
     }
+    if ($Cmd0 -eq "--tune-pipeline") {
+        $Rest = @($CleanArgs | Select-Object -Skip 1)
+        & $Py @PyPrefix -m scripts.tune_pipeline @Rest
+        exit $LASTEXITCODE
+    }
     if ($Cmd0 -eq "--finish-qnn") {
         $Rest = @($CleanArgs | Select-Object -Skip 1)
         & $Py @PyPrefix -m scripts.finish_qnn_ladders @Rest

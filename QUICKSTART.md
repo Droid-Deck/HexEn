@@ -4,9 +4,9 @@
 
 # HexEn Quickstart — Copy Into Any Folder & Run (No Installer)
 
-[Setup](#3-step-setup) · [Image tuning](#tuning-the-picture) · [Foveated NR](#foveated-nr-experimental) · [Hotkeys](#essential-in-game-hotkeys) · [Troubleshooting](#quick-troubleshooting)
+[Setup](#3-step-setup) · [Image tuning](#tuning-the-picture) · [Capture](#window-capture-timing) · [Calibrated Auto](#calibrated-auto) · [Foveated NR](#foveated-nr-experimental) · [Hotkeys](#essential-in-game-hotkeys) · [Troubleshooting](#quick-troubleshooting)
 
-**Upgrading to [portable r7](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261215-r7)?** Exit HexEn with **Ctrl+Alt+F12**. Extract r7 into a fresh folder, copy your existing local model folders into its `models` directory and start **HexEn-Tray.cmd**. You can try [Foveated NR](#foveated-nr-experimental) without recompiling the app or converting your models again.
+**Upgrading to [portable r8](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261215-r8)?** Exit HexEn with **Ctrl+Alt+F12**. Extract r8 into a fresh folder, copy your existing local model folders into its `models` directory and start **HexEn-Tray.cmd**. You can try [Foveated NR](#foveated-nr-experimental) without recompiling the app or converting your models again.
 
 **HexEn** adds neural lighting and detail to a captured game image on Windows 11 ARM64. Hexagon V81 runs the neural network and Oryon blends the result. Adreno runs no HexEn inference shaders. Capture, presentation and shared memory can still affect game performance.
 
@@ -21,10 +21,10 @@
 Download the Windows ARM64 ZIP and its matching `.sha256` file from the [latest release](https://github.com/Wildbiftek/HexEn/releases/latest). From the download folder, run this PowerShell command with the filename for your release.
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20261215-r7-win-arm64.zip
+Get-FileHash -Algorithm SHA256 -LiteralPath .\HexEn-Portable-20261215-r8-win-arm64.zip
 ```
 
-Compare the full hash with the one on the release page. If they differ, stop and [report the mismatch](SECURITY.md). The r7 executables are unsigned. Extract the entire ZIP to a writable folder before launching. The portable build includes both native executables and needs no C++ compiler.
+Compare the full hash with the one on the release page. If they differ, stop and [report the mismatch](SECURITY.md). The r8 executables are unsigned. Extract the entire ZIP to a writable folder before launching. The portable build includes both native executables and needs no C++ compiler.
 
 **Prerequisites on your PC:**
 1. **Windows 11 ARM64** (`24H2` / build `26100+` recommended) with up-to-date **Qualcomm Hexagon V81 NPU** (`30.0.230.10000+`) and **Adreno** (`32.0.181.0+`) drivers.
@@ -168,24 +168,46 @@ Lighting, Color and Detail range from 0 to 150%. Highlight guard ranges from 0 t
 
 **Capture** shows the requested mode, current route, age of the latest frame and present, and last error. Choose **Retry capture** after a stall. **Lock in 3 seconds** gives you time to focus the game. **Whole display** uses the target's monitor. You can also right-click the tray icon for these actions. Try **Auto** first. **DXGI** is an explicit fallback and can produce feedback on some displays.
 
+### Window capture timing
+
+Open **Insert → Capture** and choose a window timing option under the capture route. HexEn remembers the selection across games. The capture status shows the minimum Windows reports when available. A 1 ms minimum lets Windows deliver frames sooner. The game still sets its own pace.
+
+| Window timing | When to use it |
+| --- | --- |
+| **System** | Leave update timing to Windows. Try this if a game stutters. |
+| **Async only** (default) | Request 1 ms for Async windows. A good starting point for high refresh on AC. |
+| **Always** | Request 1 ms for both Sync and Async windows. |
+| **Adaptive** (experimental) | Use 1 ms in Async. On battery, request 16 ms during sustained high refresh to reduce work. |
+| **Eco** (experimental) | Use Adaptive's high-refresh limit on either AC or battery. |
+
+Adaptive and Eco also avoid waiting for another neural pass when a frame repeats. They keep Sync on system timing. Both start fast, then check whether the game is delivering at least 90 updates per second for about 1.5 seconds. When limited, they go back to 1 ms if updates fall below 45 per second or the game pauses. Adaptive returns to 1 ms when plugged in. Battery savings have yet to be measured.
+
+Whole-display capture, monitor fallback and DXGI keep their usual timing. Older Windows versions can decline the interval request. For just one launch use `--wgc-interval system`, `auto`, `1`, `adaptive` or `eco`, respectively.
+
+```powershell
+.\HexEn.ps1 --title "NeonAbyss2" --async --wgc-interval adaptive
+```
+
+See the [window timing comparison](docs/PIPELINE_TUNING.md#window-capture-timing) for measurements and repeatable commands. Choose **System** to restore r7 window timing.
+
 ## Foveated NR (experimental)
 
-**Off by default in portable r7.** HexEn runs a smaller neural grid while keeping the selected grid's sampling density across a rectangle you choose. The edges get fewer samples and still receive enhancement. Your game keeps its full display resolution. The rectangle stays fixed on screen without eye tracking.
+**Off by default in portable r8.** HexEn runs a smaller neural grid while keeping the selected grid's sampling density across a rectangle you choose. The edges get fewer samples and still receive enhancement. Your game keeps its full display resolution. The rectangle stays fixed on screen without eye tracking.
 
 ### Try it in one lap
 
 1. Press **Insert**. From the pill click **+**, then **Expand** if Compact is active. Turn on **Effect** and **Sync**.
 2. Choose **Preset B · 1× · 448** on the preset panel. For a repeatable comparison, leave **Auto** off. Open **Fovea** and check **Foveated NR**.
 3. With the game visible, look for **1x 448 → 384x224** and **FOV** in the full panel. The first number is your selection. The second is the grid actually running on Hexagon.
-4. Check **Show outline** to place the cyan rectangle. Try **Preview input** briefly, then clear it to see the enhanced frame. Pan past grass, railings or text near the edges.
+4. Choose **Outline → P1** and **Preview → Pass 1**. Return to **Output** to see the enhanced frame. Pan past grass, railings or text near the edges.
 
 | Fovea control | Default | How to use it |
 | --- | --- | --- |
 | Foveated NR | Off | Toggle the smaller grid. Turning it off restores the selected preset and clears both inspection views. |
 | Center width / Center height | 60% each | Set each axis from 20% to 75%. The default protects 36% of the picture area. Larger rectangles squeeze the edges harder. |
 | X offset / Y offset | 0% each | Positive values move right or down. At 60% the range is ±18% of that screen dimension. The range narrows as the rectangle grows. |
-| Show outline | Off | Mark the protected area in the current view. |
-| Preview input | Off | Show the compressed RGB input scaled to fill the display. **INPUT** in the header means this view is active. |
+| Outline | Off | Mark the protected area for P1, P2 or both in the current view. |
+| Preview | Output | Inspect the RGB input of the selected pass at display size. |
 | Reset center and views | — | Restore 60% × 60% at the center and clear preview and outline. Leave the enable switch as it is. |
 | Pin App | — | Save enablement, size and position for the focused game. Preview and outline are temporary and stay out of **Ctrl+Alt+P** snapshots. |
 
@@ -209,7 +231,7 @@ For **1×**, Async and tiled 4K suspend foveation. Portable r6 also suspends it 
 
 ### Two-pass foveation
 
-**New in portable r7.** Press **Insert**, expand the panel, enable **Effect** and **Sync**, then open **Fovea** and enable **Foveated NR**. The arrows change the selected preset. Click its name to return to the ladder. Choose **B · 2× 512** on the full ladder and start with **2x First pass → Balanced**. Hover over a choice to preview its grids.
+Press **Insert**, expand the panel, enable **Effect** and **Sync**, then open **Fovea** and enable **Foveated NR**. The arrows change the selected preset. Click its name to return to the ladder. Choose **B · 2× 512** on the full ladder and start with **2x First pass → Balanced**. Hover over a choice to preview its grids.
 
 **1x only** is the default. It keeps all 2× presets uniform, including profiles saved in r6. The two rows below it are mutually exclusive. Choose one button. **2x First pass** keeps the second input uniform. **2x Both** compresses both inputs. The footer shows the actual grid widths and the density each pass targets in the center. The numbers describe sampling, not how much detail the model will recover.
 
@@ -225,20 +247,32 @@ For **1×**, Async and tiled 4K suspend foveation. Portable r6 also suspends it 
 
 On the standard ladder, **2× 384**, **384 → 512** and **384 → 640** support Step in both rows. **512 → 640** supports all six choices. Chains starting at 320 stay uniform. Shorter ladders may have fewer options. Dimmed buttons indicate unavailable choices. Changing to an incompatible preset temporarily restores uniform sampling.
 
-**Preview input** shows the first pass. **Reset center and views** keeps your chosen mode. **Pin App** saves it for the game. To see the effect of foveation alone at 384 → 512, compare Balanced at 2× 512 with the ordinary 384 → 512 preset and **1x only**. On Preset A, try the ordinary mixed preset first. [Replay measurements](docs/COMPOSITOR.md#two-pass-sampling).
+Use the [pass inspector](#pass-inspector) to compare the two inputs. **Reset center and views** keeps your chosen mode. **Pin App** saves it for the game. To see the effect of foveation alone at 384 → 512, compare Balanced at 2× 512 with the ordinary 384 → 512 preset and **1x only**. On Preset A, try the ordinary mixed preset first. [Replay measurements](docs/COMPOSITOR.md#two-pass-sampling).
 
 ### Async with Local Motion Compensation
 
-**New in portable r7.** To keep updating the display while the NPU works, try **Preset B · 2× 512** with **Auto** off.
+To keep updating the display while the NPU works, try **Preset B · 2× 512** with **Auto** off.
 
 1. Press **Insert** and expand the panel. Open **Fovea**, turn on **Effect** and clear **Sync**.
 2. Check **Foveated NR**, choose **Balanced** in the **2x First pass** row and check **Local motion compensation**. This is the same switch as in Tools.
-3. Look for **Async + motion** and **384>512** in the footer. The first pass protects 448 center density. The second pass and motion matching use the ordinary 512 grid. Turn **Preview input** off before judging motion.
+3. Look for **Async + motion** and **384>512** in the footer. The first pass protects 448 center density. The second pass and motion matching use the ordinary 512 grid. Choose **Preview → Output** before judging motion.
 4. Pan past a moving character against a textured background. Toggle Local motion to compare alignment. To compare sampling at similar cost, try ordinary **384 → 512** with **1x only**, keeping Local motion on.
 
 For fast motion, start with **Preset B**. In a 120 Hz synthetic pan test, A Balanced skipped the correction on about 29% of display ticks because the source had moved too far. B Balanced skipped none.
 
 **Step**, **Balanced** and **Dense** work in Async where the ladder supports them. Both-pass modes pause in Async and resume in Sync. Local motion is independent of foveation and pauses in Sync. **Pin App** saves the choices. [Equal-grid study](docs/COMPOSITOR.md#equal-grid-fidelity-study) · [Motion measurements](docs/ATTENTION_AND_TEMPORAL.md#async-first-pass-foveation)
+
+## Pass inspector
+
+In **Fovea**, use **Preview → Output / Pass 1 / Pass 2**. Output is the final picture. Pass 1 shows the packed RGB image entering the first pass. Pass 2 shows the RGB image after applying the first correction, just before the second neural pass. A uniform second input is still worth inspecting. In Async the two images travel with the same completed correction. Pause the scene to compare a particular moment.
+
+**Outline → P1** marks the protected region in cyan. **P2** marks it in amber when the second pass is also compressed. **Both** alternates colors on shared edges. The outlines follow the image currently on screen, so a packed input can show a larger rectangle than Output. Choose **Output** and **Off** before measuring performance. These views are temporary and stay out of snapshots.
+
+## Calibrated Auto
+
+Want Auto to use measurements from your machine? Use the [pipeline tuner](docs/PIPELINE_TUNING.md) to measure and install a local profile. It runs a synthetic moving scene through your own model. No changes are made to the model or the saved game profile.
+
+After restarting, match the tested settings and press **Ctrl+Alt+A** to enable Auto. **Tools → Auto: CAL** means the measured preset and sampling layout are active. **Auto: ON** means the ordinary governor is running. Turn Auto off to recover your manual sampling settings. If you change the sampling geometry while **Auto: CAL** is active, Auto switches off. An optional [faster fallback](docs/PIPELINE_TUNING.md#add-an-overload-fallback) can lower the second-pass resolution under load.
 
 ## Essential In-Game Hotkeys
 
@@ -255,7 +289,7 @@ For fast motion, start with **Preset B**. In a 120 Hz synthetic pan test, A Bala
 | **`Ctrl+Alt+P`** | Save lossless matched **`_raw` / `_enhanced` / `_split` PNG trio** (`results\snapshots\`) |
 | **`Ctrl+Alt+H`** | Toggle **Highlight / White HUD Text Protection** |
 | **`Ctrl+Alt+A`** | Toggle **Auto-Cadence Preset Governor** |
-| **`Ctrl+Alt+S`** | Switch between Sync and Async. Local motion needs Async. First-pass 2× foveation works in either mode in r7. |
+| **`Ctrl+Alt+S`** | Switch between Sync and Async. Local motion needs Async. First-pass 2× foveation works in either mode. |
 | **`Ctrl+Alt+F8`** | Toggle **ON ↔ Bypass** (`0` NPU calls & idle power relaxation when bypassed) |
 | **`Ctrl+Alt+F9` / `F10`** | Strength `-10%` / `+10%` *(saved in `overlay_prefs.json`)* |
 | **`Ctrl+Alt+F11`** | Cycle Boost (`1.00× / 1.35× / 1.75× / 0.75×`) |
@@ -265,8 +299,8 @@ For fast motion, start with **Preset B**. In a 120 Hz synthetic pan test, A Bala
 
 ## Quick Troubleshooting
 
-- **No Fovea tab** — Exit the old tray process with **Ctrl+Alt+F12**, run **HexEn-Tray.cmd** from the extracted r7 folder and expand the full panel. Portable r5 has no Fovea tab and r6 only supports 1×.
-- **Foveated NR is checked but inactive** — Check the Fovea footer and enable Effect. For 1× or both-pass modes enable Sync. Try 1× 448 on a full bundle. For 2×, select a mode in either row. If the picture looks squeezed, clear **Preview input**.
+- **No Fovea tab** — Exit the old tray process with **Ctrl+Alt+F12**, run **HexEn-Tray.cmd** from the extracted r8 folder and expand the full panel. Portable r5 has no Fovea tab and r6 only supports 1×.
+- **Foveated NR is checked but inactive** — Check the Fovea footer and enable Effect. For 1× or both-pass modes enable Sync. Try 1× 448 on a full bundle. For 2×, select a mode in either row. If the picture looks squeezed, select **Preview → Output**.
 
 - **HexEn appears only after Alt+Tab in Skyrim SE** — Enable both **Windowed Mode** and **Borderless** in the game launcher, then restart Skyrim. Check `bFull Screen=0` and `bBorderless=1` in the active profile. HexEn's `--force-borderless` only restyles a window. See the [DX11 capture and visibility checks](docs/GAME_COMPATIBILITY_DLSS45_AND_HOOK_PATTERNS.md#skyrim-se-shows-hexen-only-after-alttab).
 - **Hotkeys don't trigger while a game is focused**: If the game runs as Administrator, right-click `HexEn.cmd` → **Run as administrator** so Windows UIPI lets global hotkeys and overlays interact with the elevated window.

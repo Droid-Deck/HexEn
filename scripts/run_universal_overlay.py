@@ -182,6 +182,8 @@ SOURCES = [
     NATIVE_DIR / "universal_teacher_engine.hpp",
     NATIVE_DIR / "local_motion.hpp",
     NATIVE_DIR / "correction_cadence.hpp",
+    NATIVE_DIR / "pipeline_quality.hpp",
+    NATIVE_DIR / "pipeline_auto.hpp",
     NATIVE_DIR / "returnal_fast_pool.hpp",
     THIRD_PARTY_HEADERS / "json.hpp",
 ]
@@ -638,6 +640,10 @@ def main() -> int:
                     help="Disable loading/saving persistent UI preferences (overlay_prefs.json)")
     ap.add_argument("--strength", type=int, default=None, help="Initial effect strength 10..100 (default: saved pref or 100)")
     ap.add_argument("--boost", type=float, default=None, help="Effect boost 0.25..3.0 (default: saved pref or 1.0)")
+    ap.add_argument("--wgc-interval", choices=("auto","system","1","adaptive","eco"),
+                    help="Window WGC timing. auto requests 1 ms in Async, system uses Windows timing, 1 forces the request in both modes. Adaptive limits sustained high rates on battery, Eco also on AC.")
+    ap.add_argument("--early-refresh", action=argparse.BooleanOptionalAction, default=None,
+                    help="Experimental Async WGC refresh during slow capture gaps. May increase correction age.")
     ap.add_argument("--fresh-pair", action=argparse.BooleanOptionalAction, default=None,
                     help="Prefer newer inputs in uncapped two-pass Async with motion checks (default automatic after repeated cuts)")
     ap.add_argument("--local-motion", action=argparse.BooleanOptionalAction, default=None,
@@ -733,6 +739,10 @@ def main() -> int:
         cmd += ["--npu-deadline-hz", str(args.npu_deadline_hz)]
     elif args.no_npu_deadline:
         cmd.append("--no-npu-deadline")
+    if args.wgc_interval is not None:
+        cmd += ["--wgc-interval", args.wgc_interval]
+    if args.early_refresh is not None:
+        cmd.append("--early-refresh" if args.early_refresh else "--no-early-refresh")
     if args.fresh_pair is not None:
         cmd.append("--fresh-pair" if args.fresh_pair else "--no-fresh-pair")
     if args.local_motion is not None:
@@ -745,6 +755,10 @@ def main() -> int:
         out_json.parent.mkdir(parents=True, exist_ok=True)
         if args.sync:
             cmd.append("--sync")
+        if args.session_log is not None:
+            if args.session_log.resolve() == out_json:
+                ap.error("Use a different file for the self-test and session reports")
+            cmd += ["--session-log", str(args.session_log)]
         cmd += ["--passes", str(passes), "--self-test", str(out_json)]
         print(f"[self-test] Running live Hexagon V81 + DWM verification ({args.model.upper()}, passes={passes}, sync={args.sync}, threads={threads}) -> {out_json}", flush=True)
         return _run_overlay(cmd, cfg_dir, args.sdk_htp)

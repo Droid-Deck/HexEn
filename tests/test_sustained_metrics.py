@@ -149,8 +149,18 @@ class SessionTests(unittest.TestCase):
         self.assertIn("16.67 | - | - | 9.00", table)
         self.assertIn("8/40 fallback", table)
         data["overall"].update(capture_lead_p95_ms=1.5, source_to_present_p95_ms=12.5,
-                               source_age_samples=48, suppressed_edits=2)
+                               source_age_samples=48, overlay_presents_ok=62, suppressed_edits=2)
         self.assertIn("1.50 | 12.50 | 48 | 2", session_table(summary))
+        data["overall"]["source_age_samples"] = 47
+        sparse = session_table(summary)
+        self.assertIn("- | - | 47 | 2", sparse)
+        self.assertIn("Under 80%", sparse)
+        data["live_stages_ms"] = dict(samples=61,redraws=1,slow=2,drained_older=0,
+            interval_after=10000, source_offset=dict(p50=-5),future_timestamps=50,
+            input_age=dict(p95=43),publication_to_present=dict(p95=18))
+        for key in ("wait","acquire","copy","map","host","compose","upload","present","dispatch"):
+            data["live_stages_ms"][key] = dict(p95=1,slow_mean=2)
+        self.assertIn("1.00 | -5.00 | 50 | 43.00 | 18.00", session_table(summary))
         data["async_handoff"] = dict(late_checks=11, late_hits=9, late_wait_ms=5)
         self.assertIn("9 | 11 | 5.00", session_table(summary))
         data["async_handoff"].update(local_motion_applied=15, local_motion_frames=17,
@@ -163,6 +173,40 @@ class SessionTests(unittest.TestCase):
         self.assertIn("No power samples", table)
         data["renderer"] = dict(fps=42, between_presents_ms=dict(p95=26))
         self.assertIn("16.67 | 42.00 | 26.00 | 9.00", session_table(summary))
+        data["renderer"].update(displayed_fps=40, dropped=4)
+        data["elapsed_s"] = 2
+        stages = data["live_stages_ms"]
+        stages.update(pacing=dict(fast=40, limited=20, changes=1, failures=0, repeat_drains=12),
+                      rejections=dict(grid=0, mismatch=2, invalid=0, reused=1, longest_run=2, recovered=3))
+        table = session_table(summary)
+        self.assertIn("42.00 | 40.00 | 4 | 31.00", table)
+        self.assertIn("40 | 20 | 1 | 0 | 12 | 0 | 2 | 0 | 1 | 2 | 3", table)
+
+    def test_synthetic_window_order_and_reporting(self):
+        import json
+        from contextlib import nullcontext
+        from unittest.mock import patch
+        from scripts import benchmark_sustained_session as bench
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            data = dict(elapsed_s=10, resolution=[2880, 1800], config={}, opening_window={},
+                        final_window={}, overall=dict(game_frame_p95_ms=8, distinct_enhanced_presents=1,
+                        overlay_presents_ok=800, correction_age_p95_ms=46, fresh_corrections_per_s=49,
+                        qnn_ms_p95=19), counters=dict(npu_calls=490), correction_energy={"rails": {}, "window_power": {}})
+            argv = ["bench", "--qnn-session", "--synthetic-scroll", "--config", tmp, "--out-dir", tmp]
+            with patch("sys.argv", argv), patch.object(bench, "build_overlay"), \
+                    patch.object(bench, "is_on_input_desktop", return_value=True), \
+                    patch.object(bench.subprocess, "run"), patch.object(bench.time, "sleep"), \
+                    patch.object(bench, "scrolling_target", side_effect=lambda _: nullcontext((10, 11))), \
+                    patch.object(bench, "run_arm", return_value=data) as run:
+                self.assertEqual(bench.main(), 0)
+            self.assertEqual([c.kwargs["arm"] for c in run.call_args_list],
+                             ["pipeline_adaptive", "pipeline_eco", "pipeline_eco", "pipeline_adaptive"])
+            self.assertTrue(all(c.kwargs["game"] == (10,11) and c.kwargs["compare_interval"]
+                                for c in run.call_args_list))
+            summary = json.loads((dest/"sustained_pacing_summary.json").read_bytes())
+            self.assertEqual(len(summary["arms"]), 4)
+            self.assertIn("synthetic DX11 scroll", (dest/"summary.md").read_text(encoding="utf8"))
 
     def test_renderer_window_and_validation(self):
         session = dict(qpc_window=[100, 160], qpc_frequency=1000, elapsed_s=.06)
@@ -176,6 +220,9 @@ class SessionTests(unittest.TestCase):
             self.assertEqual((stats["presents"], stats["dropped"], stats["fps"]), (4, 1, 50))
             self.assertEqual(stats["between_presents_ms"]["p95"], 25)
             self.assertEqual(stats["displayed_samples"], 3)
+            self.assertAlmostEqual(stats["displayed_fps"], 2 / .062)
+            path.write_text("\n".join([header, *good]).replace("15,7,0", "15,,0"))
+            self.assertIsNone(renderer_stats(path, 5, session)["displayed_fps"])
             for invalid in ("6,1000,120,1,20,,1", "5,1001,120,1,20,,1", "5,1000,120,2,20,,1",
                             "5,1000,120,1,nan,,1", "5,1000,120,1,12,,1", "5,1000,100,1,0,,1"):
                 path.write_text("\n".join([header, *good[:2], invalid, *good[3:]]))
