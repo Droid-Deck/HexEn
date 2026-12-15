@@ -27,6 +27,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+from urllib.parse import unquote
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -49,9 +51,14 @@ ROOT_FILES: tuple[str, ...] = (
     "pyproject.toml",
 )
 
-FORBIDDEN_EXTS: frozenset[str] = frozenset({
-    ".dll", ".bin", ".gguf", ".npz", ".npy", ".onnx", ".raw", ".f16", ".f32", ".dmp", ".pdb", ".zip",
-})
+# Only these reviewed raster files may ship. Check the bytes as well as
+# the name so overwriting a logo with a capture cannot silently pass.
+PUBLIC_ART_SHA256 = {
+    "docs/images/hexen_logo.png": "f6436abd645bbbdf03999ba58a5ec2f36664d52d2fbc7e8e4a997c918e3dc823",
+    "docs/images/hexen_logo_wordmark.png": "5b897a41cd8375f76b7da79a734f3b4f9c80f81bce29407ccf696e2dc5568eef",
+    "docs/images/hexen_social_preview.png": "664621c9bbc6cacfc3da453997f2ba930e15a957a67f9d0d1ef745ff33df6643",
+    "native/hexen.ico": "446b6ee628496ebf986cb69583f12565c47b1bdb3c2d936a006934c9a422cf19",
+}
 
 ALLOWED_EXES: frozenset[str] = frozenset({
     "bin/universal_hexagon_overlay.exe",
@@ -60,21 +67,54 @@ ALLOWED_EXES: frozenset[str] = frozenset({
 
 TEXT_AUDIT_EXTS: frozenset[str] = frozenset({
     ".py", ".cpp", ".hpp", ".h", ".md", ".ps1", ".cmd", ".json", ".txt", ".toml",
+    ".html", ".svg", ".glsl", ".wgsl", ".comp", ".yml", ".yaml",
 })
 
 # Matches C:\Users\<user>, JSON-escaped C:\\Users\\<user>, C:/Users/<user> and lowercase drives.
 # Placeholders such as <your-user>, %USERNAME%, $env:USERNAME and Public/Default are allowed.
 PERSONAL_PATH_RE = re.compile(
-    r"(?i)\b[a-z]:(?:\\{1,2}|/)users(?:\\{1,2}|/)"
-    r"(?!(?:<[^>]*>|%[^%]*%|\$[\w:]+|\{[^}]*\}|public|default|all users|you|user|username|name|x|\.\.\.)(?:\\|/|$))"
-    r"[a-z0-9._-]+"
+    r"(?i)(?:[a-z]:[\\/]+users[\\/]+|(?<![\w./])/(?:Users|home)/)"
+    r"(?!(?:<[^>]*>|%[^%]*%|\$[\w:]+|\{[^}]*\}|public|default|all users|\.\.\.)(?:\\|/|$))"
+    r"[\w.-]+"
 )
 # Same check for strings baked into native binaries (ASCII and UTF-16LE, any drive or prefix).
 BINARY_PERSONAL_PATH_RE = re.compile(
     r"(?i)users[\\/]+(?!(?:public|default|all users)[\\/])[a-z0-9._-]{2,}[\\/]"
 )
 # Private research material that is gitignored and must never ship.
-PRIVATE_DOC_PARTS: frozenset[str] = frozenset({"source-snapshots", "locks", "__pycache__"})
+PRIVATE_DOC_PARTS = frozenset({
+    "source-snapshots", "locks", "__pycache__", "assets", "results", "dist", "exports", "tooling", "upstream",
+})
+
+
+def check_public_name(rel: str) -> None:
+    """Reject private output trees and unapproved file types before copying or reading."""
+    path = Path(rel)
+    if PRIVATE_DOC_PARTS.intersection(part.lower() for part in path.parts[:-1]) or (
+        rel.lower().startswith(("scripts/archive/", "native/archive/", "models/")) and rel != "models/README.md"
+    ):
+        raise RuntimeError(f"Private file in publication: {rel}")
+    if (rel not in PUBLIC_ART_SHA256 and rel not in {"LICENSE", "NOTICE", ".gitignore"}
+            and path.suffix.lower() not in TEXT_AUDIT_EXTS):
+        raise RuntimeError(f"Unexpected public file type: {rel}")
+
+
+def audit_public_source(rel: str, source: Path | bytes) -> None:
+    """Check a repository or portable source file, including HTML and SVG."""
+    check_public_name(rel)
+    data = source.read_bytes() if isinstance(source, Path) else source
+    if rel in PUBLIC_ART_SHA256:
+        if sha256(data).hexdigest() != PUBLIC_ART_SHA256[rel]:
+            raise RuntimeError(f"Unreviewed artwork: {rel}")
+        return
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(f"Binary data in public text: {rel}") from exc
+    if "\0" in text or re.search(r"(?i)data:[^,\s]{1,128};base64,", text):
+        raise RuntimeError(f"Embedded binary data in public text: {rel}")
+    if PERSONAL_PATH_RE.search(unquote(text)):
+        raise RuntimeError(f"Personal user-profile path in: {rel}")
 
 
 def _sha256_file(path: Path) -> str:
@@ -86,6 +126,8 @@ def _sha256_file(path: Path) -> str:
 
 
 def _copy_file(src: Path, dst: Path) -> None:
+    if src.is_symlink():
+        raise RuntimeError(f"Refusing linked release input: {src.name}")
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dst)
 
@@ -95,7 +137,7 @@ def audit_staged_package(out_dir: Path, *, expect_prebuilt_exes: bool) -> dict:
     required_files = [
         "HexEn.cmd",
         "HexEn-Tray.cmd",
-        "native/hexen.ico",
+        *PUBLIC_ART_SHA256,
         "HexEn.ps1",
         "Onboard-DLSS5.cmd",
         "Check-System.cmd",
@@ -103,47 +145,36 @@ def audit_staged_package(out_dir: Path, *, expect_prebuilt_exes: bool) -> dict:
         "AGENTS.md",
         "README.md",
         "models/README.md",
-        "docs/images/hexen_logo.png",
+        "docs/images/hexen_grand_prix.svg",
         "docs/SNAPDRAGON_X2_EE_SILICON_REVIEW.md",
     ]
     missing = [rel for rel in required_files if not (out_dir / rel).is_file()]
     if missing:
         raise RuntimeError(f"Portable package missing required files: {missing}")
 
-    forbidden_hits: list[str] = []
     found_exes: set[str] = set()
-    personal_hits: list[str] = []
     file_count = 0
     total_bytes = 0
 
     for p in out_dir.rglob("*"):
+        if p.is_symlink() or getattr(p, "is_junction", lambda: False)():
+            raise RuntimeError(f"Linked release entry: {p.name}")
         if not p.is_file():
             continue
         file_count += 1
         total_bytes += p.stat().st_size
         rel = p.relative_to(out_dir).as_posix()
-        suf = p.suffix.lower()
-        if suf in FORBIDDEN_EXTS:
-            forbidden_hits.append(rel)
-        elif suf == ".exe":
+        if rel in ALLOWED_EXES:
             found_exes.add(rel)
-            if rel not in ALLOWED_EXES:
-                forbidden_hits.append(rel)
             blob = p.read_bytes()
             decoded = (blob.decode("latin-1"),
                        blob.decode("utf-16-le", errors="ignore"),
                        blob[1:].decode("utf-16-le", errors="ignore"))
             if any(BINARY_PERSONAL_PATH_RE.search(t) for t in decoded):
-                personal_hits.append(rel)
-        if suf in TEXT_AUDIT_EXTS:
-            txt = p.read_text(encoding="utf-8", errors="ignore")
-            if PERSONAL_PATH_RE.search(txt):
-                personal_hits.append(rel)
+                raise RuntimeError(f"Personal user-profile path in: {rel}")
+        else:
+            audit_public_source(rel, p)
 
-    if forbidden_hits:
-        raise RuntimeError(f"Forbidden binary/weight artifacts found in staged package: {forbidden_hits[:10]}")
-    if personal_hits:
-        raise RuntimeError(f"Personal user-profile paths found in staged package: {personal_hits[:10]}")
     if expect_prebuilt_exes:
         missing_exes = sorted(ALLOWED_EXES - found_exes)
         if missing_exes:
@@ -182,6 +213,10 @@ def smoke_test_staged_package(out_dir: Path, *, expect_prebuilt_exes: bool) -> d
     checks = [
         ("check_dependencies", _smoke_command("-m", "scripts.check_dependencies", "--json")),
         ("run_universal_overlay", _smoke_command("-m", "scripts.run_universal_overlay", "--help")),
+        ("qnn_session", _smoke_command("-m", "scripts.benchmark_sustained_session", "--qnn-session", "--help")),
+        ("finish_qnn", _smoke_command("-m", "scripts.finish_qnn_ladders", "--help")),
+        ("motion", _smoke_command("-m", "scripts.verify_qnn_motion", "--help")),
+        ("local_motion", _smoke_command("-m", "scripts.verify_local_motion", "--help")),
         ("onboard_dlss5", _smoke_command("-m", "scripts.onboard_dlss5", "--help")),
         ("convert_dlss5_weights", _smoke_command("-m", "scripts.convert_dlss5_weights", "--help")),
         ("nrprobe", _smoke_command("-m", "nrprobe.cli", "--help")),
@@ -230,6 +265,17 @@ def smoke_test_staged_package(out_dir: Path, *, expect_prebuilt_exes: bool) -> d
                 f"STDOUT: {res.stdout}\nSTDERR: {res.stderr}"
             )
         summary["prebuilt_bin_resolution"] = "ok"
+        # Exercise the native tray entry point from an unrelated directory with
+        # no external model or runtime path. A clean archive has no weights.
+        with tempfile.TemporaryDirectory() as other:
+            tray_env = {k: v for k, v in env.items() if k.upper() != "ADSP_LIBRARY_PATH"}
+            probe = subprocess.run(
+                [str(out_dir.resolve() / "bin/universal_hexagon_overlay.exe"), "--check-tray"],
+                cwd=other, env=tray_env, capture_output=True, timeout=30,
+            )
+            if probe.returncode != 1 or b"Import weights from the tray" not in probe.stderr:
+                raise RuntimeError("Clean native tray preflight did not request local weights")
+            summary["tray_first_run"] = "ok"
 
     return summary
 
@@ -309,8 +355,9 @@ def stage_portable_dist(
         if not p.is_file():
             continue
         rel_parts = p.relative_to(docs_root).parts
-        if PRIVATE_DOC_PARTS.intersection(rel_parts):
+        if PRIVATE_DOC_PARTS.intersection(part.lower() for part in rel_parts):
             continue
+        check_public_name(p.relative_to(ROOT).as_posix())
         _copy_file(p, out_dir / "docs" / p.relative_to(docs_root))
 
     # 7. Third-party open-source license texts

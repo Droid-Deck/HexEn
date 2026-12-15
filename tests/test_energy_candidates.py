@@ -109,6 +109,12 @@ class TestEnergyCandidates(unittest.TestCase):
                 self.assertNotIn("--no-npu-deadline", cmd)
                 self.assertNotIn("--temporal-reprojection", cmd)
                 self.assertIn("--temporal-reprojection", launch(flag, "--temporal-reprojection"))
+                for motion in ("--local-motion", "--no-local-motion"):
+                    self.assertNotIn(motion, cmd)
+                    selected = launch(flag, motion)
+                    self.assertIn(motion, selected)
+                    self.assertIn(flag, selected)
+                    self.assertNotIn("--temporal-reprojection", selected)
             self.assertIn("--no-npu-deadline", launch("--no-npu-deadline"))
             cmd = launch("--npu-deadline-hz", "90")
             self.assertIn("--sync", cmd)

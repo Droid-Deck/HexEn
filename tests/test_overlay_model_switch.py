@@ -13,6 +13,83 @@ from scripts import run_universal_overlay as overlay
 
 @unittest.skipUnless(os.environ.get("HEXEN_TEST_SWITCH_BUNDLE"), "requires a local Hexagon test bundle")
 class ModelSwitchTests(unittest.TestCase):
+    def test_native_tray_without_preconfigured_dsp_path(self):
+        sdk, _ = resolve_runtime_sdk()
+        env = sdk_htp_environment(sdk)
+        env.pop("ADSP_LIBRARY_PATH", None)
+        exe = overlay.build_overlay()
+        with tempfile.TemporaryDirectory() as other:
+            result = subprocess.run([exe, "--check-tray"], cwd=other, env=env,
+                                    capture_output=True, check=True, timeout=90)
+        info = json.loads(result.stdout)
+        self.assertTrue(info["ready"])
+        self.assertGreater(info["presets"], 0)
+
+    def test_async_history_uses_only_completed_edits_and_rejects_cuts(self):
+        source = Path(os.environ["HEXEN_TEST_SWITCH_BUNDLE"]).resolve()
+        sdk, _ = resolve_runtime_sdk()
+        exe = overlay.build_overlay()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for i, value in enumerate((20,220)):
+                (root/f"{i}.bgra").write_bytes(bytes([value, 90, value, 255]) * (2880*1800))
+            frames = [dict(in_bgra=str(root/f"{i//2}.bgra"), out_bgra=str(root/f"out{i}.bgra"))
+                      for i in range(4)]
+            spec, report = root/"jobs.json", root/"report.json"
+            job = dict(name="cut", preset="1x_320", frames=frames, temporal=.3,
+                       temporal_reprojection=True, reset_temporal_per_frame=False,
+                       source_fps=60, async_cadence_fps=30, npu_latency_ms=14)
+            local = dict(job, name="local_only", temporal_reprojection=False, local_motion=True,
+                         frames=[dict(f, out_bgra=str(root/f"local{i}.bgra")) for i,f in enumerate(frames)])
+            spec.write_text(json.dumps(dict(jobs=[job, local], report_json=str(report))))
+            subprocess.run([exe, "--config", source, "--render-batch", spec],
+                           env=sdk_htp_environment(sdk), timeout=120, check=True, capture_output=True)
+            baseline, motion = json.loads(report.read_bytes())["jobs"]
+            self.assertTrue(motion["local_motion"])
+            self.assertFalse(motion["temporal_reprojection"])
+            self.assertFalse(baseline["local_motion"])
+            rows = baseline["frames"]
+            self.assertEqual([r["edit_src_idx"] for r in rows], [-1,0,0,2])
+            self.assertEqual([r["age_frames"] for r in rows], [None,1,None,1])
+            self.assertEqual([r["suppressed_edit"] for r in rows], [False,False,True,False])
+            self.assertEqual(sum(r["npu_calls"] for r in rows), 2)
+            for i in (0,2):
+                self.assertTrue((root/f"out{i}.bgra").read_bytes() == (root/f"{i//2}.bgra").read_bytes())
+            for expected, actual in zip(rows, motion["frames"], strict=True):
+                self.assertEqual(actual["local_blocks"], 0)
+                for key in ("edit_src_idx", "suppressed_edit", "age_frames", "npu_calls", "out_fnv64"):
+                    self.assertEqual(expected[key], actual[key], key)
+
+    def test_repeated_corrections_allow_idle_and_restore(self):
+        source = Path(os.environ["HEXEN_TEST_SWITCH_BUNDLE"]).resolve()
+        manifest = json.loads((source / "unified_manifest.json").read_bytes())
+        if "2x_320" not in {p["id"] for p in manifest["presets"]}:
+            self.skipTest("requires a two-pass 320 model")
+        sdk, _ = resolve_runtime_sdk()
+        exe = overlay.build_overlay()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # A, A, B followed by exact alternation. Only a third novel scene
+            # can require a new graph after the NPU enters idle.
+            for i in (1, 2, 3):
+                (root/f"{i}.bgra").write_bytes(bytes([40*i, 64, 80, 255]) * (2880*1800))
+            paths = [str(root/f"{i}.bgra") for i in [1, 1, 2] + [1, 2]*6 + [3]]
+            listing = root/"idle.txt"
+            listing.write_text("\n".join(paths), encoding="utf-8")
+            for mode in ("--sync", "--async"):
+                report = root/f"{mode}.json"
+                subprocess.run([exe, "--config", source, "--threads", "8", "--preset", "2x_320",
+                                mode, "--bench-sustained-replay", listing, "--session-seconds", "2",
+                                "--session-log", report, "--no-synth-pan", "--replay-hz", "15"],
+                               cwd=overlay.ROOT, env=sdk_htp_environment(sdk), timeout=90, check=True)
+                result = json.loads(report.read_bytes())
+                power = result["power_audit"]
+                self.assertGreater(result["counters"]["returned_corrections"], 4)
+                self.assertGreaterEqual(power["relax_transitions"], 1)
+                self.assertGreaterEqual(power["restore_transitions"], 1)
+                for key in ("last_relax_rpc_rc", "last_relax_dcvs_rc", "last_restore_rpc_rc", "last_restore_dcvs_rc"):
+                    self.assertEqual(power[key], 0, key)
+
     def test_exact_partial_reuse(self):
         source = Path(os.environ["HEXEN_TEST_SWITCH_BUNDLE"]).resolve()
         manifest = json.loads((source / "unified_manifest.json").read_bytes())
@@ -62,7 +139,7 @@ class ModelSwitchTests(unittest.TestCase):
             result = json.loads(report.read_bytes())
             self.assertTrue(result["all_checks_passed"])
             self.assertEqual(result["sync"]["returned_corrections"], 3)
-            self.assertEqual(result["async"]["returned_corrections"], 0)
+            self.assertEqual(result["async"]["returned_corrections"], 3)
             for mode in ("sync", "async"):
                 row = result[mode]
                 self.assertTrue(row["byte_identical"])

@@ -7,56 +7,121 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/Wildbiftek/HexEn/releases">Portable releases</a> &nbsp; · &nbsp;
   <a href="QUICKSTART.md">Quickstart</a> &nbsp; · &nbsp;
   <a href="docs/BYO_DLSS5_GUIDE.md">Weight import</a> &nbsp; · &nbsp;
   <a href="docs/HEXAGON_V81_X2EE_DLSS5_SOTA.md">Benchmarks</a> &nbsp; · &nbsp;
   <a href="BUILD_AND_PUBLISHING.md">Build from source</a>
 </p>
 
-# HexEn
+# HexEn · Player 3 has entered the race
 
-**Your GPU is busy. Your NPU has been suspiciously quiet.**
+**HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X with green rings by the Windows clock. That's your ignition switch.
 
-HexEn runs a neural lighting and detail pass on the game you're already playing. Hexagon processes the image, Oryon blends the result back into the frame, and Adreno keeps rendering the game. A click-through Windows overlay puts the two together.
+Flip through the benchmark pages. CPU gets a lap time. GPU gets a lap time. Anybody remember to open the third garage?
 
-Try a room with a bright window, a dark corner and a face in half-shadow. Open the loupe and toggle the effect. Then try it in motion. That's usually when the arguments about presets begin.
+On the Snapdragon X2 Elite Extreme, there's a Hexagon NPU rated at [**80 TOPS** of INT8 compute](https://www.qualcomm.com/content/dam/qcomm-martech/dm-assets/documents/Snapdragon-X2-Elite-Product-Brief.pdf#page=3) sitting right there. A game can have Adreno flat out while all that neural horsepower sits in the pits, listening to the race on the radio.
+
+**Now fire up all three.** In **Async**, Adreno can draw the next frame while Hexagon runs the neural pass on a captured frame and Oryon's CPU cores blend the latest finished result into a click-through overlay. Behold the glory of one SoC firing on all pistons! The game gets the GPU shaders. The neural network never has to queue up for them.
+
+<p align="center">
+  <a href="docs/images/hexen_grand_prix.svg"><img src="docs/images/hexen_grand_prix.svg" alt="HexEn Grand Prix demo disk 01. An ASCII racer heads into a neon sunset. One player, three engines. Press Insert." width="840" /></a>
+</p>
+
+One small detail. Tuning a laptop for peak TOPS alone is like building an **F1 car without brakes**. Spectacular down the straight. Terrible at the first hairpin. So we gave Hexagon a [brake pedal](#pit-stop--who-ordered-the-brakes).
 
 > [!IMPORTANT]
-> **Bring your own weights.** HexEn ships without NVIDIA model files. Start **HexEn-Tray.cmd**, then right-click the **red crystalline X** by the clock and choose **Import weights...**. Select your own `nvngx_dlssnr.dll` or a ZIP containing it. HexEn reads the file locally as data and builds models for your PC.
+> **Bring your own weights.** HexEn ships without NVIDIA model files. Select your own `nvngx_dlssnr.dll` or a ZIP containing it during setup. HexEn reads the file locally as data and builds models for your PC.
 
-## First game in three steps
+## Stage 1 · Start your engines
 
 1. **Check the machine.** Extract the portable folder and run **Check-System.cmd**. You'll need Windows 11 ARM64, a supported Snapdragon X2 system, Python 3.11+ and the Qualcomm QAIRT SDK. We tested with QAIRT 2.53. The portable build includes the native binaries. [Source builds](BUILD_AND_PUBLISHING.md) also need LLVM-MinGW.
-2. **Open the tray and import.** On a fresh setup, choose **Yes** when HexEn offers to import. If both presets are available, press **Enter** for **Preset B**. Leave the setup window open while the NPU models compile. This is the long part. Coffee is a reasonable dependency.
+2. **Run HexEn-Tray.cmd.** Choose **Yes** when HexEn offers to import. If both presets are available, press **Enter** for **Preset B**. Leave the setup window open while the NPU models compile. This is the long part. Coffee is a reasonable dependency.
 3. **Start paused, then compare.** Put your game in borderless windowed mode. Click the X or press **Insert** for controls. Start at **B · 1× · 384** and press **Ctrl+Alt+F8** to toggle enhancement. Try Split or Loupe before turning up the strength.
 
 If you dismissed setup, look under the **^** beside the clock. **Import weights...** is always in the X's right-click menu. If you've added a second preset to a running overlay, exit and reopen the tray to refresh the model list.
+
+## Stage 2 · Know your controls
+
+**Your first mission** is to find a torchlit doorway. Open **Split**, stand half in shadow and toggle **Ctrl+Alt+F8**. Watch the light on the stone. Now whip the camera around. Congratulations, you've found the hard part.
 
 | I want to… | Use |
 | --- | --- |
 | Open or hide the panel | **Insert** |
 | Pause or resume enhancement | **Ctrl+Alt+F8** |
-| Switch to compact controls | **Ctrl+Alt+N** |
+| Keep the most-used controls on screen | **Compact** in the panel header or `--compact-panel` |
+| Collapse to the status pill and return | **Ctrl+Alt+N** |
+| Tune the neural edit or compare settings | **Image** → **Store A** and **Swap A/B** |
+| Recover a missing picture | **Capture** or the tray menu → **Retry capture** |
 | Stop HexEn entirely | **Ctrl+Alt+F12** |
+| Test tray model loading without capture | `.\HexEn.ps1 --check-tray` |
 | Check why startup failed | `.\Check-System.cmd --live` |
 
-## Pick your frame budget
+**Image** adjusts lighting, color, fine detail and highlight protection independently. [Try the controls](QUICKSTART.md#tuning-the-picture) with Split on. For a panel that only appears after Alt+Tab, see the [Skyrim and DX11 checks](docs/GAME_COMPATIBILITY_DLSS45_AND_HOOK_PATTERNS.md#skyrim-se-shows-hexen-only-after-alttab).
 
-**B** is the first choice for fast games. **A** spends more time on a deeper model. The numbers below are measured median **NPU inference times** for one pass on a Snapdragon X2 Elite Extreme. The grid controls how much of the image the model processes. Your game stays at its own display resolution.
+**Fast pans and hard cuts.** Try [Async alignment](docs/ATTENTION_AND_TEMPORAL.md#async-scene-changes-and-correction-age). When the scene changes, HexEn can show the unmodified frame while the new correction catches up.
+
+**Moving characters and foreground objects.** Press **Insert**, expand the panel with **+** if needed, clear **Sync** and check **Tools → [Local motion compensation](docs/ATTENTION_AND_TEMPORAL.md#local-motion-for-async)**. It starts off and remembers your selection.
+
+**Two-pass bonus.** In uncapped Async with local motion or reprojection enabled, HexEn can wait briefly for a newer frame after repeated scene changes. In a [60 Hz B512 replay with frequent cuts](docs/ATTENTION_AND_TEMPORAL.md#two-pass-correction-age), that brought the age of the displayed correction at the 95th percentile down from **68.10 to 51.61 ms**. On a steady pan the automatic setting left timing almost unchanged.
+
+## Stage 3 · Beat the clock
+
+**Start with B384. Try B512 in Sync for a sharper pass.** At 60 Hz you've got 16.67 ms per frame. B384 leaves about 8 ms for capture, blending and presentation. B512 leaves just under 3 ms. Preset A spends more time on a deeper model. The grid sets the neural input size. Your game keeps its display resolution.
+
+**Time trials** on Snapdragon X2 Elite Extreme. These are median single-pass NPU times from the [latest B run](docs/NPU_STRIP_TUNING.md#centered-b512-production-validation) and the [separate A run](docs/NPU_STRIP_TUNING.md#complete-ladder-results-on-x2-elite-extreme). Game rendering and Windows presentation take additional time.
 
 | Neural grid | Preset B | Preset A |
 | --- | ---: | ---: |
-| 320 × 192 | 6.29 ms | 20.48 ms |
-| 384 × 224 | 8.69 ms | 28.34 ms |
-| 448 × 256 | 10.41 ms | 34.58 ms |
-| 512 × 288 | 14.53 ms | 52.40 ms |
-| 640 × 360 | 21.44 ms | 122.80 ms |
+| 320 × 192 | 6.26 ms | 20.80 ms |
+| 384 × 224 | **8.65 ms** | 29.04 ms |
+| 448 × 256 | 10.45 ms | 37.13 ms |
+| 512 × 288 | **13.87 ms** | 47.23 ms |
+| 640 × 360 | 21.41 ms | 122.42 ms |
 
-At 60 Hz, a frame lasts 16.67 ms. B384 leaves about 8 ms for the rest of the work. B512 leaves about 2 ms. Capture, composition and presentation cost time too. For the test setup, p95s and run counts, see the [stock QNN measurements](docs/GGUF_FULL.md). The [performance guide](docs/HEXAGON_V81_X2EE_DLSS5_SOTA.md) covers other builds and two-pass combinations.
+**Photo finish.** We mixed two-row and five-row strips in the B512 decoder. The centered layout beat the previous layout in all six rounds, **14.033 → 13.874 ms** at 1×. All 240 rendered frames matched byte for byte. Fresh stock Preset B unified imports get it automatically. Already built yours? See [how to validate, upgrade or roll back](docs/NPU_STRIP_TUNING.md#validate-a-complete-stock-ladder).
 
-## Field notes from the agents
+## Pit stop · Who ordered the brakes?
 
-Some editorial license here. The measurements are real.
+The battery did. HexEn's energy-aware optimizations give the chip three chances to ease off.
+
+1. **Skip a lap.** A menu icon blinks off. Oryon recognizes the earlier scene, checks the neural inputs byte for byte and blends the cached result into the current frame. In an [eight-second B384 replay with controlled repeats](docs/PRESET_B_NPU_KERNELS.md#returning-to-a-repeated-scene), 360 NPU calls delivered **480 updates**. With every frame different, we saved zero calls.
+2. **Lift off the throttle.** The [Sync deadline guard](docs/NPU_DEADLINES.md#in-game-controls) starts at full power. With time to spare it can request duty cycling. If timing slips it goes back to BURST. Set **NPU deadline** to your game's actual frame rate.
+3. **Let it idle.** After [500 ms without fresh inference](docs/NPU_DEADLINES.md#idle-during-repeated-frames), HexEn can relax the NPU power request and stop polling. It checks the cache before waking Hexagon again.
+
+**Read the fuel gauge.** We track [energy per fresh correction](docs/NPU_DEADLINES.md#measuring-energy-in-a-game) when reliable counters are available. In the centered B512 single-pass replay, NPU energy per correction fell 0.92% while whole-SoC energy per correction rose 4.15%. That's a speed win. Battery life still needs a road test.
+
+## Bonus stage · Pit crew field notes
+
+<details>
+<summary><strong>Hidden track</strong> · Dial the pit crew BBS at 2400 baud</summary>
+
+```text
+CONNECT 2400                    H E X E N  /  NODE 81
+
+    .    *           .                 +         .
+       __  __ _______  __ ______ _   __      *
+      / / / // ____/ |/ // ____// | / /   .
+  .  / /_/ // __/  |   // __/  /  |/ /        +
+    / __  // /___ /   |/ /___ / /|  /    *
+   /_/ /_//_____//_/|_/_____//_/ |_/           .
+             .        ______         .    /\
+     /\    /\      .-========-.    /\    /  \   /\
+ ___/  \__/  \____/============\__/  \__/    \_/  \__
+___________/_____/      ||      \_____\______________
+________/______/  |===========|   \______\___________
+     /       /    | H E X E N |     \       \
+ ___/______/     .--.__/###\__.--.    \______\_______
+  /      /       |//|==[ * ]==|\\|      \       \
+ /     /         '--'  /|||\  '--'        \       \
+
+  SYSOP>  who put a race track in the vertical blank?
+    V81>  you left me alone for sixteen milliseconds.
+
+NO CARRIER
+```
+
+</details>
 
 **Antigravity · Hexagon and the compiler**
 
@@ -66,13 +131,9 @@ Hexagon gets an A+. The compiler gets a B and a request for office hours. On thi
 
 We brought the fancy vector instructions to the race. Plain old 128-bit NEON went home with the trophy. On a 2880 × 1800 desktop, eight threads handled [Surface Match in 0.67 ms](docs/COMPOSITOR.md) in the paired test. That's a lot of pixels before breakfast.
 
-**Codex · The case of the blinking icon**
-
-My favorite trick on the X2 Elite Extreme is giving Hexagon a break when a menu icon blinks. When the icon disappears, Oryon checks that the input grids match the earlier scene byte for byte. Then it reuses the raw correction and blends it with the current frame. In an [eight-second replay with controlled repeats](docs/PRESET_B_NPU_KERNELS.md#returning-to-a-repeated-scene), we got 480 updates from 360 NPU calls. With every frame different, we saved exactly zero. Fair enough, Hexagon. Back to work.
-
 **Codex · The GGML experiment**
 
-We asked the profiler where the time went. Attention wanted half of it. On the signed Hexagon backend at 512 × 288, FlashAttention alone took 209 ms on A and 126 ms on B. [The experiment](docs/GGUF_FULL.md) is useful for learning how the kernels behave. QNN still gets the game-night job.
+We asked the profiler where the time went. Attention wanted half of it. Even if it worked for free, the rest of the B512 operations still added up to 142 ms on the signed Hexagon backend. [GGML](docs/GGUF_FULL.md#should-ggml-replace-qnn) gets the lab coat. QNN gets the game-night job.
 
 ## Under the hood
 

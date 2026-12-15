@@ -45,11 +45,14 @@ Usage examples:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
+import tempfile
 import sys
 import time
 
@@ -326,6 +329,47 @@ def pad_ranges_margin(ranges: dict[str, list[float]], margin_frac: float) -> dic
     return out
 
 
+@contextmanager
+def conversion_target(destination: Path, preset: str, *, export_only=False):
+    """Publish a whole conversion only after export, compilation and optional bench succeed."""
+    dest = destination.absolute()
+    if (not dest.name or dest.is_symlink() or
+            (dest.exists() and getattr(dest.lstat(), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+        raise ValueError("Choose a real model folder.")
+    dest.parent.mkdir(exist_ok=True, parents=True)
+    existing = dest.exists()
+    if existing and any(dest.iterdir()):
+        if export_only and (dest / "context/context.bin").exists():
+            raise FileExistsError("Choose a separate --output for --export-only to keep the compiled model active")
+        manifest = dest / "unified_manifest.json"
+        if (not manifest.is_file() or manifest.is_symlink()
+                or json.loads(manifest.read_bytes()).get("preset") != preset
+                or not (dest / "session.json").is_file()):
+            raise FileExistsError(f"Unrecognized output folder. Choose another --output for {dest}")
+    stamp = dest.stat() if existing else None
+    with tempfile.TemporaryDirectory(prefix=".hexen-stage-", dir=dest.parent) as root:
+        staged = Path(root) / "bundle"
+        yield staged
+        if not (staged / "unified_manifest.json").is_file() or not (staged / "session.json").is_file():
+            raise RuntimeError("Incomplete export")
+        if existing:
+            now = dest.stat()
+            if not os.path.samestat(stamp, now) or stamp.st_mtime_ns != now.st_mtime_ns:
+                raise RuntimeError("Output changed during conversion")
+            backup = Path(tempfile.mkdtemp(prefix=".hexen-previous-", dir=dest.parent)) / dest.name
+            dest.rename(backup)
+            try:
+                staged.rename(dest)
+            except BaseException:
+                backup.rename(dest)
+                raise
+            print(f"[convert] Previous folder preserved at {backup}", flush=True)
+        else:
+            if os.path.lexists(dest):
+                raise FileExistsError(f"Another conversion created {dest}")
+            staged.rename(dest)
+
+
 def export_unified_bundle(
     weights_source: Path,
     out_dir: Path,
@@ -346,8 +390,11 @@ def export_unified_bundle(
     profile_name: str = "unified",
     pb_short_320: bool = True,
     attention: str = "stock",
+    tuned_strips: bool = True,
 ) -> dict:
     """Export all requested resolution graphs + unified_manifest.json + session.json (preset-a or preset-b)."""
+    if out_dir.exists() and any(out_dir.iterdir()):
+        raise FileExistsError("Export needs an empty staging folder")
     t_start = time.perf_counter()
     print(f"[convert] Loading & validating DLSS 5 weights (preset={preset}) from: {weights_source}", flush=True)
     # Peek/load & validate strictly before writing anything
@@ -384,6 +431,8 @@ def export_unified_bundle(
     # Collect calibration frames
     if calib_mode == "local":
         from scripts import export_teacher_presetb_hexagon as exp640
+        if os.environ.get("HEXEN_ENABLE_RESEARCH_ARCHIVE") != "1" or not (ROOT / "scripts/archive").is_dir():
+            raise ValueError("--calib local needs private research data. Use --calib-dir with your own images.")
         cal_frames = exp640.collect_calibration_frames()
         cal_frames = list(cal_frames) + load_calibration_frames(None, include_synthetic=True, synth_count=synth_n)[:6]
     else:
@@ -394,11 +443,6 @@ def export_unified_bundle(
         flush=True,
     )
 
-    if out_dir.exists():
-        for sub in ("graphs", "context"):
-            sp = out_dir / sub
-            if sp.exists():
-                shutil.rmtree(sp)
     out_dir.mkdir(parents=True, exist_ok=True)
     graphs_root = out_dir / "graphs"
     graphs_root.mkdir(parents=True, exist_ok=True)
@@ -536,6 +580,12 @@ def export_unified_bundle(
         out_enc = b.tensors[out_id]["enc"]
         b.save()
         node_count = len(b.nodes)
+        schedule = None
+        key = resolved_preset[-1] + rk
+        if (tuned_strips and profile_name == "unified" and not include_4k_tiled
+                and attention == "stock" and wbits_vit == 4 and eff_wbits_512 == 8
+                and (key == "a512" or key in attention_modes.STOCK_SCHEDULES)):
+            node_count, schedule = attention_modes.tune_stock_graph(gdir, key)
         if attention != "stock":
             node_count = attention_modes.apply_graph(gdir, resolved_preset, attention, graph_opt_level)
 
@@ -565,6 +615,7 @@ def export_unified_bundle(
             "out_zp": int(out_enc["zp"]),
             "weights_file": wbin_rel,
             "graph_dir": str(Path("graphs") / gname),
+            **({"schedule": schedule} if schedule else {}),
             **({"full_res_strip_rows": 2} if short_320 else {}),
             "nodes": node_count,
             "params_m": round(b.param_count / 1e6, 2),
@@ -639,6 +690,8 @@ def main() -> None:
     )
     ap.add_argument("--attention", choices=attention_modes.MODES, default="stock",
                     help="Global attention arithmetic. Non-stock builds get a separate directory by default.")
+    ap.add_argument("--tuned-strips", action=argparse.BooleanOptionalAction, default=True,
+                    help="Use tested schedules for unified stock W4 ViT / W8 C512 grids.")
     ap.add_argument(
         "--weights", "-w", type=Path, required=True,
         help="Path to your NVIDIA nvngx_dlssnr.dll, a .zip containing it, or an extracted preset-a / preset-b weights directory.",
@@ -756,31 +809,30 @@ def main() -> None:
         if args.pb_short_320 and resolved_p == "preset-b" and (wbits_vit != 4 or "320" not in cur_res):
             ap.error("--pb-short-320 requires W4 ViT and a resolution list containing 320.")
 
-        export_unified_bundle(
-            args.weights, out_dir, cur_res, sdk_lib_dir,
-            preset=cur_preset,
-            wbits_vit=wbits_vit, wbits_512=args.wbits_512,
-            alpha_w8=0.65, alpha_vit=alpha_vit,
-            calib_mode=args.calib, calib_dir=args.calib_dir,
-            range_margin=args.range_margin, extract_stages=args.extract_stages,
-            include_4k_tiled=include_4k_tiled, profile_name=args.profile,
-            pb_short_320=args.pb_short_320 is not False,
-            attention=args.attention,
-        )
+        with conversion_target(out_dir, resolved_p, export_only=args.export_only) as staged:
+            export_unified_bundle(
+                args.weights, staged, cur_res, sdk_lib_dir,
+                preset=cur_preset,
+                wbits_vit=wbits_vit, wbits_512=args.wbits_512,
+                alpha_w8=0.65, alpha_vit=alpha_vit,
+                calib_mode=args.calib, calib_dir=args.calib_dir,
+                range_margin=args.range_margin, extract_stages=args.extract_stages,
+                include_4k_tiled=include_4k_tiled, profile_name=args.profile,
+                pb_short_320=args.pb_short_320 is not False,
+                attention=args.attention, tuned_strips=args.tuned_strips,
+            )
 
-        if args.export_only:
-            print(f"[convert] --export-only requested; skipping QNN HTP compilation for {out_dir}.", flush=True)
-            built_outputs.append(out_dir)
-            continue
-
-        exe = ensure_unified_compiler(sdk_lib_dir)
-        print(f"[compile] Compiling unified multi-graph Hexagon V81 context.bin ({len(cur_res)} graphs)...", flush=True)
-        env = {**os.environ, "QAIRT_SDK_ROOT": str(sdk_lib_dir.resolve())}
-        subprocess.run([str(exe), str(out_dir), "--compile-multi"], check=True, cwd=str(ROOT), env=env)
-
-        if not args.skip_bench:
-            print(f"[bench] Benchmarking all {len(cur_res)} graphs + 2x chains on live Hexagon V81...", flush=True)
-            subprocess.run([str(exe), str(out_dir), "--bench-multi", str(args.bench_runs)], check=True, cwd=str(ROOT), env=env)
+            if not args.export_only:
+                exe = ensure_unified_compiler(sdk_lib_dir)
+                print(f"[compile] Compiling {len(cur_res)} graphs...", flush=True)
+                env = {**os.environ, "QAIRT_SDK_ROOT": str(sdk_lib_dir.resolve())}
+                subprocess.run([str(exe), str(staged), "--compile-multi"], check=True, cwd=str(ROOT), env=env)
+                if not (staged / "context/context.bin").stat().st_size:
+                    raise RuntimeError("Compiler returned an empty context")
+                if not args.skip_bench:
+                    print("[bench] Benchmarking 1x graphs and 2x chains...", flush=True)
+                    subprocess.run([str(exe), str(staged), "--bench-multi", str(args.bench_runs)],
+                                   check=True, cwd=str(ROOT), env=env)
         built_outputs.append(out_dir)
 
     print("\n=== Conversion Complete! ===", flush=True)

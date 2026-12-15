@@ -1,5 +1,22 @@
 # ARM64 composition and NPU idle behavior
 
+## Independent image controls
+
+**Image** tunes the signed RGB edit on the display side after local alignment. For edit `E`, compute `Y = (R + 2G + B) / 4`. A separable [1, 2, 1] / 4 blur with replicated borders gives broad light `L`. With gains expressed as fractions, the output edit is `lighting × L + detail × (Y − L) + color × (E − Y)`. The highlight guard attenuates positive components in proportion to the strongest source proxy channel from 80% to white. Negative components stay unchanged. The original compositors still apply strength, boost, surface confidence and final rounding. HUD Guard, split and diagnostics follow composition.
+
+The neutral path skips the filter. Each active band uses one RGB row and one vertical luma row. Scratch is overwritten as each row enters the Surface Match or RGB-JBU cache. There is no additional thread-pool launch, full-screen pass or neural dispatch. Image changes are excluded from inference keys. The Windows self-test verifies repainting and restoring the image on a held frame without new inference in Sync and Async.
+
+Run `.\.venv\Scripts\python.exe -B -m tests.test_compose_neon --image` on Windows ARM64. This benchmark alternates 300 timed runs of each synthetic composition after warmup, using 2880×1800 and eight threads. The active settings are 115% lighting, 80% color, 135% detail and 65% highlight guard. These times cover composition alone.
+
+| Grid | Compositor | Neutral median / p95 ms | Tuned median / p95 ms |
+| --- | --- | ---: | ---: |
+| 384×224 | Surface Match | 0.662 / 0.732 | 0.676 / 0.755 |
+| 384×224 | RGB-JBU | 1.165 / 1.227 | 1.184 / 1.244 |
+| 512×288 | Surface Match | 0.692 / 0.777 | 0.721 / 0.794 |
+| 512×288 | RGB-JBU | 1.194 / 1.254 | 1.221 / 1.289 |
+
+The optional `image` object in each `--render-batch` job accepts integer percentages for `lighting`, `color`, `detail` and `highlights`. Defaults are 100, 100, 100 and 0. The same values are stored in preferences and app profiles.
+
 ## What changed
 
 The display thread prepares the horizontal indices for each group of four output pixels once per frame. In Surface Match and RGB-JBU, a contiguous NEON LD3 plus byte-table lookups gathers the neighboring RGB samples. Groups spanning more than four grid columns retain the general gather. Loads stay within the source row even with a motion shift. The plain loupe computes only aligned blocks that intersect the lens and keeps the existing opaque copy and outline. HUD Guard and X-Ray retain full-row processing.

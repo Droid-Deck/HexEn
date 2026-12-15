@@ -71,10 +71,26 @@ For a foreground launch on the primary monitor, use **HexEn.cmd**. To choose a w
 
 ## Tray mode
 
+In a project folder with models already installed, run
+
+~~~powershell
+.\HexEn.ps1 --tray --sync --threads 8 --preset 1x_384
+~~~
+
+The tray starts paused. Press **Insert** to check the selected model and
+**Ctrl+Alt+F8** to enable it. If HexEn was already running during an update,
+press **Ctrl+Alt+F12** once and reopen the tray to load the new program.
+
+To test the same model loader without opening a window or capturing the desktop,
+run `.\HexEn.ps1 --check-tray`. A successful check reports the model, preset
+count and a true ready flag. A clean installation prompts for local weights in
+the tray. If you see `QNN=14001`, check the V81 library and its Windows catalog
+in the selected SDK. A custom ADSP_LIBRARY_PATH takes priority when present.
+
 Double-click **HexEn.exe** in a built development folder or **HexEn-Tray.cmd** in the portable folder. The native overlay executable in `bin` also starts in tray mode when opened directly. To build the desktop executable from source with LLVM-MinGW installed, run `.\HexEn.ps1 --build-tray`.
 
 - Tray startup loads the selected model once and starts with enhancement paused. Click the tray icon or press **Insert** for controls. Open **Model** to change families or **Tools** for HUD, Auto, X-Ray, snapshots and per-app settings.
-- Press **Ctrl+Alt+F8** to enable or pause enhancement. Use **Ctrl+Alt+N** for the compact view. Closing the panel hides it. Choose **Exit HexEn** or press **Ctrl+Alt+F12** to stop the worker.
+- Press **Ctrl+Alt+F8** to enable or pause enhancement. Click **Compact** for fewer controls. **Ctrl+Alt+N** collapses either layout to the status pill and brings it back. Closing the panel hides it. Choose **Exit HexEn** or press **Ctrl+Alt+F12** to stop the worker.
 - Launching tray mode again opens the existing panel. This does not install a Windows service or enable login startup. Use a normal unlocked desktop with Windows Explorer running.
 - For immediate enhancement use `.\HexEn.ps1 --tray --start-on`. The regular foreground command remains `.\HexEn.ps1`.
 
@@ -109,6 +125,13 @@ suspend the guard. Use `.\HexEn.ps1 --npu-deadline-hz 90` for a 90 Hz source
 or `.\HexEn.ps1 --sync --no-npu-deadline` to keep BURST during active frames.
 See [timing and limitations](docs/NPU_DEADLINES.md).
 
+**Local motion compensation** helps keep the enhancement on moving characters
+when the camera and foreground move in different directions. Press **Insert**,
+expand the panel with **+** if needed, clear **Sync**, then check **Tools → Local
+motion compensation**. It starts off. Switching to Sync or a tiled still preset
+suspends it and keeps your selection. You can also launch with
+`.\HexEn.ps1 --async --local-motion`. See [examples and measurements](docs/ATTENTION_AND_TEMPORAL.md#local-motion-for-async).
+
 To try camera-motion alignment of previous neural edits, run
 `.\HexEn.ps1 --sync --temporal-reprojection`. Omit the flag to restore the
 standard temporal filter. See [pan tests and attention profiling](docs/ATTENTION_AND_TEMPORAL.md).
@@ -119,6 +142,23 @@ Choose `clipped` for explicit score clipping or `stock` for the original model.
 See [building and comparing attention modes](docs/ATTENTION_MODES.md) for
 the required bundles, Preset A commands and measured differences.
 
+## Tuning the picture
+
+Press **Insert** and open **Image**. Enable **Split** and drag a slider while watching a bright sky, a face or fine texture. The new adjustments change only the signed neural correction. The original picture stays intact. A green mark shows the neutral setting on the three gain sliders.
+
+| Slider | Default | What changes |
+| --- | ---: | --- |
+| Lighting | 100% | Broad shading. Lower it if faces or walls look too strongly relit. |
+| Color | 100% | Color shifts from enhancement. Try 0% to retain only brightness changes. |
+| Detail | 100% | Fine brightness changes. Reduce it if edges shimmer. |
+| Highlight guard | 0% | Reduces positive edits near white. Increase it for bright snow or clouds. HUD Guard is separate. |
+
+Lighting, Color and Detail range from 0 to 150%. Highlight guard ranges from 0 to 100%. **Store A** keeps these four values in memory. Change the sliders, then click **Swap A/B** to compare the two sets. **Reset tuning** restores these four defaults. Strength, Boost, the model and capture route stay as selected. Preferences save on release. Pin a game's settings to restore its tuning when it becomes active.
+
+**Compact** keeps the effect switch, Sync, preset arrows, Strength, Local motion, Split and capture status in a 284×224 panel. Click the preset name to open the ladder or click the status line for **Capture**. Start directly with `.\HexEn.ps1 --compact-panel`. The separate 244×28 pill still expands with **+**.
+
+**Capture** shows the requested mode, current route, age of the latest frame and present, and last error. Choose **Retry capture** after a stall. **Lock in 3 seconds** gives you time to focus the game. **Whole display** uses the target's monitor. You can also right-click the tray icon for these actions. Try **Auto** first. **DXGI** is an explicit fallback and can produce feedback on some displays.
+
 ## Essential In-Game Hotkeys
 
 | Hotkey | Action |
@@ -126,6 +166,7 @@ the required bundles, Preset A commands and measured differences.
 | **`Insert`** / **`Ctrl+Alt+M`** | Show / Hide floating Control Panel *(click without losing game focus)* |
 | **`Ctrl+Alt+N`** | Collapse / Expand compact **Corner Mini-Pill** (`244×28`) |
 | **`Ctrl+Alt+F5`** | Hot-swap live between **Preset B ↔ Preset A ↔ User `models\*` Bundles** |
+| **`Ctrl+Alt+F6`** | Lock to the foreground game window. Press again on that window to capture its monitor. |
 | **`Ctrl+Alt+PgUp` / `PgDn`** | Step UP / DOWN through all `1×` and `2×` resolution presets (`0.0 ms` switch) |
 | **`Ctrl+Alt+2`** | Quick toggle between **`1×` ↔ `2×`** pass look |
 | **`Ctrl+Alt+C`** | Cycle **Split-Screen / Cursor Wipe / `360×360` Neural Loupe** |
@@ -143,7 +184,7 @@ the required bundles, Preset A commands and measured differences.
 
 ## Quick Troubleshooting
 
-- **Overlay isn't visible over my game (e.g., DX11 *Skyrim SE*)**: Switch the game from **Exclusive Fullscreen** to **Borderless Windowed** mode (or launch with `.\HexEn.ps1 --title "Skyrim" --force-borderless`). See [`docs/GAME_COMPATIBILITY_DLSS45_AND_HOOK_PATTERNS.md`](docs/GAME_COMPATIBILITY_DLSS45_AND_HOOK_PATTERNS.md).
+- **HexEn appears only after Alt+Tab in Skyrim SE** — Enable both **Windowed Mode** and **Borderless** in the game launcher, then restart Skyrim. Check `bFull Screen=0` and `bBorderless=1` in the active profile. HexEn's `--force-borderless` only restyles a window. See the [DX11 capture and visibility checks](docs/GAME_COMPATIBILITY_DLSS45_AND_HOOK_PATTERNS.md#skyrim-se-shows-hexen-only-after-alttab).
 - **Hotkeys don't trigger while a game is focused**: If the game runs as Administrator, right-click `HexEn.cmd` → **Run as administrator** so Windows UIPI lets global hotkeys and overlays interact with the elevated window.
 - **`QnnHtp.dll` / QAIRT SDK not found**: Install QAIRT `2.53.0+` into `C:\Qualcomm\AIStack\QAIRT\<ver>`, set `QAIRT_SDK_ROOT`, or drop the extracted QAIRT folder into `<HexEn>\qairt\<ver>\`.
 - **Want to use an AI coding agent with HexEn?** Point your agent at **[`AGENTS.md`](AGENTS.md)** in this folder — it contains the full non-interactive CLI contracts, JSON schemas, silicon invariants, and verification commands.

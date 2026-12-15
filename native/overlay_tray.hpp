@@ -10,7 +10,9 @@
 // after restarting. All shell interaction stays on the UI thread.
 class HexEnTray {
 public:
-    enum Action { Panel = 1, Toggle, Mini, Previous, Next, Import, Exit, Reveal, Imported };
+    enum Action { Panel = 1, Toggle, Mini, Previous, Next, Import, Exit, Reveal, Imported,
+                  Compact, Retry, LockGame, Monitor, AutoCapture, WindowsCapture, Duplication };
+    std::function<std::wstring()> capture_summary;
     HexEnTray() = default;
     HexEnTray(const HexEnTray&) = delete;
     HexEnTray& operator=(const HexEnTray&) = delete;
@@ -145,7 +147,18 @@ private:
         if (!setup_) {
             AppendMenuW(m,MF_STRING,Panel,L"Show or hide controls\tInsert");
             AppendMenuW(m,MF_STRING,Toggle,enabled_->load() ? L"Pause enhancement\tCtrl+Alt+F8" : L"Enable enhancement\tCtrl+Alt+F8");
-            AppendMenuW(m,MF_STRING,Mini,L"Toggle compact view\tCtrl+Alt+N");
+            AppendMenuW(m,MF_STRING,Compact,L"Toggle compact controls");
+            AppendMenuW(m,MF_STRING,Mini,L"Toggle status pill\tCtrl+Alt+N");
+            if (capture_summary) {
+                AppendMenuW(m,MF_SEPARATOR,0,nullptr);
+                AppendMenuW(m,MF_STRING|MF_GRAYED,0,capture_summary().c_str());
+                AppendMenuW(m,MF_STRING,Retry,L"Retry capture");
+                AppendMenuW(m,MF_STRING,LockGame,L"Lock to foreground in 3 seconds");
+                AppendMenuW(m,MF_STRING,Monitor,L"Use whole display");
+                AppendMenuW(m,MF_STRING,AutoCapture,L"Capture automatically");
+                AppendMenuW(m,MF_STRING,WindowsCapture,L"Use Windows Graphics Capture");
+                AppendMenuW(m,MF_STRING,Duplication,L"Use Desktop Duplication (DXGI)");
+            }
             AppendMenuW(m,MF_SEPARATOR,0,nullptr);
             AppendMenuW(m,MF_STRING,Previous,L"Previous preset");
             AppendMenuW(m,MF_STRING,Next,L"Next preset");
@@ -161,7 +174,7 @@ private:
                                    pt.x,pt.y,window_,nullptr);
         DestroyMenu(m);
         PostMessageW(window_,WM_NULL,0,0);
-        if (id>=Panel && id<=Exit) send_(static_cast<Action>(id));
+        if ((id>=Panel && id<=Exit) || (id>=Compact && id<=Duplication)) send_(static_cast<Action>(id));
         else Shell_NotifyIconW(NIM_SETFOCUS,&data_);
     }
     static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {

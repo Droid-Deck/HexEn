@@ -3,6 +3,119 @@
 The [global attention options and Swin results](ATTENTION_MODES.md) extend
 the isolated experiments below to full-model execution and proxy RGB comparisons.
 
+## Local motion for Async
+
+Start with the full panel (**Insert**, then **+** if compact). Clear **Sync**, open **Tools** and check **Local motion compensation**. The checkbox starts clear. HexEn saves your choice in overlay preferences and pinned game profiles. Sync and tiled still presets suspend local motion without clearing your choice. To start directly with both local display alignment and temporal reprojection, exit the running tray first and use
+
+~~~powershell
+.\HexEn.ps1 --tray --async --preset 1x_512 --threads 8 --temporal-reprojection --local-motion
+~~~
+
+Use `--no-local-motion` to override a saved choice. The switch works independently of the temporal filter. It enables the stricter camera match and cut guard on the Async display, and leaves the neural inputs, temporal blend and Sync output unchanged. On two-pass Async, repeated scene mismatches also inform the input scheduler. The separate `--temporal-reprojection` flag aligns the producer's history and enables the near-ready check described below.
+
+### Two-pass correction age
+
+In uncapped Async with local motion or temporal reprojection, the inference worker can finish two passes just before the next capture. Immediately running the queued input can put the next correction one display interval behind. The automatic policy watches for repeated scene mismatches. When frame times are stable and processing takes 1.68–1.98 source intervals, the worker waits up to 5.5 ms for the imminent input before claiming the pending buffer. The display thread continues presenting. If the input does not arrive in time, inference uses the existing input and backs off. A pause, preset change or cadence discontinuity resets the timing estimate.
+
+The scene-cut test remains in force. A rejected correction always leaves the current source visible. The policy changes which inputs reach the two-pass worker. It preserves the second pass, the temporal filter and the raw model. Explicit NPU caps, Sync, single-pass and legacy-copy paths skip this wait.
+
+Use `--no-fresh-pair` to restore immediate pickup. Use `--fresh-pair` to prefer newer frames even on continuous motion when the timing conditions are met. That can reduce the number of corrections computed each second. Omit both for automatic selection.
+
+#### B512 scheduling measurements
+
+A 60 Hz headless replay used the installed B512 ladder, eight threads, strength 100, boost 1.75, temporal 0.30, local motion and reprojection. The cuts sequence cycled through 20 local frames from several scenes. The pan shifted one image by six pixels per frame for 20 positions and then reversed, without duplicating the endpoints. Each arm warmed for two seconds. The table averages per-run statistics across four alternating seven-second rounds for cuts and two six-second rounds for the pan.
+
+| 2×512 sequence and policy | Source p95 ms | Pickup p95 ms | Fresh age p95 ms | Displayed correction p95 ms | Fresh/s | Suppressed per run |
+|---|---:|---:|---:|---:|---:|---:|
+| Cuts, immediate | 16.96 | 15.97 | 51.83 | 68.10 | 9.22 | 329.25 |
+| Cuts, automatic | 16.95 | 0.24 | 35.13 | 51.61 | 8.96 | 295.25 |
+| Pan, immediate | 16.93 | 15.97 | 51.65 | 68.15 | 30.20 | 0 |
+| Pan, automatic | 16.95 | 15.98 | 51.59 | 68.14 | 30.34 | 0 |
+| Pan, prefer fresh | 16.93 | 6.58 | 43.30 | 51.81 | 28.68 | 0 |
+
+Pickup starts at frame processing and ends when inference claims that input. Displayed correction age includes reuse. Fresh age covers newly displayed, computed corrections only. These timings exclude live capture, GPU rendering and scanout. A suppressed edit is a safe source-only frame. A reused edit can be accepted on multiple frames.
+
+On cuts, 832 of 833 automatic waits got a newer input. Displayed corrections were roughly one frame younger and 10.3% fewer source frames needed suppression. The cost was 2.8% fewer fresh corrections per second. The repeating sequence can favor one of two alternating frame phases, so the change in fresh rate may differ in games. Automatic mode recorded no waits on the pan or a separate 1×512 replay. Keeping freshness forced on the pan gave up 1.5 fresh corrections per second. The automatic policy leaves that case alone.
+
+To compare on a local frame list, choose a fresh output directory and run
+
+~~~powershell
+.\.venv\Scripts\python.exe -B -m scripts.benchmark_sustained_session --qnn-session --frames-list results/npu_main/unique.txt --preset 2x_512 --rounds 4 --seconds 7 --arms pair_control pair_auto --out-dir results/cadence-check
+~~~
+
+### How local motion works
+
+The display compares the current RGB proxy with the proxy belonging to the published edit. It starts with the global camera translation and searches for independent motion on 16 by 16 proxy tiles, up to eight more proxy pixels in each direction. The CPU tests a stationary foreground hypothesis and refines the best offset from four pixels to two to one. If that search fails on high-contrast detail, two small RGB samples screen all integer offsets for candidates to check against the full set of samples. This catches odd displacements that fall between the coarse search points.
+
+Tiles with weak improvements, flat minima or competing matches retain the global shift, as do the image borders. For a clear match, the CPU fits a fractional offset to the local cost minimum. Whole-pixel shifts use direct NEON loads and skip interpolation.
+
+The NEON warp moves both the correction and its source colors together. Each pixel gets local weight only if the resulting color match is close and better than the camera-only match. The compositor still applies its normal surface check. Only strips with accepted tiles need writable scratch. The unified zero-copy path submits the next proxy to Hexagon before local matching. The worker reads the same immutable input while the display aligns the older result. This uses no additional graph calls, game motion vectors or GPU compute.
+
+Try moving past a fence, turning around a stationary character or watching a moving object against a still wall. Compare the switch on and off. Watch for seams at tile boundaries, flicker at disocclusions, similar-looking repeated patterns and rapid motion outside the search range. This is an experimental display correction, not dense optical flow.
+
+### Measured display alignment
+
+Two local scenes supplied the background and foreground in both orders. Three motion patterns and two display ticks per pattern gave 12 samples per grid. The metric is mean absolute error in the RGB edit, in 8-bit channel units, against the first edit translated by the known displacement. Lower is better. The test excludes newly exposed edges.
+
+| Preset B and compositor | Foreground, global → local | Background, global → local |
+| --- | ---: | ---: |
+| 1× 384 bilinear | 0.563 → 0.363 | 0.627 → 0.302 |
+| 1× 512 bilinear | 0.813 → 0.587 | 0.754 → 0.503 |
+| 2× 320 → 384 RGB-JBU | 0.856 → 0.554 | 0.907 → 0.414 |
+
+Each sequence used one graph call for a single pass or two for a double pass in both modes. All 18 cuts returned the new source bytes unchanged. In two eight-second B512 replays at 60 Hz on the X2 Elite Extreme, local matching and warping took 0.150–0.157 ms at the median and 0.200–0.230 ms at p95. These timings exclude global alignment, composition and presentation. The replay used local frames without a running game.
+
+### Reproduce the motion checks
+
+~~~powershell
+.\.venv\Scripts\python.exe -B -m tests.test_compose_neon --local-motion
+.\.venv\Scripts\python.exe -B -m scripts.verify_local_motion --preset 1x_512 --frames-list results\npu_main\unique.txt
+.\.venv\Scripts\python.exe -B -m scripts.verify_local_motion --preset 2x_320_384 --native --report results\local_motion\jbu.json
+.\HexEn.ps1 --qnn-session --title "Returnal" --preset 1x_512 --arms async_reproject async_local --seconds 30 --rounds 2
+~~~
+
+The first command runs an eight-thread weight-free ARM64 kernel benchmark. The next two use the first and last local 2880×1800 BGRA scenes to construct known motion for bilinear and RGB-JBU composition. Both check that the local output stays identical with temporal reprojection on or off at zero history strength. The final command runs a paired live comparison from the game desktop. Replace the window title as needed. Both comparison arms enable history reprojection. Only `async_local` enables the new display warp. The session table shows local matching and warp time, excluding the global search and composition.
+
+## Async scene changes and correction age
+
+Try the optional display alignment from the project root after exiting any running tray instance.
+
+~~~powershell
+.\HexEn.ps1 --tray --async --threads 8 --preset 1x_512 --temporal-reprojection
+~~~
+
+On a cut, a fully processed edit can belong to the wrong scene. The display now checks the original proxy associated with that edit against the current image. It refines shifts to whole proxy pixels, rejects weak matches and shows the current source without the old edit on a large mismatch. The guard also applies to view-only updates and snapshots. The unmodified frame counts as a present but contributes neither a fresh correction nor a correction-age sample. A rapid pan, fade or flash can briefly suppress enhancement. The mode remains optional.
+
+The deterministic test uses two local scenes, three pan vectors in each direction, eight moving frames and two cut frames. It runs the actual QNN graph and simulates 30 Hz correction delivery to a 60 Hz source with 14 ms latency. The first display tick has no completed edit. The simulator now passes through that frame and never chooses a future result.
+
+| Grid | Mean change in edit, original | With reprojection | Decrease |
+| --- | ---: | ---: | ---: |
+| B384 | 0.6137 | 0.3868 | 37.0% |
+| B512 | 0.8554 | 0.6380 | 25.4% |
+
+The metric is the mean absolute frame-to-frame change of the RGB edit in moving coordinates, in 8-bit channel units. It excludes exposed edges and startup. All 12 pans improved and none suppressed a moving frame. Every cut showed the source bytes exactly, followed by an enhanced frame when the next edit became available. The original mode retained some old-scene edits on every cut. Both modes made five graph calls per case. These are constructed translations, not estimates of visual quality in a live game.
+
+~~~powershell
+.\.venv\Scripts\python.exe -B -m scripts.verify_qnn_motion --async-display --preset 1x_512 --frames-list results\npu_main\unique.txt --report results\motion512.json
+~~~
+
+The first and last entries must point to different local 2880 by 1800 BGRA frames. Repeat with `1x_384` and a new report name. See [the game measurement guide](NPU_DEADLINES.md#measuring-correction-age) for desktop tests.
+
+### Catching late asynchronous edits
+
+With reprojection enabled on the uncapped zero-copy display path, a previously published edit sometimes repeats because its successor arrives just after the frame is checked. When the preceding graph time suggests a pending publication is nearly due, the consumer requests a wait of up to 800 microseconds on the publication event. Scheduling can extend the actual wait. The consumer skips the check when a fresh edit is ready, while paused, on first use or with a rate cap. After three misses it skips 60 opportunities. Sync is unchanged.
+
+Four alternating B512 replay pairs used 12 measured seconds each, two seconds of warm-up, eight host threads, a 60 Hz 2880 by 1800 source, two scenes, 16 by 8 pixel steps and a cut each second. Both sides used the scene guard. A 350 microsecond pilot caught only 42 of 73 late publications. The 800 microsecond check caught 170 of 180 and spent 58.87 ms waiting across 48 measured seconds. Each arm executed 2,887 QNN calls and withheld 49 edits. The table averages the four runs per setting.
+
+| Metric | No wait | Near-ready wait |
+| --- | ---: | ---: |
+| Fresh corrections/s | 56.39 | 58.72 |
+| Mean of per-run p95 correction ages, ms | 30.73 | 18.59 |
+| Source interval p95, ms | 16.90 | 16.98 |
+| QNN time p95, ms | 14.48 | 14.48 |
+
+The age distribution straddled the 95th percentile. Three control runs crossed into a second frame interval at p95, and none of the four new runs did. Occasional two-interval delays remained. This is a host replay without live capture or scanout. Test a game before drawing conclusions about input latency, frame pacing or energy.
+
 ## Trying temporal reprojection
 
 ```powershell
@@ -16,17 +129,21 @@ history blending. The new mode is opt-in on each launch.
 
 The pure U16 output decoder aligns the previous **edit** and corresponding
 source RGB with the current base proxy. This works for a single pass or the
-combined edit after pass two. The original NPU inputs, model graphs and
-asynchronous display alignment remain unchanged. No additional GPU work or
-NPU execution is requested.
+combined edit after pass two. The original NPU inputs and model graphs stay unchanged.
+In Async, the display also aligns the published edit to the current frame.
+Zero temporal strength disables history blending but leaves that display check active
+when reprojection is requested. No additional NPU execution is requested.
 
 The decoder checks a sparse grid of normalized RGB samples. It skips the
 motion search on nearly stationary frames. Otherwise it refines the existing
 camera shift by up to one proxy pixel on each axis. If the stride-two
 search misses a small pan, eight spread-out samples nominate one offset
 within eight columns and six rows. The usual sparse RGB check must still
-approve it. This fallback runs only with temporal reprojection enabled. A match must halve the
-unshifted mean sum of absolute RGB differences and score below 0.06. A best
+approve it. A match must halve the unshifted mean sum of absolute RGB
+differences and score below 0.06. If that fails, grids of at least 192 by 128
+get one more search out to 24 columns and 16 rows. The candidate must score
+below 0.03 and below one quarter of the unshifted error. Both fallback searches
+run only with temporal reprojection enabled. A best
 score of 0.20 or higher discards history for that frame. Other uncertain
 matches keep the original unshifted filter. The local RGB gate still rejects
 mismatched pixels. When a four-pixel NEON group crosses an exposed border,
@@ -38,6 +155,41 @@ two-pixel shifts. This adds no neural executions.
 This estimates one integer translation per frame. Rotation, parallax, moving
 characters, static HUD elements, fades and similar-looking cuts can defeat
 it. Check text and moving silhouettes for trails in the target game.
+
+## December 14 motion checks
+
+The ARM64 kernel packs stride-two luma profiles with NEON. It preserves
+the row summation order and stops evaluating a candidate once its accumulated
+error cannot beat the current best. A weight-free benchmark used four known
+translations and one scene cut per size. The new history search recovered
+(13, -7) and (23, -12) on fine synthetic detail at all four sizes. The old
+search classified both as cuts. Both versions rejected the unrelated scene.
+
+| Grid | Async display shift before / after, microseconds | History search before / after, microseconds |
+|---|---:|---:|
+| 320 | 9.2 / 7.6 | 11.7 / 10.6 |
+| 384 | 13.0 / 10.7 | 17.1 / 15.3 |
+| 512 | 20.7 / 17.0 | 31.2 / 27.6 |
+| 640 | 31.0 / 25.6 | 48.5 / 42.7 |
+
+The table averages five case medians across 12 alternating runs, with
+20 warmups and 200 timed calls per case. Compiler jobs were running on
+the machine. These are CPU kernel timings. The savings are microseconds
+within a frame. Run the compiled compositor test with `--motion` for CSV.
+
+For a local end-to-end check, use a list whose first and last entries are
+different 2880 by 1800 BGRA scenes. Only hashes and measurements are retained.
+Append `--before PATH` to compare a trusted previous overlay binary.
+
+~~~powershell
+.\.venv\Scripts\python.exe -m scripts.verify_qnn_motion --frames-list results/npu_main/unique.txt
+~~~
+
+On B384 the six eight-frame pans produced the same motion scores as the
+preceding filter. Default outputs matched byte for byte across all 48
+frames. Each aligned frame immediately after a scene change matched a
+fresh render. These clips showed no additional image-quality gain from
+the wider search. Keep reprojection opt-in pending more live-game testing.
 
 ## Motion validation on Snapdragon X2 Elite Extreme
 

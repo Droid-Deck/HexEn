@@ -2,19 +2,53 @@
 
 ## December 14, 2026
 
+### Portable release · Player 3 has entered the race
+
+- Added a [Grand Prix ASCII intro](images/hexen_grand_prix.svg) to the README with a scrolling message, a sunset circuit and a hidden text-mode BBS scene. The intro stays still when reduced motion is requested.
+- Updated the [HexEn banner](images/hexen_logo.png), [wordmark](images/hexen_logo_wordmark.png) and [1280 × 640 social preview](images/hexen_social_preview.png). The red X and green rings ship in [14 icon sizes](../native/hexen.ico) from 16 to 256 pixels. The [landing page](../README.md) doubles as an arcade racing manual.
+- Rebuilt the Windows ARM64 overlay and model compiler with QAIRT 2.53.0.261127. Verified the extracted package, prebuilt binary selection and first-run import prompt. The local test suite passed 222 tests and skipped 13. A clean copy without local models passed 206 tests and skipped 26. Project health and model fidelity checks passed.
+- Tightened the [publication checks](../BUILD_AND_PUBLISHING.md#52-manual-dry-run-inspection-of-what-git-would-publish) for staged and untracked files, extra media, disguised binary data and personal paths in HTML and SVG. The portable builder checks the approved logo files and icon by SHA-256.
+
+### Hexagon performance and energy
+
+- Promoted the [centered B512 decoder layout](NPU_STRIP_TUNING.md#centered-b512-production-validation) for fresh stock unified Preset B imports. It mixes two-row and five-row strips. Existing compiled models keep their layout until [upgraded](NPU_STRIP_TUNING.md#validate-a-complete-stock-ladder).
+- In six alternating rounds on X2 Elite Extreme, the centered layout won all six at both 1× and 2×. Single-pass median fell from 14.033 to 13.874 ms (1.13%) and p95 from 14.240 to 14.054 ms. Two-pass median fell from 28.003 to 27.852 ms. All 120 raw outputs and 240 temporal renders matched exactly across five grids and twelve presets.
+- Allowed equal or lower spill allocation in the full-ladder promotion check. B512 held at 13.5625 MiB. The target must still improve its median by at least 1%, win at least 75% of rounds and hold or improve p95. Added paired replay checks for pacing, correction age, fresh updates and energy when reliable readings are available.
+- In four paired 1× B512 replays, median NPU energy per fresh correction fell 0.92% and SoC energy per fresh correction rose 4.15%. The 2× changes were +2.16% and +2.45% respectively. These are headless measurements. Battery life and live game FPS remain unverified.
+- The [earlier full-ladder comparison](NPU_STRIP_TUNING.md#complete-ladder-results-on-x2-elite-extreme) introduced tuned A512, A640 and B512 schedules. A640 improved from 140.39 to 122.42 ms and B512 from 14.58 to 13.86 ms in that run. B448 stayed unchanged after six challengers fell short.
 - Verified the [five-grid Preset A ladders](NPU_FFN_TUNING.md#full-preset-a-ladder-verification), including the 512 improvement and the small 640 slowdown.
 - Added [exact reuse on scene returns](PRESET_B_NPU_KERNELS.md#returning-to-a-repeated-scene) in real-time Sync on A and B. Preserved valid history at partially exposed borders in opt-in reprojection.
+- Extended exact scene returns to Async. Moved NPU wakeup after cache lookup. Added battery discharge and per-round comparisons with bypass.
 - Added [matched QNN sessions](NPU_DEADLINES.md#matched-qnn-sessions) with separate game and source intervals, duty-frame counts, gross energy per correction and per-run checkpoints.
+- Added [full-ladder validation](NPU_STRIP_TUNING.md) and per-fresh-correction graph and CPU timing to the QNN session report.
 
-- Added a crystalline X tray icon, first-run setup without a model, and a right-click weight importer that stages new real-time bundles before installation.
+### Motion, image controls and capture
 
+- Added **Compact** controls, **Image** sliders, tuning comparisons and **Capture** recovery in the native overlay. The tray can retry capture and select a route while the effect is hidden. See [the quickstart](../QUICKSTART.md#tuning-the-picture).
+- Fixed attachment retry after a failed monitor fallback, discarded stale frames when changing targets and repaired the Skyrim fullscreen warning. Added a [windowed DX11 test](GAME_COMPATIBILITY_DLSS45_AND_HOOK_PATTERNS.md#dx11-regression-test) for legacy and flip swapchains.
+- Added optional [Local motion for Async](ATTENTION_AND_TEMPORAL.md#local-motion-for-async) in the overlay Tools menu, saved preferences and app profiles. Added a NEON kernel benchmark, independent foreground/background checks and the `async_local` comparison arm.
+- Added [automatic two-pass scheduling](ATTENTION_AND_TEMPORAL.md#two-pass-correction-age) for uncapped Async with local motion or reprojection. After repeated scene mismatches, the worker can wait up to 5.5 ms for fresher input while presentation continues. In a 60 Hz B512 cut sequence, displayed correction p95 age fell from 68.10 to 51.61 ms. Fresh corrections fell from 9.22 to 8.96 per second. Use `--no-fresh-pair` to restore immediate pickup.
+- Extended [optional Async alignment](ATTENTION_AND_TEMPORAL.md#async-scene-changes-and-correction-age) to suppress stale corrections after cuts and catch near-ready results. Preserved Sync and the default Async policy.
+- Accelerated [motion alignment](ATTENTION_AND_TEMPORAL.md#december-14-motion-checks) and added a stricter fallback for larger diagonal pans in the opt-in filter.
+- Added capture timestamps, source age, p99 correction age, suppression and late publication counts to the [QNN session report](NPU_DEADLINES.md#measuring-correction-age). Fixed the simulated display using an edit before it was available.
+
+### Tray and installation
+
+- Added [tray mode](../QUICKSTART.md#tray-mode) with a paused start, single-instance controls and an optional native desktop executable. The compact panel puts model selection and extra tools in expandable sections.
+- Added first-run setup without a model and a right-click weight importer that stages new real-time bundles before installation.
+- Fixed the native double-click startup failure with QNN error 14001. Added `--check-tray` and a fresh-install check for release builds. A running tray can stay open during a rebuild. Reopen it to load the update.
+- Staged command-line model replacements, preserved rollback copies and isolated optional research imports.
+- Added `--finish-preseta` for the full five-grid build with verification, a single-build lock, and reversible installation.
+
+### Developer tools and experiments
+
+- Added [fixed-shape optimization experiments](SOFTWARE_DISTILLATION.md) and a [shifted decoder probe](NPU_STRIP_TUNING.md#shifted-decoder-follow-up) to screen new layouts before full-ladder validation.
+- Extended the [QNN strip tuner](NPU_STRIP_TUNING.md#december-14-results-on-x2-elite-extreme) with parallel compilation, serialized timing and optional full-resolution render checks. Selected single graphs reduced median latency by 4.6% at B512 and 13.5% at A640. Retained stock at B640.
 - Added [unattended GGML attention tuning](GGUF_FULL.md) through `HexEn-Tune.cmd` or `--gguf-tune`, with a resumable local report, accuracy checks and separate device profiling.
-
-- Extended the separate GGML path to the [complete stock A and B 1x networks](GGUF_FULL.md) at all five grids. Added matched QNN fixtures, independent operator replay and a checked comparison runner. Signed GGML NPU timing still requires a desktop run.
+- Extended the separate GGML path to the [complete stock A and B 1x networks](GGUF_FULL.md) at all five grids. Added matched QNN fixtures, independent operator replay and a checked comparison runner.
 - Added a [separate GGUF backend prototype](GGUF_BLOCK.md) for Preset A block 0 and the four-block first encoder stage. Added checked kernel sweeps, shifted-window gathers, graph buffer reuse and batched flash attention. Hexagon is required unless a diagnostic is requested explicitly. Plain and FlashAttention paths share a common input/output layout and a saved reference can check both.
 - Added the `--ggml-bench` kernel suite with four FFN schedules, three attention variants and optional QNN shape controls. GGUF files are excluded from source control and portable packages.
-- Added [tray mode](../QUICKSTART.md#tray-mode) with a paused start, single-instance controls and an optional native desktop executable. The compact panel puts model selection and extra tools in expandable sections.
-- Added `--finish-preseta` for the full five-grid build with verification, a single-build lock, and reversible installation.
+- Evaluated the signed [GGML sweep](GGUF_FULL.md#should-ggml-replace-qnn) and added an explicit bias plus unmasked softmax trial. Kept QNN as the game backend.
 
 ## December 13, 2026
 

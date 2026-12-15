@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from scripts import build_portable_dist as dist_mod
 
@@ -15,6 +16,49 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class TestPortableDistribution(unittest.TestCase):
+    def test_publication_rejects_media_models_and_disguised_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "release"
+            dist_mod.stage_portable_dist(folder, include_native_binaries=False, run_smoke_test=False)
+            for rel, data in (
+                ("docs/screenshot.png", b"fixture"),
+                ("docs/test.bgra", b"fixture"),
+                ("docs/test.safetensors", b"fixture"),
+                ("docs/preview.html", b"file:///C:" + b"/Users/" + b"Test%20Account/file"),
+                ("docs/test.svg", b"data:image/" + b"png;base64," + b"AAAA"),
+                ("docs/test.md", b"\x89PNG\r\n\x1a\n"),
+                ("docs/test.txt", b"NRHYB002\0fixture"),
+                ("docs/images/hexen_logo.png", b"unreviewed replacement"),
+            ):
+                with self.subTest(rel=rel):
+                    path = folder / rel
+                    path.write_bytes(data)
+                    with self.assertRaises(RuntimeError):
+                        dist_mod.audit_staged_package(folder, expect_prebuilt_exes=False)
+                    path.unlink()
+
+    def test_git_check_covers_untracked_files_and_staged_versions(self):
+        from scripts.verify_project_health import check_git_candidates
+
+        # Simulate different index and working bytes without writing to any Git index.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pending = root / "draft.html"
+            listing = b"draft.html\0"
+            private = b"C:" + b"/Users/" + b"Sample/Desktop"
+            pending.write_bytes(private)
+            with patch.object(subprocess, "check_output", side_effect=[listing, b""]) as git:
+                with self.assertRaisesRegex(RuntimeError, "profile"):
+                    check_git_candidates(root)
+                self.assertIn("--others", git.call_args.args[0])
+            pending.write_bytes(b"reviewed")
+            with patch.object(subprocess, "check_output", side_effect=[listing, listing, private]) as git:
+                with self.assertRaisesRegex(RuntimeError, "profile"):
+                    check_git_candidates(root)
+                git.assert_called_with(["git", "cat-file", "blob", ":draft.html"], cwd=root)
+            with patch.object(subprocess, "check_output", side_effect=[listing, listing, b"reviewed"]):
+                check_git_candidates(root)
+
     def test_stage_portable_dist_source_layout_and_hygiene(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "HexEn-Portable"
@@ -26,6 +70,10 @@ class TestPortableDistribution(unittest.TestCase):
             )
             self.assertEqual(res["audit"]["exes"], [])
             self.assertEqual(res["smoke"]["nrprobe"], "ok")
+            self.assertEqual(res["smoke"]["qnn_session"], "ok")
+            self.assertEqual(res["smoke"]["motion"], "ok")
+            self.assertEqual(res["smoke"]["local_motion"], "ok")
+            self.assertEqual(res["smoke"]["finish_qnn"], "ok")
             self.assertFalse(list(out_dir.rglob("*.pyc")))
             self.assertIsNotNone(res["zip_path"])
             self.assertTrue(Path(res["zip_path"]).is_file())
@@ -42,6 +90,8 @@ class TestPortableDistribution(unittest.TestCase):
                 "docs/images/hexen_logo_wordmark.png",
                 "docs/SNAPDRAGON_X2_EE_SILICON_REVIEW.md",
                 "native/third_party/json.hpp",
+                "native/local_motion.hpp",
+                "native/correction_cadence.hpp",
             ):
                 self.assertTrue((out_dir / rel).is_file(), f"Missing staged file: {rel}")
 
@@ -160,7 +210,20 @@ class TestPortableDistribution(unittest.TestCase):
             (bin_dir / "BUILD_INFO.json").write_text(json.dumps(info), encoding="utf-8")
             shared_header = native / "qnn_ion_shm.hpp"
             os.utime(shared_header, (future_ts + 10, future_ts + 10))
-            result = dist_mod.smoke_test_staged_package(out_dir, expect_prebuilt_exes=True)
+            # This test uses marker bytes for the executables. Simulate only the
+            # native preflight while keeping every Python entry point isolated.
+            real_run = subprocess.run
+            def mock_native(cmd, **kwargs):
+                if "--check-tray" in cmd:
+                    self.assertEqual(Path(cmd[0]), ov_exe.resolve())
+                    self.assertEqual(cmd[1:], ["--check-tray"])
+                    self.assertNotIn("ADSP_LIBRARY_PATH", kwargs["env"])
+                    self.assertNotEqual(Path(kwargs["cwd"]), out_dir)
+                    return subprocess.CompletedProcess(cmd, 1, stderr=b"Import weights from the tray")
+                return real_run(cmd, **kwargs)
+            with patch.object(dist_mod.subprocess, "run", side_effect=mock_native):
+                result = dist_mod.smoke_test_staged_package(out_dir, expect_prebuilt_exes=True)
+            self.assertEqual(result["tray_first_run"], "ok")
             self.assertEqual(result["prebuilt_bin_resolution"], "ok")
 
             from nrprobe.dependency_check import matches_portable_build

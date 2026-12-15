@@ -1,12 +1,14 @@
 # Full GGML presets and QNN comparison
 
+See [fixed-shape experiments on the signed device](SOFTWARE_DISTILLATION.md#signed-ggml-details) for strided attention, grouped windows, regular packing, selective precision and matched QNN comparisons.
+
 HexEn has an experimental standalone 1× GGML path for the stock A and B ladders. The native graph takes the lifted 32-channel input and returns the four channels consumed by the existing host compositor. The test covers every neural operation between these boundaries. The 71 and 31 model positions include one transition each, m39 and m19 respectively. The exported graphs contain 70 and 30 FFN/attention pairs, six pooling stages and six skip merges. The conversion retains the grouped C512 FFNs, global ViT, shifted spatial windows, per-head temperatures, model-specific activations and terminal projections.
 
 The game overlay continues to use QNN. The GGML experiment does not implement game capture, temporal feedback, host composition, chained passes, clipped or narrow variants.
 
 ## Unattended desktop tuning
 
-On the prepared development machine double-click **HexEn-Tune.cmd** and minimize the window. Leave it open. To return immediately to a PowerShell prompt instead, run the first command below. Use the second to check progress without starting another sweep.
+In a prepared source checkout double-click **HexEn-Tune.cmd** and minimize the window. Leave it open. To return immediately to a PowerShell prompt instead, run the first command below. Use the second to check progress without starting another sweep.
 
 ```powershell
 .\HexEn.ps1 --gguf-tune
@@ -15,12 +17,33 @@ On the prepared development machine double-click **HexEn-Tune.cmd** and minimize
 
 Open `results/geniex/tuning/hexagon/latest.html` for a local dashboard that refreshes every ten seconds during a run. The adjacent `latest.json` has machine-readable results. Each run also keeps its own report and device profiles in a timestamped subfolder. The job runs once under your account and never changes the game backend, installs a service or applies a winner. Avoid running a game or another NPU workload at the same time.
 
-The default tests A and B at 512 first, then 320, 384, 448 and 640. Each candidate receives a warm-up and five measured calls. The variants are HMX batch (original), HVX batch, HMX heads (independent C32 windows placed on the head axis) and explicit C32 attention. The latter two preserve the original layout for multichannel attention heads. Kernel preferences are requests. The device profile shows what was selected.
+The default tests A and B at 512 first, then 320, 384, 448 and 640. Each candidate receives a warm-up and five measured calls. The variants are HMX batch (original), HVX batch, HMX heads (independent C32 windows placed on the head axis), explicit masked C32 attention and a separate bias plus unmasked softmax. All three C32 layouts preserve the original layout for multichannel attention heads. Kernel preferences are requests. The device profile shows what was selected.
 
 - Keep the default FP32 intermediate policy. Reject nonfinite, unsupported or constant outputs. Reject changed configurations at or above 0.01 peak feature error versus the matching original HTP output. This local regression check does not guarantee visual parity with QNN.
 - Retest the fastest eligible alternative and baseline in reverse order with at least ten measurements each. Require lower median and no p95 regression in confirmation. Profile the baseline and any confirmed winner separately. Reports retain the original and repeated timings.
 - Another launch while active reports status. A repeat after interruption resumes compatible completed grids, rerunning the interrupted grid to regenerate its baseline. Use `--fresh` to start over. After a completed run the next launch starts a new sweep. If the terminal or its host terminates background workers, use the double-click launcher and keep it minimized.
 - Use `--width 512` for a shorter run or `--plan` for a separate hardware-free compatibility check. Model and fixture files must already exist. Only explicit `--gguf --full --prepare` uses QNN for preparation.
+
+### Should GGML replace QNN?
+
+**Keep QNN for gameplay.** The signed GenieX 0.13.0 desktop sweep tried four layouts. HMX heads won nine reverse-order confirmations with zero peak change on the matching HTP output. A512 retained the original. HVX failed the feature threshold. Masked explicit attention failed operator support. The figures below use ten-call confirmation medians and p95s in milliseconds. QNN numbers come from the older fixture exports, before the new strip schedules.
+
+| Grid | Selected | GGML | p95 | Saved QNN | GGML / QNN | Other than flash | Matrix subset |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A320 | HMX heads | 181.11 | 182.63 | 20.48 | 8.84x | 91.11 | 31.35 |
+| A384 | HMX heads | 241.88 | 243.31 | 28.34 | 8.54x | 121.95 | 41.33 |
+| A448 | HMX heads | 311.33 | 312.69 | 34.58 | 9.00x | 158.47 | 53.00 |
+| A512 | HMX batch | 430.62 | 432.64 | 52.40 | 8.22x | 212.15 | 68.77 |
+| A640 | HMX heads | 620.76 | 631.42 | 122.80 | 5.06x | 317.95 | 99.87 |
+| B320 | HMX heads | 110.65 | 111.82 | 6.29 | 17.59x | 59.73 | 20.04 |
+| B384 | HMX heads | 149.46 | 150.63 | 8.69 | 17.20x | 80.68 | 26.51 |
+| B448 | HMX heads | 192.01 | 193.45 | 10.41 | 18.45x | 103.88 | 33.16 |
+| B512 | HMX heads | 257.87 | 260.27 | 14.53 | 17.75x | 142.04 | 43.76 |
+| B640 | HMX heads | 398.05 | 403.91 | 21.44 | 18.56x | 215.14 | 64.78 |
+
+The last two columns sum separate HTP profile counters averaged over two submissions. Batch totals are excluded. The matrix subset includes fused matrix-add operations and is already included in the previous column. These numbers help size the work and cannot predict a rewritten backend's latency. At B512, removing every flash operation would still leave about 142 ms of profiled work against a 14.53 ms budget. Matrix kernels alone took about 44 ms. A useful next milestone would require signed integer matrix kernels and fewer layout, normalization and activation passes together. Keep this path for small kernel studies. Revisit integration only after a full device graph is competitive at matched output quality.
+
+The fifth layout, **Bias + softmax**, explicitly adds the same half-precision positional prior after converting it to FP32, then normalizes flat 64-key rows. This sidesteps the rejected masked operator. The upstream planner accepted all ten grids. A three-call CPU diagnostic was slower on every grid than HMX heads layout on the same CPU, and B384 peaked at 0.01000047 difference, just outside the experimental gate. Signed device discovery was denied in the test environment. This layout has no new device timing. Use the unattended desktop sweep above to measure it. The status view now uses confirmation timings and shows the gap to QNN.
 
 ### Signed device profile at 512x288
 

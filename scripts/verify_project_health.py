@@ -20,6 +20,7 @@ import argparse
 import json
 import math
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -76,6 +77,25 @@ def check_dependency_auditor() -> None:
         assert r.remedy_url.startswith("https://"), f"Missing https:// remedy_url on {r.key}: {r}"
         assert r.remedy_url in formatted, f"Remedy URL for {r.key} missing from formatted output"
     print(f"[PASS] Dependency, driver, & QAIRT runtime version auditor verified ({len(live_res)} live checks + remedy URLs).")
+
+
+def check_git_candidates(root: Path) -> None:
+    """Check what a commit could include, even when a staged file was edited again."""
+    from scripts.build_portable_dist import audit_public_source, check_public_name
+
+    def names(*args: str) -> list[str]:
+        raw = subprocess.check_output(["git", *args, "-z", "--"], cwd=root)
+        return [name.decode("utf-8") for name in raw.split(b"\0") if name]
+
+    for rel in names("ls-files", "--cached", "--others", "--exclude-standard"):
+        path = root / rel
+        if path.is_symlink():
+            raise RuntimeError(f"Linked Git entry: {rel}")
+        if path.is_file():
+            audit_public_source(rel, path)
+    for rel in names("diff", "--cached", "--name-only", "--diff-filter=ACMRT"):
+        check_public_name(rel)
+        audit_public_source(rel, subprocess.check_output(["git", "cat-file", "blob", ":" + rel], cwd=root))
 
 
 def check_repo_hygiene() -> None:
@@ -148,6 +168,9 @@ def check_repo_hygiene() -> None:
             if personal_pat.search(p.read_text(encoding="utf-8", errors="ignore")):
                 personal_hits.append(str(p.relative_to(ROOT)))
     assert not personal_hits, f"Hardcoded personal user-profile path found in: {personal_hits[:10]}"
+    if (ROOT / ".git").exists() and shutil.which("git"):
+        check_git_candidates(ROOT)
+        print("[PASS] Git index and non-ignored working files checked.")
     print("[PASS] Repository hygiene, zero-weight guards, & public release cleanliness verified.")
 
 

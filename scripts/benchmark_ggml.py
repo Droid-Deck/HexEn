@@ -23,12 +23,19 @@ CASES = {
     "ffn_silu": ("whole","silu","early","fp16"),
     "attn_plain": ("whole","silu","attention","plain"),
     "attn_masked": ("whole","silu","attention","masked"),
+    "attn_blocked": ("whole","silu","attention","blocked"),
+    "attn_flat": ("whole","silu","attention","flat"),
+    "attn_batch": ("whole","silu","attention","batch"),
     "attn_flash": ("whole","silu","attention","flash"),
 }
 
 
 def run_case(backend, exe, folder, env, name, rows, buf):
     schedule, activation, kind, variant = CASES[name]
+    # These inputs change on every transfer. Repacking leaf K/V as immutable
+    # tiled weights corrupts the second and subsequent raw uploads.
+    if kind=="attention" and backend!="cpu":
+        env = dict(env, GGML_HEXAGON_RT_REPACK="0")
     cmd = [exe,folder,backend,schedule,str(rows),"f16",activation,kind,variant]
     p = subprocess.run(cmd,cwd=gx.OUT,env=env,input=buf,capture_output=True,timeout=120)
     err = p.stderr.decode(errors="replace")
@@ -38,11 +45,14 @@ def run_case(backend, exe, folder, env, name, rows, buf):
         report = json.loads(p.stdout)
     except ValueError as exc:
         raise RuntimeError(f"{backend} {name} exited {p.returncode}. {err[-250:]}") from exc
-    if report["backend"] != backend:
+    if report["backend"] != backend or (backend=="hexagon" and report.get("registry")!="HTP"):
         raise RuntimeError("Backend substitution")
     trial = report["trials"][-1]
     if not trial["supported"]:
         return {"unsupported":[k for k,v in trial["operations"].items() if not v]}
+    if p.returncode==2 and trial.get("smoke_pass") is False and kind=="attention":
+        return {"rejected":"peak error","max_abs_error":trial["max_abs_error"],
+                "resident":trial["resident"],"with_transfers":trial["with_transfers"]}
     if p.returncode:
         raise RuntimeError(f"{name} failed with code {p.returncode}, max error {trial.get('max_abs_error')}")
     if backend=="plan":
@@ -56,6 +66,11 @@ def run_case(backend, exe, folder, env, name, rows, buf):
 
 
 def aggregate(samples):
+    rejected = [r for r in samples if "rejected" in r]
+    if rejected:
+        return dict(rejected="peak error",max_abs_error=max(r["max_abs_error"] for r in rejected),
+                    resident={metric:statistics.median(r["resident"][metric] for r in samples)
+                              for metric in ("median_us","p95_us")})
     if "unsupported" in samples[0]:
         return samples[0]
     ret = {}
@@ -65,6 +80,25 @@ def aggregate(samples):
     for metric in ("rmse","max_abs_error"):
         ret[metric] = max(s[metric] for s in samples)
     return ret
+
+
+def compare_block(bundle, rounds, rows=4096):
+    """Complete A512 B00 including both residuals, FFN, QKV and output projection."""
+    from scripts import gguf_swin as swin
+    from scripts.tune_npu_strips import order
+    import numpy as np
+    raw = swin.export_block(bundle)
+    x = np.random.default_rng(312).normal(0,0.05,(rows,32)).astype("<f4")
+    ref = swin.reference(x,*swin.unpack(raw))
+    records = {k:[] for k in ("batch","flash","plain")}
+    for i in range(rounds):
+        for mode in order(list(records),i):
+            report,y = swin.run(raw,x,"hexagon",mode,activation="silu")
+            trial = report["trials"][0]
+            records[mode].append({k:trial[k] for k in ("resident","with_transfers")} |
+                                 swin.compare_output(y,ref))
+    return dict(ggml={m:aggregate(samples) for m,samples in records.items()},
+                qnn=benchmark_qnn(bundle,rows,gx.OUT,"block",rounds))
 
 
 def benchmark(args):
@@ -84,6 +118,7 @@ def benchmark(args):
                   scheduler=gx.PLAN_REV if args.plan else None, rounds=args.rounds, iterations=50,
                   input="local BGRA" if args.frame else "seeded stress",
                   controls={k:v for k,v in (plan_env if args.plan else env).items() if k.startswith("GGML_HEXAGON_")},
+                  attention_rt_repack=0 if args.backend!="cpu" else None,
                   qnn_input="patterned U16" if args.qnn else None, sizes={})
     with tempfile.NamedTemporaryFile(dir=gx.OUT,prefix=f"bench_{args.backend}_",suffix=".json",delete=False) as f:
         path=Path(f.name)
@@ -110,7 +145,9 @@ def benchmark(args):
                 save(path,report)
             for name in cases:
                 s=entry["summary"][name]=aggregate(entry["samples"][name])
-                if "unsupported" in s:
+                if "rejected" in s:
+                    print(rows,name,"rejected",s,flush=True)
+                elif "unsupported" in s:
                     print(rows,name,"unsupported",s["unsupported"])
                 else:
                     print(f"{rows:5} {name:13} resident {s['resident']['median_us']:8.1f}  p95 {s['resident']['p95_us']:8.1f}"
@@ -124,6 +161,9 @@ def benchmark(args):
                     print(f"{rows:5} QNN {kernel:9} resident {entry['qnn'][kernel]['median_us']:8.1f}"
                           f"  p95 {entry['qnn'][kernel]['p95_us']:8.1f}",flush=True)
             save(path,report)
+        if args.block:
+            report["block"] = compare_block(bundle,args.rounds)
+            print("A512 4096-row block",report["block"],flush=True)
         report["complete"]=True
     except Exception as exc:
         report["error"]=str(exc)
@@ -142,6 +182,7 @@ def main():
     ap.add_argument("--frame",type=Path,help="One local 2880x1800 BGRA file")
     ap.add_argument("--rounds",type=int,default=3)
     ap.add_argument("--plan",action="store_true",help="Also inspect the upstream V81 host scheduler")
+    ap.add_argument("--block",action="store_true",help="Also time the 4096-row A512 block on HTP and QNN")
     ap.add_argument("--qnn",action="store_true",help="Benchmark the isolated U16 shapes on the real NPU")
     ap.add_argument("--fetch",action="store_true",help="Allow fetching missing pinned packages")
     ap.add_argument("--fa",type=int,choices=(1,2,3),default=2,help="FlashAttention preference, 1 HVX, 2 FP16 HMX, 3 integer where eligible")
@@ -150,10 +191,13 @@ def main():
     ap.add_argument("--vtcm-mib",type=int,choices=(0,4,6,8),default=8)
     ap.add_argument("--power",choices=gx.POWERS,default="burst")
     args=ap.parse_args()
-    if any(x<512 or x>8192 or x%512 for x in args.rows) or len(set(args.rows))!=len(args.rows):
-        ap.error("Use distinct multiples of 512 from 512 to 8192")
+    unit = 64 if args.kernel=="attn" else 512
+    if any(x<unit or x>8192 or x%unit for x in args.rows) or len(set(args.rows))!=len(args.rows):
+        ap.error("Use distinct bands up to 8192, multiples of 64 for attention or 512 otherwise")
     if args.rounds<1:
         ap.error("At least one round is required")
+    if args.block and args.backend!="hexagon":
+        ap.error("--block requires --backend hexagon")
     benchmark(args)
 
 

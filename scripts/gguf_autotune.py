@@ -21,6 +21,7 @@ CANDIDATES = {
     "HVX batch": ("batch", 1),
     "HMX heads": ("flash", 2),
     "Explicit C32": ("plain", 2),
+    "Bias + softmax": ("bias", 2),
 }
 PEAK_LIMIT = 0.01
 ERRORS = (OSError, RuntimeError, ValueError, subprocess.SubprocessError)
@@ -147,6 +148,24 @@ def number(v,places=2):
     return "-" if v is None else f"{v:.{places}f}"
 
 
+def performance_gap(grid):
+    """Use confirmed latencies when available. Counters are a separate diagnostic."""
+    best = grid["winner"]
+    row = grid.get("confirmation", {}).get(best)
+    if not row or row["status"] != "checked":
+        row = grid["trials"][best]
+    qnn = row["qnn"]
+    if not qnn or qnn <= 0:
+        return None
+    ms = grid.get("profiles", {}).get(best, {}).get("ms", {})
+    result = dict(median=row["median"], p95=row["p95"], qnn=qnn, multiple=row["median"] / qnn)
+    # Only flash configurations have complete attention accounting by op name.
+    if ms.get("FLASH_ATTN_EXT") and best in (BASE, "HMX heads", "HVX batch"):
+        result["non_flash_ms"] = sum(t for op, t in ms.items() if op != "FLASH_ATTN_EXT")
+        result["matmul_ms"] = sum(t for op, t in ms.items() if op.startswith("MUL_MAT"))
+    return result
+
+
 def summary(data):
     yield f"HexEn {data['backend']} | {data['status']} | {data['progress']} | {data['updated']}"
     if data.get("error"):
@@ -155,10 +174,15 @@ def summary(data):
         if g.get("error"):
             yield case+" "+g["error"]
         elif "winner" in g:
-            rows = g["trials"]
-            best = g["winner"]
-            yield (f"{case}  QNN {rows[BASE]['qnn']:.2f} ms  baseline {rows[BASE]['median']:.2f} ms  "
-                   f"{best} {rows[best]['median']:.2f} ms")
+            gap = performance_gap(g)
+            if not gap:
+                yield case+" missing QNN timing"
+                continue
+            yield (f"{case}  {g['winner']} {gap['median']:.2f} ms, p95 {gap['p95']:.2f} ms  "
+                   f"{gap['multiple']:.2f}x saved QNN time ({gap['qnn']:.2f} ms)")
+            if "non_flash_ms" in gap:
+                yield (f"  Separate profile excluding flash {gap['non_flash_ms']:.2f} ms, "
+                       f"including {gap['matmul_ms']:.2f} ms of matrix kernels")
         else:
             yield case+" "+g["status"]
 
@@ -172,6 +196,7 @@ def dashboard(data):
         parts.append('<meta http-equiv="refresh" content="10">')
     parts += ["<h1>HexEn · GGML sweep</h1>","<pre>"+escape("\n".join(summary(data)))+"</pre>",
               "<p>Experimental only. No settings applied. Times are resident milliseconds. "
+              "QNN times are historical. Profile sums exclude batch totals and can differ from elapsed time. "
               "Peak compares with the original HTP output. RGB RMSE and temporal sigmoid MAE compare with QNN.</p>"]
     for case,g in data["grids"].items():
         parts.append(f"<h2>{escape(case)}</h2>")

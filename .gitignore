@@ -22,6 +22,11 @@ dist/
 bin/
 models/*
 hexen-import-*/
+.hexen-stage-*/
+.hexen-previous-*/
+*.bgra
+*.rgba
+*.u16
 !models/README.md
 
 # Compiled binaries, crash dumps, & weight/tensor artifacts anywhere in tree
@@ -38,4 +43,33 @@ hexen-import-*/
 *.f32
 *.onnx
 *.gguf
+*.safetensors
+*.ckpt
+*.pth
+*.pt
+*.tflite
+*.dlc
+*.u8
+*.rgb
+*.bgr
+*.nv12
+*.yuv
+*.exr
+*.dds
+*.bmp
+*.tif
+*.tiff
+*.jpg
+*.jpeg
+*.png
+*.gif
+*.webp
+*.avif
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.webm
+# Keep intentional public artwork visible for review.
+!docs/images/*.png
 overlay_prefs.json

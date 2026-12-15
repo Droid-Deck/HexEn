@@ -7,10 +7,15 @@ results from ``--test-overlay-features``.
 from __future__ import annotations
 
 import json
+import io
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
+
+from scripts import run_universal_overlay as launcher
 
 ROOT = Path(__file__).resolve().parent.parent
 NATIVE_DIR = ROOT / "native"
@@ -18,6 +23,29 @@ SCRIPTS_DIR = ROOT / "scripts"
 
 
 class TestOverlayFeatures(unittest.TestCase):
+    def test_skyrim_fullscreen_hint_uses_display_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs = Path(tmp) / "SkyrimPrefs.ini"
+            self.assertFalse(launcher._skyrim_fullscreen_requested(prefs))
+            for mode, borderless, expected in [(1, 1, True), (1, 0, True), (0, 1, False), (0, 0, False)]:
+                for encoding in ("utf-8-sig", "utf-16"):
+                    raw = (f"[Display]\nbBorderless={borderless}\nbFull Screen = {mode} ; option\n"
+                           "; bFull Screen=1\n[Other]\nbFull Screen=1\n").encode(encoding)
+                    prefs.write_bytes(raw)
+                    self.assertEqual(launcher._skyrim_fullscreen_requested(prefs), expected)
+                    self.assertEqual(prefs.read_bytes(), raw)
+
+    def test_list_handles_unicode_titles_on_legacy_console(self):
+        window = dict(fullscreen=True, width=2880, height=1800, proc="Example.exe",
+                      title="Example\u200b", pid=123)
+        with io.TextIOWrapper(io.BytesIO(), encoding="cp1252") as console, \
+                patch("sys.stdout", console), patch("sys.argv", ["overlay", "--list"]), \
+                patch.object(launcher, "enumerate_windows", return_value=[window]):
+            self.assertEqual(launcher.main(), 0)
+            console.flush()
+            self.assertIn(b"Screen-size", console.buffer.getvalue())
+            self.assertIn(b"Example", console.buffer.getvalue())
+
     def test_headers_and_symbols_present(self) -> None:
         post_view_hpp = (NATIVE_DIR / "overlay_post_view.hpp").read_text(encoding="utf-8")
         for sym in (

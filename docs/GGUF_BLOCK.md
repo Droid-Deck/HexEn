@@ -1,5 +1,7 @@
 # HexEn GGUF block prototype
 
+The [December 14 hardware comparison](SOFTWARE_DISTILLATION.md#hardware-results) supersedes earlier device-access limitations for the tested A512 block and isolated attention configurations.
+
 For the complete 1x networks and stock ladder comparison, see [full GGML presets and QNN benchmarks](GGUF_FULL.md).
 
 ## Runtime boundary

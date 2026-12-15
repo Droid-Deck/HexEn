@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -20,7 +21,16 @@ import tempfile
 from scripts import npu_ffn
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGETS = {"b384": ("preset-b", 384, "b30"), "a512": ("preset-a", 512, "b70")}
+DEFAULT_TARGETS = ("b384", "a512")
+TARGETS = {"b384": ("preset-b", 384, "b30"), "a512": ("preset-a", 512, "b70"),
+           "a640": ("preset-a", 640, "b70"), "b512": ("preset-b", 512, "b30"),
+           "b448": ("preset-b", 448, "b30"), "b640": ("preset-b", 640, "b30")}
+
+
+def opt_level(target):
+    return 2 if target == "a640" else 3
+
+
 OPS = ("qs ks vs qr1 qt1 qr2 kr1 kt1 kr2 vr1 vt1 vr2 sc lg pr at u1 u2 u3").split()
 TYPES = (["StridedSlice"] * 3 + ["Reshape", "Transpose", "Reshape"] * 3 +
          ["MatMul", "ElementWiseAdd", "Softmax", "MatMul", "Reshape", "Transpose", "Reshape"])
@@ -51,6 +61,10 @@ def layout(rows, width):
 
 
 def partition(height, step):
+    if isinstance(step, list):
+        require(len(step) >= 2 and all(type(n) is int and n > 0 for n in step)
+                and sum(step) == height, "Invalid explicit strip partition")
+        return step.copy()
     require(0 < step < height, "Need at least two nonempty strips")
     return [min(step, height - start) for start in range(0, height, step)]
 
@@ -104,7 +118,7 @@ def inspect_block(nodes, tensors, block):
 def reschedule(nodes, tensors, block, step):
     first, end, old, width = inspect_block(nodes, tensors, block)
     sizes = partition(sum(old), step)
-    require(step * width <= 384, "Exceeds window limit")
+    require(max(sizes) * width <= 384, "Exceeds window limit")
     if sizes == old:
         return
     cat = nodes[end]
@@ -137,18 +151,24 @@ def load_graph(src):
             [line.split() for line in (src / "tensors.txt").read_text().splitlines()])
 
 
-def apply_plan(nodes, tensors, plan):
+def apply_plan(nodes, tensors, plan, src=None):
     for block, step in plan.items():
+        if block == "windows":
+            continue
         if block == "ffn":
             npu_ffn.transform(nodes, tensors, step)
         else:
             reschedule(nodes, tensors, block, step)
-    require(len(nodes) < 8000, "Schedule exceeds O=3 node budget")
+    if "windows" in plan:
+        from scripts.npu_windows import specialize
+        for block, mode in plan["windows"].items():
+            specialize(nodes, tensors, block, mode, src)
+    require(len(nodes) < 8000, "Schedule exceeds the strip tuner node budget")
 
 
 def emit_graph(src, dst, plan):
     nodes, tensors = load_graph(src)
-    apply_plan(nodes, tensors, plan)
+    apply_plan(nodes, tensors, plan, src)
     # Compact IDs after dropping obsolete strip outputs. Static files stay in
     # the original bundle, referenced relative to this trial's graph directory.
     used = sorted({i for n in nodes for i in n["inputs"] + n["outputs"]})
@@ -183,21 +203,28 @@ def prepare(bundle, directory, target, plan):
     if plan:
         emit_graph(src, path, plan)
     graph["graph"] = Path(os.path.relpath(path, ROOT)).as_posix()
-    s["graph_options"].update(vtcm_mb=8, opt_level=3, dcvs_burst=True,
+    s["graph_options"].update(vtcm_mb=8, opt_level=opt_level(target), dcvs_burst=True,
                               sleep_latency_us=10, hmx_timeout_us=30000, zero_copy_ion=True)
-    graph.setdefault("graph_options", {}).update(dlbc=True, opt_level=3)
+    graph.setdefault("graph_options", {}).update(dlbc=True, opt_level=opt_level(target))
     s["graph_options"]["rpc_polling_us"] = 1000
     s["graphs"] = [graph]
     s["bench_chains"] = []
     save(directory / "session.json", s)
 
+
 def plans(target, rows=None):
     """Choose a small factorial search or a caller's list of encoder/decoder pairs."""
     decoder = TARGETS[target][2]
-    defaults = {"b384": [(2, 3), (4, 2), (2, 2)], "a512": [(6, 4), (4, 5)]}
+    defaults = {"b384": [(2, 3), (4, 2), (2, 2)], "a512": [(6, 4), (4, 5)],
+                "a640": [(3, 4), (4, 4), (4, 2)], "b512": [(3, 4), (4, 4), (4, 2), (3, 5)],
+                "b448": [(4, 3), (2, 5), (4, 5), (4, 4), (2, 4), (3, 5)],
+                "b640": [(2, 4), (4, 4), (4, 2)]}
     result = {"stock": {}}
     for enc, dec in rows or defaults[target]:
         require(enc > 0 and dec > 0, "Expected positive encoder and decoder rows")
+        if target == "a640":
+            # Shifted decoder pads to 81 windows. Keep both strips within the O2 working set.
+            require(enc * 80 <= 384 and dec * 81 <= 384, "A640 allows at most four window rows")
         result[f"e{enc}d{dec}"] = {"b00": enc, decoder: dec}
     return result
 
@@ -211,7 +238,8 @@ def graph_info(bundle, target):
     src = bundle / "graphs" / info["name"]
     nodes, ts = load_graph(src)
     require(list(map(int, ts[0][7:11])) == [1, info["field"][1], res, 32], "Unexpected input size")
-    require(list(map(int, ts[-1][7:11])) == [1, info["field"][1], res, 4], "Unexpected output size")
+    output, = [t for t in ts if t[1] == "2"]
+    require(list(map(int, output[7:11])) == [1, info["field"][1], res, 4], "Unexpected output size")
     info["strips"] = {b: inspect_block(nodes, ts, b)[2] for b in ("b00", decoder)}
     return info
 
@@ -283,16 +311,11 @@ def infer(exe, env, home, info, inputs, folder):
 
 def rail_estimate(samples, window, runs, rail):
     """Estimate gross rail mJ per inference from sustained, in-window samples."""
-    from scripts.benchmark_sustained_session import integrate_rail_energy_j
-    begin, end = window
-    valid = [s for s in samples if begin <= s["ts"] <= end and
-             isinstance(s.get("power_mw"), dict) and s["power_mw"].get(rail, -1) >= 0]
-    if len(valid) < 3 or end <= begin:
+    from scripts.benchmark_sustained_session import window_power
+    stats = window_power(samples, window).get(rail)
+    if not stats or runs <= 0:
         return None
-    stats = integrate_rail_energy_j(valid, rail)
-    if stats["covered_s"] * 1000 < 0.8 * (end - begin) or stats["mean_w"] <= 0:
-        return None
-    return stats["mean_w"] * (end - begin) / runs
+    return stats["mean_w"] * (window[1] - window[0]) / runs
 
 
 def measure(exe, env, home, name, runs, index, sampler):
@@ -346,7 +369,22 @@ def check_plan(src, trial, plan):
     require(static_inputs(src, old_t) == static_inputs(trial, new_t), "Changed static tensor bindings")
     require((src / "axis_scales.json").read_bytes() == (trial / "axis_scales.json").read_bytes(),
             "Changed per-axis scales")
+    if "windows" in plan:
+        # Rebuild from the immutable source, including ID compaction and all quantizers.
+        from scripts.npu_windows import verify
+        with tempfile.TemporaryDirectory(dir=trial.parent) as tmp:
+            path = Path(tmp)
+            emit_graph(src, path, plan)
+            require(load_graph(path) == (new_n, new_t), "Window specialization changed")
+        for block in plan["windows"]:
+            first, end, before, width = inspect_block(old_n, old_t, block)
+            after = partition(sum(before), plan[block]) if block in plan else before
+            verify(old_n, old_t, block, after, width)
+            if before != after:
+                fp32_strip_check(before, after, width)
     for block in plan:
+        if block == "windows" or block in plan.get("windows", {}):
+            continue
         if block == "ffn":
             npu_ffn.verify(old_n, old_t, new_n, new_t, plan[block])
             continue
@@ -403,11 +441,19 @@ def compile_trial(bundle, target, home, key, plan, exe, env):
     report = read(home / "compile.json")
     htp = report["compiled_htp"][name]
     require(htp["vtcm_MB"] == 8 * 1024**2 and htp["hvx_threads"] == 8 and
-            htp["optimization_level"] == 3 and htp["dlbc"] == 1,
+            htp["optimization_level"] == opt_level(target) and htp["dlbc"] == 1,
             "Unexpected compiler settings for this target")
     nodes, tensors = load_graph(home / "graph" if plan else src)
     blocks = ("b00", TARGETS[target][2])
-    strips = {b: inspect_block(nodes, tensors, b)[2] for b in blocks}
+    strips = {}
+    for b in blocks:
+        if b in plan.get("windows", {}):
+            strips[b] = [int(tensors[n["outputs"][0]][8])
+                         for n in nodes if n["name"].startswith(b + "_h0s") and n["name"].endswith("_sc")]
+            width = inspect_block(*load_graph(src), b)[3]
+            strips[b] = [v // width for v in strips[b]]
+        else:
+            strips[b] = inspect_block(nodes, tensors, b)[2]
     score = {n["name"]: tensors[n["outputs"][0]] for n in nodes
              if n["name"].startswith(blocks) and n["name"].endswith("_sc")}
     peak = {b: max(math.prod(map(int, t[7:11])) * int(t[2]) // 8
@@ -511,7 +557,19 @@ def write_summary(root, report):
             exact = report["inputs"] - len(row["mismatched_probes"])
             io = sum(b["slice_bytes"] + b["join_bytes"] for b in row["logical"]["bands"].values())
             lines.append(f"| {label} | {sizes} | {io / 2**20:.3f} | `{peak['graph']['at']}` | {exact}/{report['inputs']} |")
+    if report.get("render_check", {}).get("presets"):
+        check = report["render_check"]
+        status = "matched" if check["exact"] else "differed"
+        lines.extend(["", f"Full-resolution renders ({', '.join(check['presets'])}) {status} on "
+                      f"{check['frames_per_preset']} images per preset."])
     (root / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def standalone_presets(manifest, name):
+    # At 640 the two-pass presets depend on a smaller graph that is absent
+    # from a single-graph trial. Always use the actual ladder bindings.
+    return [p for p in manifest["presets"] if p["pass1"] == name and not p.get("tile_ref")
+            and (p["pass2"] == name if p["is_2x"] else not p.get("pass2"))]
 
 
 def stage_winner(bundle, home, report):
@@ -526,9 +584,7 @@ def stage_winner(bundle, home, report):
     graph["weights_file"] = Path(os.path.relpath(bundle / graph["weights_file"], home)).as_posix()
     graph["nodes"] = row["nodes"]
     manifest["graphs"] = [graph]
-    manifest["presets"] = [p for p in manifest["presets"]
-                           if p["pass1"] == name and (not p.get("pass2") or p["pass2"] == name)
-                           and not p.get("tile_ref")]
+    manifest["presets"] = standalone_presets(manifest, name)
     manifest["default_preset"] = next(p["id"] for p in manifest["presets"] if not p["is_2x"])
     output = home / "unified_manifest.json"
     if output.exists():
@@ -536,6 +592,40 @@ def stage_winner(bundle, home, report):
     else:
         save(output, manifest)
     return manifest["default_preset"]
+
+
+def verify_rendered_winner(bundle, home, frames_list, env):
+    """Compare full-resolution sequences with identical histories and no saved game captures."""
+    from scripts.run_universal_overlay import build_overlay
+    exe = build_overlay()
+    sources = [(frames_list.parent / line.strip()).resolve(strict=True)
+               for line in frames_list.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+    require(sources and all(p.stat().st_size == 2880 * 1800 * 4 for p in sources), "Bad BGRA input")
+    trial = read(home / "unified_manifest.json")
+    graph, = trial["graphs"]
+    bindings = standalone_presets(read(bundle / "unified_manifest.json"), graph["name"])
+    presets = [p["id"] for p in bindings]
+    require(bool(presets) and trial["presets"] == bindings and len(set(presets)) == len(presets),
+            "Trial does not cover the standalone presets in the installed ladder")
+    hashes = {}
+    for label, model in (("installed", bundle), ("trial", home)):
+        hashes[label] = {}
+        for preset in presets:
+            with tempfile.TemporaryDirectory(dir=home.parent) as tmp:
+                work = Path(tmp).resolve()
+                outputs = [work / f"{i}.bgra" for i in range(len(sources))]
+                frames = [dict(in_bgra=str(src), out_bgra=str(dst))
+                          for src, dst in zip(sources, outputs, strict=True)]
+                spec = work / "jobs.json"
+                save(spec, {"jobs": [dict(name=preset, preset=preset, frames=frames, temporal=.30,
+                                         native_mode=True, reset_temporal_per_frame=False)]})
+                subprocess.run([exe, "--config", model, "--threads", "8", "--render-batch", spec],
+                               env=env, cwd=ROOT, stdout=subprocess.DEVNULL, check=True,
+                               timeout=max(120, len(sources) * 3))
+                require(all(p.stat().st_size == 2880 * 1800 * 4 for p in outputs), "Short render")
+                hashes[label][preset] = [digest(p) for p in outputs]
+    return {"exact": hashes["installed"] == hashes["trial"], "frames_per_preset": len(sources),
+            "presets": presets, "hashes": hashes}
 
 
 def tune(args, target, bundle):
@@ -573,22 +663,29 @@ def tune(args, target, bundle):
     mode = "bands" if args.decoder_bands else "fusion" if args.fusion else "ffn" if args.ffn else ""
     reports = root / mode
     reports.mkdir(parents=True, exist_ok=True)
-    report = {"target": target, "source_sha256": key, "graph": info["name"], "ffn": bool(mode),
+    report = {"target": target, "opt_level": opt_level(target), "source_sha256": key, "graph": info["name"], "ffn": bool(mode),
               "mode": mode or "strip",
               "baseline_rows": info["strips"], "runs": args.runs, "rounds": args.rounds,
               "runtime": "sdk" if args.sdk_htp else "system", "trials": {}}
     trials = report["trials"]
     checkpoint = reports / "progress.json"
-    for label, plan in candidates.items():
-        try:
-            trials[label] = compile_trial(bundle, target, root / label, key, plan, exe, env)
-            print(f"  {label}: {trials[label]['spill_bytes']/2**20:.3f} MiB spill allocation", flush=True)
-        except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
-            if label == "stock":
-                raise
-            trials[label] = {"error": str(exc)}
-            print(f"  {label}: {exc}", file=sys.stderr)
-        save(checkpoint, report)
+    # Independent graphs may be finalized in parallel. Never overlap the timing
+    # or parity phases with a compiler job from this search.
+    def build(label):
+        return compile_trial(bundle, target, root / label, key, candidates[label], exe, env)
+
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        pending = {label: pool.submit(build, label) for label in candidates}
+        for label, job in pending.items():
+            try:
+                trials[label] = job.result()
+                print(f"  {label}: {trials[label]['spill_bytes']/2**20:.3f} MiB spill allocation", flush=True)
+            except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                if label == "stock":
+                    raise
+                trials[label] = {"error": str(exc)}
+                print(f"  {label}: {exc}", file=sys.stderr)
+            save(checkpoint, report)
     if args.compile_only:
         require(not any("error" in row for row in trials.values()), "One or more trials failed")
         return
@@ -623,7 +720,7 @@ def tune(args, target, bundle):
     available = sample_system_telemetry_once().get("power_mw", {})
     sampler = TelemetrySampler() if any(k in available for k in ("NPU", "SOC")) else None
     # Make a default round long enough for the 1 Hz sampler when accessible.
-    runs = args.runs or ({"b384": 1600, "a512": 270}[target] if sampler else 120)
+    runs = args.runs or ({"b384": 1600, "b448": 1200, "a512": 270, "a640": 100, "b512": 900, "b640": 600}[target] if sampler else 120)
     report["runs"] = runs
     report["sampled_rails"] = [k for k in ("NPU", "SOC") if k in available]
     try:
@@ -645,6 +742,32 @@ def tune(args, target, bundle):
     report["energy_complete"] = all(trials[k][rail] is not None for k in labels
                                     for rail in ("soc_mj", "npu_mj"))
     report["complete"] = not any("error" in row for row in trials.values())
+    staged = None
+    if args.stage_winner and report["complete"] and report["timing_pick"] != "stock":
+        home = root / report["timing_pick"]
+        marker = home / "unified_manifest.json"
+        existed = marker.exists()
+        preset = stage_winner(bundle, home, report)
+        if args.verify_render:
+            # A failed render must not leave a new launchable trial behind or
+            # remove an older manifest supplied by the user.
+            staged_hash = digest(marker)
+            try:
+                result = verify_rendered_winner(bundle, home, args.frames_list, env)
+                report["render_check"] = result
+                require(result["exact"], "Full-resolution render mismatch. Keep stock.")
+            except BaseException:
+                if not existed and marker.is_file() and digest(marker) == staged_hash:
+                    marker.unlink()
+                report["trials"][report["timing_pick"]]["rejected"].append("render verification failed")
+                report["timing_pick"] = "stock"
+                report["complete"] = False
+                save(reports / "summary.json", report)
+                write_summary(reports, report)
+                save(checkpoint, report)
+                raise
+            print(f"  Exact renders for {result['frames_per_preset']} inputs per preset")
+        staged = f'  Experimental single-graph overlay: --config "{home}" --preset {preset}'
     save(reports / "summary.json", report)
     write_summary(reports, report)
     save(checkpoint, report)
@@ -654,10 +777,8 @@ def tune(args, target, bundle):
             print(f"  {label}: {', '.join(row['rejected'])}")
     print(f"{target} timing pick: {report['timing_pick']}. Energy data complete: "
           f"{report['energy_complete']}. No installed files changed.", flush=True)
-    if args.stage_winner and report["complete"] and report["timing_pick"] != "stock":
-        home = root / report["timing_pick"]
-        preset = stage_winner(bundle, home, report)
-        print(f'  Experimental single-graph overlay: --config "{home}" --preset {preset}')
+    if staged:
+        print(staged)
     return report
 
 
@@ -671,23 +792,31 @@ def main():
     modes.add_argument("--ffn", action="store_true", help="Test FFN bands, decoder merge and skip lifetimes")
     modes.add_argument("--decoder-bands", action="store_true", help="Compare merged A512 FFN bands at 8/16/24/32 rows")
     modes.add_argument("--fusion", action="store_true", help="Carry decoder bands through attention projections")
+    ap.add_argument("--verify-render", action="store_true",
+                    help="Compare all standalone RGB-JBU renders to the installed ladder")
     ap.add_argument("--stage-winner", action="store_true",
                     help="Expose a timing winner via --config in its trial folder, using the source weights")
     ap.add_argument("--rows", nargs="+", help="Encoder,decoder pairs for one target, e.g. 2,3 4,2 2,2")
     ap.add_argument("--frames-list", type=Path, help="Optional 2880x1800 BGRA paths, one per line")
     ap.add_argument("--rounds", type=int, default=4, help="Even, at least four")
     ap.add_argument("--runs", type=int, help="Timed calls per round (auto for 1 Hz power sampling)")
+    ap.add_argument("--jobs", type=int, choices=range(1, 5), default=1,
+                    help="Parallel graph compiles only. Inference measurements stay serialized.")
     ap.add_argument("--compile-only", action="store_true")
     ap.add_argument("--list", action="store_true", help="Show schedules and node counts without compiling")
     args = ap.parse_args()
+    if args.verify_render and not (args.stage_winner and args.frames_list):
+        ap.error("--verify-render requires --stage-winner and --frames-list")
     if args.stage_winner and (args.list or args.compile_only):
         ap.error("--stage-winner requires a timing run")
     if args.decoder_bands and (args.target != "a512" or args.rows):
         ap.error("--decoder-bands requires --target a512 and cannot use --rows")
+    if (args.ffn or args.fusion) and args.target not in (*DEFAULT_TARGETS, "both"):
+        ap.error("FFN and fusion schedules require b384 or a512")
     if (args.ffn or args.fusion) and args.rows:
         ap.error("--ffn and --fusion use fixed controls and cannot be combined with --rows")
     if args.target == "both" and (args.bundle or args.rows):
-        ap.error("Use --target b384 or --target a512 with --bundle or --rows")
+        ap.error("Select one target with --bundle or --rows")
     if args.rounds < 4 or args.rounds % 2 or (args.runs is not None and args.runs < 20):
         ap.error("Use an even number of rounds >= 4 and at least 20 timed runs")
     if args.rows:
@@ -699,9 +828,9 @@ def main():
             ap.error("--rows expects positive integer pairs such as 2,3 4,2")
     from scripts.run_universal_overlay import resolve_default_bundle
     failed = False
-    for target in TARGETS if args.target == "both" else [args.target]:
+    for target in DEFAULT_TARGETS if args.target == "both" else [args.target]:
         try:
-            bundle = args.bundle or resolve_default_bundle("unified" if target == "b384" else "unified_preseta")
+            bundle = args.bundle or resolve_default_bundle("unified" if TARGETS[target][0] == "preset-b" else "unified_preseta")
             report = tune(args, target, bundle.resolve())
             if report and not report["complete"]:
                 failed = True

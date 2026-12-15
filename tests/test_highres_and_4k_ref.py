@@ -123,7 +123,9 @@ class TestHighResAnd4KRef(unittest.TestCase):
             "find_sync_checkbox_rect",
             "debug_paint_signature",
             "find_deadline_rect",
-            'DrawTextW(dc, b.kind == BtnKind::ToggleSync ? L"Sync" : L"NPU deadline"',
+            'b.kind == BtnKind::ToggleSync ? L"Sync" : L"NPU deadline"',
+            'L"Local motion compensation"',
+            'DrawTextW(dc, caption,',
             "case BtnKind::DeadlineRate:",
         ):
             self.assertIn(sym, panel_hpp)

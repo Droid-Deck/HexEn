@@ -16,7 +16,18 @@
 
 namespace overlay_extras {
 
+// Percentages travel together as a single atomic four-byte display snapshot.
+struct ImageTuning {
+    uint8_t lighting = 100, color = 100, detail = 100, highlights = 0;
+    bool operator==(ImageTuning b) const {
+        return lighting == b.lighting && color == b.color && detail == b.detail && highlights == b.highlights;
+    }
+    bool active() const { return !(*this == ImageTuning{}); }
+};
+static_assert(sizeof(ImageTuning) == 4);
+
 struct OverlayPostView {
+    ImageTuning image{};
     int split_mode = 0;   // 0=Off, 1=50%, 2=25%, 3=75%, 4=Cursor Wipe, 5=Cursor Loupe
     int split_x = 0;      // resolved vertical divider x for split_mode 1..4
     int cursor_x = 0;     // client-space cursor X for split_mode 4, 5

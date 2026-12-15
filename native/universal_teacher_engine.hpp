@@ -32,6 +32,7 @@
 
 #include "returnal_fast_pool.hpp"
 #include "overlay_post_view.hpp"
+#include "local_motion.hpp"
 
 namespace universal_teacher {
 
@@ -42,6 +43,7 @@ struct PublishedEffect {
     uint64_t source_seq = 0;
     uint64_t ready_seq = 0;
     double capture_ms = 0.0;
+    double capture_lead_ms = -1.0;
     uint64_t debug_edit_fnv1a = 0;
     uint64_t debug_proxy_fnv1a = 0;
 };
@@ -820,17 +822,29 @@ public:
         estimate_shift_data(edit_proxy.data(), cur_proxy.data(), out_dx, out_dy, false);
     }
 
-    // Return false on a hard cut. Match previous RGB to current RGB. Only history alignment uses the
-    // stricter acceptance test. The async display shift keeps its old policy.
+    // Match the immutable published edit with the frame about to be displayed.
+    // This is independent of filtering the producer's previous neural output.
+    bool align_display(const std::vector<float>& edit_proxy, ProxyView current,
+                       int& dx, int& dy, bool local = false) const {
+        dx = dy = 0;
+        const size_t need = size_t(grid_h_) * size_t(grid_w_) * 3;
+        if (edit_proxy.size() != need || current.size() != need) return !local && !temporal_reprojection_;
+        return estimate_shift_data(edit_proxy.data(), current.data(), dx, dy, local || temporal_reprojection_);
+    }
+
+    // Return false on a hard cut. Match previous RGB to current RGB.
     bool estimate_shift_data(const float* edit_proxy, const float* cur_proxy,
                              int& out_dx, int& out_dy, bool history) const {
 
         const int y_beg = grid_h_ / 8, y_end = grid_h_ - grid_h_ / 8;
         const int x_beg = grid_w_ / 8, x_end = grid_w_ - grid_w_ / 8;
         // 2D sparse verification (ensure global shift genuinely reduces 2D RGB SAD!)
-        auto sad2d = [&](int sdx, int sdy) -> float {
+        const int samples = std::max(0, (x_end - x_beg - 48 + 7) / 8) *
+                            std::max(0, (y_end - y_beg - 32 + 7) / 8);
+        auto sad2d = [&](int sdx, int sdy, float bound = 1e9f) -> float {
+            if (!samples) return 1e9f;
             float acc = 0.0f;
-            int cnt = 0;
+            const float limit = bound * float(samples);
             for (int y = y_beg + 16; y < y_end - 16; y += 8) {
                 const int sy = std::clamp(y - sdy, 0, grid_h_ - 1);
                 const float* pa = edit_proxy + size_t(sy) * grid_w_ * 3;
@@ -840,48 +854,58 @@ public:
                     acc += std::fabs(pa[sx * 3 + 0] - pb[x * 3 + 0]) +
                            std::fabs(pa[sx * 3 + 1] - pb[x * 3 + 1]) +
                            std::fabs(pa[sx * 3 + 2] - pb[x * 3 + 2]);
-                    ++cnt;
                 }
+                // Remaining terms are nonnegative. Check the original division
+                // before pruning to preserve its rounding at ties.
+                if (acc >= limit && acc / float(samples) >= bound) return bound;
             }
-            return cnt > 0 ? acc / float(cnt) : 1e9f;
+            return acc / float(samples);
         };
         const float original = history ? sad2d(0, 0) : 0.0f;
         if (history && (original < 0.003f || original >= 1e9f)) return true;
 
-        // Build 1D horizontal and vertical mean-luma profiles (subsampled 2x for ~0.04 ms speed)
-        // Stack-allocated when grid <= 1024 (zero per-frame heap allocations at 120 Hz!)
-        float col_a_stk[1024], col_b_stk[1024], row_a_stk[1024], row_b_stk[1024];
-        std::vector<float> col_a_heap, col_b_heap, row_a_heap, row_b_heap;
-        float* col_a = col_a_stk;
-        float* col_b = col_b_stk;
-        float* row_a = row_a_stk;
-        float* row_b = row_b_stk;
-        if (fast_host_pipeline_ && grid_w_ <= 1024 && grid_h_ <= 1024) {
-            std::memset(col_a_stk, 0, size_t(grid_w_) * sizeof(float));
-            std::memset(col_b_stk, 0, size_t(grid_w_) * sizeof(float));
-            std::memset(row_a_stk, 0, size_t(grid_h_) * sizeof(float));
-            std::memset(row_b_stk, 0, size_t(grid_h_) * sizeof(float));
-        } else {
-            col_a_heap.assign(size_t(grid_w_), 0.0f);
-            col_b_heap.assign(size_t(grid_w_), 0.0f);
-            row_a_heap.assign(size_t(grid_h_), 0.0f);
-            row_b_heap.assign(size_t(grid_h_), 0.0f);
-            col_a = col_a_heap.data();
-            col_b = col_b_heap.data();
-            row_a = row_a_heap.data();
-            row_b = row_b_heap.data();
-        }
-        for (int y = y_beg; y < y_end; y += 2) {
-            const float* pa = edit_proxy + size_t(y) * grid_w_ * 3;
-            const float* pb = cur_proxy + size_t(y) * grid_w_ * 3;
-            float ra = 0.0f, rb = 0.0f;
-            for (int x = x_beg; x < x_end; x += 2) {
-                const float la = 0.25f * pa[x * 3 + 0] + 0.50f * pa[x * 3 + 1] + 0.25f * pa[x * 3 + 2];
-                const float lb = 0.25f * pb[x * 3 + 0] + 0.50f * pb[x * 3 + 1] + 0.25f * pb[x * 3 + 2];
-                col_a[x] += la; col_b[x] += lb;
+        // Pack the stride-two profiles contiguously. Deinterleave eight input
+        // pixels with NEON but keep the original FP32 row reduction order.
+        const int nx = (x_end - x_beg + 1) / 2, ny = (y_end - y_beg + 1) / 2;
+        alignas(16) float scratch[4 * 512];
+        std::vector<float> extra;
+        if (nx + ny > 1024) extra.resize(2 * (nx + ny));
+        float* col_a = extra.empty() ? scratch : extra.data();
+        float* col_b = col_a + nx;
+        float* row_a = col_b + nx;
+        float* row_b = row_a + ny;
+        std::fill_n(col_a, 2 * nx, 0.f);
+        auto luma4 = [](const float* p) {
+            const auto a = vld3q_f32(p), b = vld3q_f32(p + 12);
+            const auto red = vuzp1q_f32(a.val[0], b.val[0]);
+            const auto green = vuzp1q_f32(a.val[1], b.val[1]);
+            const auto blue = vuzp1q_f32(a.val[2], b.val[2]);
+            return vaddq_f32(vaddq_f32(vmulq_n_f32(red, .25f), vmulq_n_f32(green, .5f)),
+                             vmulq_n_f32(blue, .25f));
+        };
+        auto accumulate4 = [](float sum, float32x4_t v) {
+            return (((sum + v[0]) + v[1]) + v[2]) + v[3];
+        };
+        for (int j = 0; j < ny; ++j) {
+            const size_t start = (size_t(y_beg + 2*j) * grid_w_ + x_beg) * 3;
+            const float* pa = edit_proxy + start;
+            const float* pb = cur_proxy + start;
+            float ra = 0.f, rb = 0.f;
+            int i = 0;
+            for (; i + 4 <= nx && x_beg + 2*i + 8 <= grid_w_; i += 4) {
+                const auto la = luma4(pa + 6*i), lb = luma4(pb + 6*i);
+                vst1q_f32(col_a+i, vaddq_f32(vld1q_f32(col_a+i), la));
+                vst1q_f32(col_b+i, vaddq_f32(vld1q_f32(col_b+i), lb));
+                ra = accumulate4(ra, la);
+                rb = accumulate4(rb, lb);
+            }
+            for (; i < nx; ++i) {
+                const float la = .25f*pa[6*i] + .5f*pa[6*i+1] + .25f*pa[6*i+2];
+                const float lb = .25f*pb[6*i] + .5f*pb[6*i+1] + .25f*pb[6*i+2];
+                col_a[i] += la; col_b[i] += lb;
                 ra += la; rb += lb;
             }
-            row_a[y] = ra; row_b[y] = rb;
+            row_a[j] = ra; row_b[j] = rb;
         }
         // High-pass (1st difference) so illumination changes don't bias shift matching
         auto best_1d = [](const float* a, const float* b,
@@ -909,8 +933,8 @@ public:
             // Require clear >= 15% improvement over zero shift to avoid jitter on static frames
             return (best < s0 * 0.85f) ? best_s : 0;
         };
-        const int dx = best_1d(col_a, col_b, x_beg, x_end, 2, 24);
-        const int dy = best_1d(row_a, row_b, y_beg, y_end, 2, 16);
+        const int dx = 2 * best_1d(col_a, col_b, 0, nx, 1, 12);
+        const int dy = 2 * best_1d(row_a, row_b, 0, ny, 1, 8);
         if (!history && dx == 0 && dy == 0) return true;
 
         if (history) {
@@ -921,36 +945,50 @@ public:
             for (int y = dy - 1; y <= dy + 1; ++y) {
                 for (int x = dx - 1; x <= dx + 1; ++x) {
                     if ((!x && !y) || std::abs(x) > 24 || std::abs(y) > 16) continue;
-                    const float cost = sad2d(x, y);
+                    const float cost = sad2d(x, y, best);
                     if (cost < best) { best = cost; bx = x; by = y; }
                 }
             }
-            // The stride-two profile can miss odd translations on fine detail.
-            // If it failed, shortlist one small pan from eight spread-out points
-            // and validate it against the full sparse RGB grid before use.
+            // Odd pans on fine detail can defeat stride-two profiles. Try the
+            // small search first. A wider search requires twice the accuracy.
+            // The grid size checks keep all eight landmarks inside the image.
             const float threshold = std::min(0.06f, original * 0.50f);
-            if (best >= threshold && grid_w_ >= 96 && grid_h_ >= 64) {
-                float limit = 8.0f * threshold;
+            auto shortlist = [&](bool wide, float gate) {
+                const int xmax = wide ? 24 : 8, ymax = wide ? 16 : 6;
+                int samples_at[8];
+                for (int k = 0; k < 8; ++k) {
+                    const int row = wide ? (k * 5 + 2) % 8 : (k * 3) % 8;
+                    const int px = grid_w_ * (2 * k + 3) / 20;
+                    const int py = grid_h_ * (2 * row + 3) / 20;
+                    samples_at[k] = (py * grid_w_ + px) * 3;
+                }
+                float limit = 8.0f * gate;
                 int tx = 0, ty = 0;
-                for (int y = -6; y <= 6; ++y) {
-                    for (int x = -8; x <= 8; ++x) {
-                        if (!x && !y) continue;
+                for (int y = -ymax; y <= ymax && limit > 0; ++y) {
+                    for (int x = -xmax; x <= xmax && limit > 0; ++x) {
+                        if (wide ? (std::abs(x) <= 8 && std::abs(y) <= 6) : (!x && !y)) continue;
+                        const int offset = (y * grid_w_ + x) * 3;
                         float cost = 0.f;
                         for (int k = 0; k < 8 && cost < limit; ++k) {
-                            const int px = grid_w_ * (2 * k + 3) / 20;
-                            const int py = grid_h_ * (2 * ((k * 3) % 8) + 3) / 20;
-                            const float* a = edit_proxy + ((py-y)*grid_w_ + px-x)*3;
-                            const float* b = cur_proxy + (py*grid_w_ + px)*3;
+                            const float* a = edit_proxy + (samples_at[k] - offset);
+                            const float* b = cur_proxy + samples_at[k];
                             cost += std::fabs(a[0]-b[0]) + std::fabs(a[1]-b[1]) + std::fabs(a[2]-b[2]);
                         }
                         if (cost < limit) { limit = cost; tx = x; ty = y; }
                     }
                 }
                 if (tx || ty) {
-                    const float cost = sad2d(tx, ty);
-                    if (cost < best) { best = cost; bx = tx; by = ty; }
+                    // A landmark match alone is never sufficient. Preserve the
+                    // original cut decision for small, uncertain translations.
+                    const float bound = wide ? gate : best;
+                    const float cost = sad2d(tx, ty, bound);
+                    if (cost < bound) { best = cost; bx = tx; by = ty; }
                 }
-            }
+            };
+            if (best >= threshold && grid_w_ >= 96 && grid_h_ >= 64)
+                shortlist(false, threshold);
+            if (best >= threshold && grid_w_ >= 192 && grid_h_ >= 128)
+                shortlist(true, threshold * 0.5f);
             if (best < threshold) {
                 out_dx = bx;
                 out_dy = by;
@@ -974,9 +1012,19 @@ public:
                       float strength_scale, float boost, bool edge_aware_jbu,
                       int shift_dx, int shift_dy,
                       returnal_fast::ThreadPool& pool, int split_x = 0,
-                      const overlay_extras::OverlayPostView* post_view = nullptr) const {
+                      const overlay_extras::OverlayPostView* post_view = nullptr,
+                      bool accept_edit = true, const LocalMotion* motion = nullptr) const {
+        if (!accept_edit) {
+            // No old-scene pixels, including in the loupe or comparison snapshot.
+            const int bytes = src_w_ * 4;
+            pool.parallel_for([&](int band, int bands) {
+                for (int y = src_h_ * band / bands; y < src_h_ * (band + 1) / bands; ++y)
+                    std::memcpy(dst_bgra + size_t(y) * dst_pitch, src_bgra + size_t(y) * src_pitch, bytes);
+            });
+            return;
+        }
         compose_arrays(edit_grid.data(), edit_proxy.data(), src_bgra, src_pitch, dst_bgra, dst_pitch,
-                       strength_scale, boost, edge_aware_jbu, shift_dx, shift_dy, pool, split_x, post_view);
+                       strength_scale, boost, edge_aware_jbu, shift_dx, shift_dy, pool, split_x, post_view, motion);
     }
 
     // Slot-explicit front end (Pure-Hexagon: tiny ~0.3 ms lift only; Hybrid: b00..b02 + down0)
@@ -1364,13 +1412,82 @@ public:
                        strength_scale, boost, edge_aware_jbu, 0, 0, pool, split_x, post_view);
     }
 
+private:
+    // Filter a signed, already motion-aligned row as it enters the compositor
+    // cache. Each band owns one RGB row and a padded vertical luma row.
+    // No full-grid copy, extra thread-pool dispatch or mutation of history.
+    void tune_row(const float* edit, const float* src, const LocalMotion* motion, int y,
+                  overlay_extras::ImageTuning t, float* dst) const {
+        const int w=grid_w_, stride=3*w;
+        const float color = .01f*t.color, detail = .01f*t.detail;
+        const float low = .01f*(int(t.lighting) - int(t.detail));
+        const float guard = .01f*t.highlights;
+        auto row = [&](int gy) {
+            return motion ? motion->row(edit,gy,stride,false) : edit + size_t(gy)*stride;
+        };
+        auto luma = [](const float* p) { return (p[0]+p[2]+2*p[1])*.25f; };
+        auto luma4 = [](float32x4x3_t e) {
+            return vmulq_n_f32(vfmaq_n_f32(vaddq_f32(e.val[0],e.val[2]),e.val[1],2.f),.25f);
+        };
+        const float* p = row(y);
+        float* mid = dst+stride+1;
+        if (low != 0) {
+            const auto* up = row(std::max(0,y-1));
+            const auto* down = row(std::min(grid_h_-1,y+1));
+            int x=0;
+            for (; x+4<=w; x+=4) {
+                const auto a=luma4(vld3q_f32(up+3*x)), b=luma4(vld3q_f32(p+3*x)), c=luma4(vld3q_f32(down+3*x));
+                vst1q_f32(mid+x,vmulq_n_f32(vfmaq_n_f32(vaddq_f32(a,c),b,2.f),.25f));
+            }
+            for (; x<w; ++x) mid[x]=.25f*(luma(up+3*x)+2*luma(p+3*x)+luma(down+3*x));
+            mid[-1]=mid[0];
+            mid[w]=mid[w-1];
+        }
+        int x=0;
+        for (; x+4<=w; x+=4) {
+            auto e=vld3q_f32(p+3*x);
+            auto gray=vmulq_n_f32(luma4(e),detail-color);
+            if (low) {
+                auto sum=vfmaq_n_f32(vaddq_f32(vld1q_f32(mid+x-1),vld1q_f32(mid+x+1)),vld1q_f32(mid+x),2.f);
+                gray=vfmaq_n_f32(gray,sum,low*.25f);
+            }
+            auto protect=vdupq_n_f32(0);
+            if (guard) {
+                const auto base=vld3q_f32(src+3*x);
+                const auto peak=vmaxq_f32(base.val[0],vmaxq_f32(base.val[1],base.val[2]));
+                protect=vmulq_n_f32(vminq_f32(vdupq_n_f32(1),vmaxq_f32(vdupq_n_f32(0),
+                    vfmaq_n_f32(vdupq_n_f32(-4),peak,5.f))),guard);
+            }
+            for (auto& channel : e.val) {
+                channel=vfmaq_n_f32(gray,channel,color);
+                if (guard) channel=vfmsq_f32(channel,vmaxq_f32(channel,vdupq_n_f32(0)),protect);
+            }
+            vst3q_f32(dst+3*x,e);
+        }
+        for (; x<w; ++x) {
+            float gray=(detail-color)*luma(p+3*x);
+            if (low) gray+=(mid[x-1]+2*mid[x]+mid[x+1])*low*.25f;
+            const auto* q=src+3*x;
+            const float protect=guard*std::clamp(5*std::max({q[0],q[1],q[2]})-4,0.f,1.f);
+            for (int k=0;k<3;++k) {
+                float value=gray+p[3*x+k]*color;
+                dst[3*x+k]=value-std::max(value,0.f)*protect;
+            }
+        }
+    }
+
+public:
     void compose_arrays(const float* edit_ptr, const float* proxy_ptr,
                         const uint8_t* src_bgra, int src_pitch,
                         uint8_t* dst_bgra, int dst_pitch,
                         float strength_scale, float boost, bool edge_aware_jbu,
                         int shift_dx, int shift_dy,
                         returnal_fast::ThreadPool& pool, int split_x = 0,
-                        const overlay_extras::OverlayPostView* post_view = nullptr) const {
+                        const overlay_extras::OverlayPostView* post_view = nullptr,
+                        const LocalMotion* motion = nullptr) const {
+        const bool tuned = post_view && post_view->image.active();
+        const size_t row_pitch = size_t(grid_w_)*4 + 32;
+        if (tuned) tuned_rows_.resize(size_t(pool.size())*row_pitch);
         const float gain = strength_scale * boost;
         const int pad_w = (src_w_ + 7) & ~7;
         const bool pv_full = (post_view != nullptr && post_view->needs_full_row_enhance());
@@ -1436,6 +1553,13 @@ public:
                 while (y0 < y1 && y1 - 1 > post_view->cursor_y + post_view->loupe_half) raw_row(--y1);
             }
             if (y0 >= y1) return;
+            auto edit_row = [&](int gy,const float* proxy) -> const float* {
+                if (!tuned) return motion ? motion->row(edit_ptr,gy,grid_w_*3,false)
+                                         : edit_ptr + size_t(gy)*grid_w_*3;
+                float* dst=tuned_rows_.data()+size_t(band)*row_pitch;
+                tune_row(edit_ptr,proxy,motion,gy,post_view->image,dst);
+                return dst;
+            };
 
             if (!edge_aware_jbu) {
                 std::vector<__fp16> local_pb, local_pg, local_pr, local_eb, local_eg, local_er;
@@ -1455,8 +1579,8 @@ public:
 
                 auto fill_hrow = [&](int slot, int gy) {
                     cached_gy[slot] = gy;
-                    const float* erow = edit_ptr + size_t(gy) * grid_w_ * 3;
-                    const float* prow = proxy_ptr + size_t(gy) * grid_w_ * 3;
+                    const float* prow = motion ? motion->row(proxy_ptr, gy, grid_w_*3, true) : proxy_ptr + size_t(gy) * grid_w_ * 3;
+                    const float* erow = edit_row(gy,prow);
                     __fp16* dpb = h_pb_ptr + size_t(slot) * pad_w;
                     __fp16* dpg = h_pg_ptr + size_t(slot) * pad_w;
                     __fp16* dpr = h_pr_ptr + size_t(slot) * pad_w;
@@ -1656,8 +1780,8 @@ public:
 
                 auto fill_crow = [&](int slot, int gy) {
                     cr[slot].gy = gy;
-                    const float* erow = edit_ptr + size_t(gy) * grid_w_ * 3;
-                    const float* prow = proxy_ptr + size_t(gy) * grid_w_ * 3;
+                    const float* prow = motion ? motion->row(proxy_ptr, gy, grid_w_*3, true) : proxy_ptr + size_t(gy) * grid_w_ * 3;
+                    const float* erow = edit_row(gy,prow);
                     constexpr float kProxyScale = 7.416198487f; // 255 * sqrt(55/65025) = sqrt(55)
                     if (use_fast_host) {
                         const int* xl_arr = xnat_lo_.data();
@@ -2746,6 +2870,7 @@ private:
             cr[1].ensure(pad_w);
         }
     };
+    mutable std::vector<float> tuned_rows_;
     mutable std::vector<ComposeBandScratch> compose_scratches_;
 
     struct BridgeAxisCache {

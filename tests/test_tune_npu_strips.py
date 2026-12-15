@@ -87,6 +87,29 @@ class TestStripSearch(unittest.TestCase):
             with self.assertRaises(ValueError):
                 tune.reschedule(n, t, "b00", 2)
 
+    def test_staging_selects_only_independent_presets(self):
+        rows = [dict(id="1x_640", pass1="g_640", pass2="", is_2x=False),
+                dict(id="2x_512_640", pass1="g_512", pass2="g_640", is_2x=True),
+                dict(id="2x_512", pass1="g_512", pass2="g_512", is_2x=True),
+                dict(id="1x_512", pass1="g_512", pass2="", is_2x=False)]
+        self.assertEqual(tune.standalone_presets(dict(presets=rows), "g_640"), rows[:1])
+        self.assertEqual(tune.standalone_presets(dict(presets=rows), "g_512"), rows[2:])
+
+    def test_large_grids_keep_their_compile_policy(self):
+        self.assertEqual(tune.DEFAULT_TARGETS, ("b384", "a512"))
+        self.assertEqual(tune.opt_level("a640"), 2)
+        self.assertEqual(tune.opt_level("b640"), 3)
+        self.assertEqual(tune.opt_level("b512"), 3)
+        self.assertEqual(tune.opt_level("b448"), 3)
+        self.assertEqual(tune.plans("b448")["e4d5"], {"b00": 4, "b30": 5})
+        self.assertNotIn("e2d3", tune.plans("b448"))
+        self.assertEqual(tune.plans("a640")["e3d4"], {"b00": 3, "b70": 4})
+        self.assertEqual(tune.plans("b512")["e3d4"], {"b00": 3, "b30": 4})
+        self.assertEqual(tune.plans("b512")["e3d5"], {"b00": 3, "b30": 5})
+        for rows in [(5, 2), (3, 5)]:
+            with self.assertRaises(ValueError):
+                tune.plans("a640", [rows])
+
     def test_measurement_gates(self):
         stock = trial([10] * 4, energy=8)
         winner = trial([9] * 4, energy=7)

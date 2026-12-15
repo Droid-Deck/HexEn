@@ -10,39 +10,64 @@ This document records HexEn's engineering findings on three topics:
 
 ## 1. DirectX 11 & Exclusive Fullscreen Compatibility (e.g., *Skyrim Special Edition*)
 
-### Why External Desktop Overlays Disappear in Exclusive Fullscreen
+### Skyrim SE shows HexEn only after Alt+Tab
 
-*Skyrim Special Edition* (`SkyrimSE.exe`) is a **DirectX 11 (`x64`)** application using a legacy `DXGI_SWAP_EFFECT_DISCARD` swapchain. By default (`bFull Screen=1` in `SkyrimPrefs.ini`), it acquires **true DX11 Exclusive Fullscreen (FSE)** via `IDXGISwapChain::SetFullscreenState(TRUE, ...)`.
+If **both** the control panel and enhancement disappear with the game in front, check presentation first. The panel is a separate topmost Win32 window. It does not need an NPU edit to draw. A failed motion estimate alone cannot explain both disappearing. A panel that returns after Alt+Tab is a useful clue, but it does not prove a particular swapchain mode.
 
-When a DX11 swapchain enters true Exclusive Fullscreen:
-- DXGI hands direct hardware scanout ownership to the game and **completely bypasses Windows Desktop Window Manager (DWM) composition**.
-- No external desktop window (`WS_EX_TOPMOST` + `DirectComposition`, Xbox Game Bar, Discord Win32 popups, etc.) can composite above an active Exclusive Fullscreen swapchain.
-- HexEn's external compositor (`native/universal_hexagon_overlay.cpp`) receives `DXGI_STATUS_OCCLUDED` from `IDXGISwapChain1::Present1` and logs:
-  ```text
-  [overlay] WARNING (DXGI_STATUS_OCCLUDED): Exclusive Fullscreen detected...
-  ```
-- Post-launch Win32 window-style stripping (`--force-borderless` / `SetWindowLongPtrW` clearing `WS_CAPTION`) **cannot** force DXGI out of an already-latched `SetFullscreenState(TRUE)` hardware mode.
+1. Close Skyrim. In its launcher, enable **Windowed Mode** and **Borderless**. In the active `SkyrimPrefs.ini` check the two values below. Preserve the existing resolution. [STEP's Skyrim SE display reference](https://stepmodifications.org/wiki/Guide%3ASSE_SkyrimPrefs_INI/Display) documents that the borderless flag only applies in windowed mode.
 
-### Checklist to Run the External HexEn Overlay Over Skyrim Immediately
+   ```ini
+   [Display]
+   bFull Screen=0
+   bBorderless=1
+   ```
 
-1. **Configure Borderless Windowed in the *active* `SkyrimPrefs.ini`**:
-   - **Vanilla / Steam / Vortex**: `%USERPROFILE%\Documents\My Games\Skyrim Special Edition\SkyrimPrefs.ini`
-   - **Mod Organizer 2 gotcha**: When MO2 uses profile-specific INIs, it ignores `Documents\My Games\...`. Edit via **MO2 -> Tools -> INI Editor -> `SkyrimPrefs.ini`** instead.
-   - Under `[Display]`, set (matching your native desktop resolution):
-     ```ini
-     [Display]
-     bFull Screen=0
-     bBorderless=1
-     iSize W=2880
-     iSize H=1800
-     ```
-   - *(Optional SKSE upgrade)*: Installing **SSE Display Tweaks** upgrades Skyrim's legacy DX11 `DISCARD` swapchain to modern low-latency borderless `DXGI_SWAP_EFFECT_FLIP_DISCARD`.
-2. **Enable Windows 11 "Optimizations for windowed games"**:
-   - **Settings -> System -> Display -> Graphics -> Default graphics settings -> Optimizations for windowed games = On**.
-   - Automatically promotes legacy borderless DX11 BitBlt swapchains to the DXGI Flip Model.
-3. **Match Administrator Elevation (Windows UIPI)**:
-   - If `SkyrimSE.exe`, `skse64_loader.exe`, or Mod Organizer 2 runs **as Administrator**, Windows User Interface Privilege Isolation (UIPI) silently blocks an unelevated HexEn overlay from holding `HWND_TOPMOST` z-order above the game and blocks global hotkeys (`Insert`, `Ctrl+Alt+*`).
-   - Run `HexEn.ps1` (or `scripts/run_universal_overlay.py`) at the same elevation level as the game.
+2. Check the game's **active** profile. The ordinary path is `Documents\My Games\Skyrim Special Edition\SkyrimPrefs.ini`. Mod Organizer 2 can use a separate profile INI. An installed SSE Display Tweaks configuration can override display mode. Restart Skyrim and verify the setting survived the launcher. HexEn's `--force-borderless` can remove the window frame from an already windowed target. It does not call [SetFullscreenState](https://learn.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgiswapchain-setfullscreenstate) on Skyrim's swapchain.
+3. Run **one** HexEn instance. Tray startup is paused. Enable the effect with **Ctrl+Alt+F8** if paused. Open the panel via the tray or **Ctrl+Alt+M** if another tool also uses Insert. While the game is focused, **Ctrl+Alt+C** cycles through comparison modes. Look for the split divider as well as the image change. In window-target mode, HexEn intentionally hides the effect when the target loses focus.
+4. If still missing, try a smaller ordinary window. If it works there, retest borderless. Change only one variable per run. Windows 11 [Optimizations for windowed games](https://support.microsoft.com/en-us/windows/hardware/display-graphics/optimizations-for-windowed-games-in-windows-11) can change presentation in supported DX10/11 titles. Test both per-app settings, restarting the game between runs. Restore the previous setting if it makes no difference. Prefer running both programs normally.
+
+### Separate the target, capture and presentation paths
+
+Exit the tray before these tests. Run from the project root on the unlocked game desktop. Leave Skyrim running, return focus to the game immediately after starting each command and move the camera. These cases use Sync and a 50% split with saved profiles disabled. Replace monitor 0 if the game is on another display. Logs contain timing and counters. No screenshots are required.
+
+~~~powershell
+.\HexEn.ps1 --title "Skyrim" --capture wgc --sync --no-prefs --preset 1x_384 --split 50 --session-log results\skyrim-window.json --session-seconds 30
+.\HexEn.ps1 --monitor 0 --capture wgc --sync --no-prefs --preset 1x_384 --split 50 --session-log results\skyrim-monitor.json --session-seconds 30
+~~~
+
+| Observation while focused | How to interpret it |
+| --- | --- |
+| Monitor works, window fails | Check the attached HWND, launcher handoff and foreground gating. Use **Ctrl+Alt+F6** on the game to lock to its foreground window. Press again on that window to use its monitor. |
+| Window works, monitor fails | Check monitor selection, desktop capture permission and the display route. Keep window capture for this title. |
+| Panel visible, split absent | Check enabled state, target, first frame and any capture error. A pinned app profile can restore bypass. Check the logs below. |
+| Both invisible in fullscreen, visible windowed | Keep borderless or windowed. Changing the capture API alone cannot place an external window above an exclusive presentation surface. |
+| Only the hotkey fails | Check the tray menu and alternate shortcut. [Global shortcut registration can fail](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerhotkey) if already reserved. |
+| Motion looks unchanged, split works | Sync suspends local motion. Enable Async and Local motion on a real-time preset, then compare moving objects. |
+
+Read `config.enabled`, `overall.game_frame_intervals` (capture intervals), `counters.npu_calls`, `counters.quiescent_skips`, `overall.overlay_presents_ok` and `overall.fresh_corrections` together. Passive bypass can still record capture timestamps. An unchanged scene can stop inference and presentation. A successful present records a submission, not what was visible on the physical screen. The report aggregates the whole run including any Alt+Tab period. Check console messages for target and attach errors.
+
+**Auto** starts monitor WGC for a monitor target. For a window it tries window WGC, then monitor WGC cropped to the client area if attachment fails or no first frame arrives for about 1.5 seconds. Explicit `--capture wgc` isolates the requested route. Desktop Duplication is opt-in via `--capture dxgi`. Keep it a separate diagnostic because some configurations produce black areas or feedback with the excluded overlay. Stop if the image feeds back. Windows distinguishes [timeout from access loss](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgioutputduplication-acquirenextframe).
+
+**Why the old fullscreen warning is inconclusive.** HexEn creates its own flip-discard composition chain. Microsoft documents that [DXGI_STATUS_OCCLUDED is unavailable for flip-model chains](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dxgi-status). A screen-sized client can be windowed, and [Independent Flip can coexist with other desktop content](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/for-best-performance--use-dxgi-flip-model). Neither the window size nor a capture timeout identifies the game's actual presentation mode.
+
+### Capture recovery
+
+The **Capture** page and the tray menu work even when the effect has no frame to show. Retry explicitly, select a route, switch to the containing display or arm a three-second foreground lock. In Compact, click the status line. The last error is historical. The live status describes the current attempt. Route changes are session-only.
+
+A closed WGC item, missing frame signal or failed fallback triggers reattachment. Retries back off from 100 to 1600 ms. After four seconds without a first usable frame, HexEn retries attachment. An established but static source stays attached. Retargeting drops the previous staging state and waits for a new successful present before revealing the effect. DXGI requires the exact target output on the current adapter.
+
+A live session log now has a `capture` object with requested and actual routes, display, generation, retry count, first-frame time, foreground wait, last error and a failed-hotkey bitmask. The self-test labels the DXGI probe separately, including when desktop permissions prevent it from running.
+
+### DX11 regression test
+
+Run on an unlocked interactive desktop with the native compiler, a local B384 bundle and the SDK installed.
+
+~~~powershell
+$env:HEXEN_TEST_DX11_BUNDLE = 'models\dlss5_presetb_unified'
+.\.venv\Scripts\python.exe -B -m unittest tests.test_dx11_capture -v
+~~~
+
+The [fixture](../tests/dx11_capture.cpp) creates two separate 960×540 DX11 windows, one decorated legacy discard and one borderless flip-discard. Each runs for a three-second measurement. Both produced 60 successful overlay presents through Window WGC on the X2 Elite Extreme. The fixture uses `--always-visible` to isolate capture and presentation from focus gating. It does not test exclusive fullscreen, physical visibility over a game or a particular Skyrim installation. See [implementation status](OVERLAY_PLAN.md).
 
 ---
 

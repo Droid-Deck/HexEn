@@ -96,11 +96,33 @@ def apply_graph(folder, preset, mode, opt_level):
     return len(nodes)
 
 
+B512_CENTERED = "e3d5-centered"
+B512_CENTERED_ROWS = (5, *([2] * 5), 5, 5, *([2] * 5), 2)
+STOCK_SCHEDULES = {"b512": B512_CENTERED, "a640": "e4d2"}
+
+
+def tune_stock_graph(folder, key, *, centered=False):
+    """Return the operation count and schedule name, preserving the graph ABI."""
+    if centered or STOCK_SCHEDULES.get(key) == B512_CENTERED:
+        require(key == "b512", "Centered strips require B512")
+        plan = {"b00": 3, "b30": list(B512_CENTERED_ROWS)}
+        return reschedule_graph(folder, plan), B512_CENTERED
+    if key == "a512":
+        return tune_a512(folder), "d4merge16"
+    from scripts.tune_npu_strips import plans
+    label = STOCK_SCHEDULES[key]
+    return reschedule_graph(folder, plans(key)[label]), label
+
+
 def tune_a512(folder):
     """Reschedule only the final Preset A 512 block. Keep all local weight bindings."""
     from scripts import npu_ffn
+    return reschedule_graph(folder, npu_ffn.schedules("a512")["d4merge16"])
+
+
+def reschedule_graph(folder, plan):
+    """Validate a locally staged graph before replacing its operation list."""
     from scripts.tune_npu_strips import check_plan, emit_graph
-    plan = npu_ffn.schedules("a512")["d4merge16"]
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         trial = Path(tmp)
         count = emit_graph(folder, trial, plan)

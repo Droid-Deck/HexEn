@@ -28,20 +28,22 @@ tracks partial hits. These cannot qualify the full pair for a lower power vote.
 
 ### Returning to a repeated scene
 
-Real-time Sync on A and B can also retain one additional raw correction when
+Real-time Sync and Async on A and B retain one additional raw correction when
 leaving a repeated scene. This handles short interruptions such as a blinking
 HUD. The extra entry expires after four more misses or a reset. Its complete
 input must match byte for byte, including both grids for mixed passes. A hit
 reuses the raw U16 output and, for a pair, its matching bridge. The overlay
 recomputes temporal blending and composition on the current source. A stream
-of unique frames never populates this entry. Async keeps its existing policy.
+of unique frames never populates this entry. The Async worker keeps the
+resident input alive while a returned scene advances the temporal history.
+Pause, flush, a preset switch or a new engine invalidates those references.
 
 The native `return_equiv` test uses `A A B A B A | A B C C D C`, with a
 history reset at the divider. A and B both passed at `1x_320`, `2x_320` and
-`2x_320_384`. Against recomputing every input, Sync went from 12 to 6 graph
+`2x_320_384`. Against recomputing every input, both modes went from 12 to 6 graph
 calls for one pass and from 24 to 12 for two passes. Three of the six reused
 corrections came from the additional entry. BGRA bytes, edit and proxy hashes
-and source order matched in all six cases. `counters.returned_corrections`
+and source order matched in all twelve mode and preset combinations. `counters.returned_corrections`
 counts these hits once per correction, including two-pass hits.
 
 An eight-second B384 replay repeating `A A B A C D E F` delivered 480

@@ -1,12 +1,8 @@
-"""HexEn CLI scripts package.
-
-Keeps top-level `scripts/` focused on the core HexEn public toolchain while transparently
-retaining import resolution for historical research scripts archived under `scripts/archive/`.
-"""
-from __future__ import annotations
-
+"""HexEn CLI. Private archived experiments require an explicit developer opt-in."""
+import os
 from pathlib import Path
 
-_ARCHIVE = Path(__file__).resolve().parent / "archive"
-if _ARCHIVE.is_dir() and str(_ARCHIVE) not in __path__:
-    __path__.append(str(_ARCHIVE))
+if os.environ.get("HEXEN_ENABLE_RESEARCH_ARCHIVE") == "1":
+    _archive = Path(__file__).resolve().parent / "archive"
+    if _archive.is_dir():
+        __path__.append(str(_archive))

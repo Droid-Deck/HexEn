@@ -17,6 +17,7 @@ import argparse
 from datetime import datetime
 import json
 import math
+import statistics
 import os
 from pathlib import Path
 import subprocess
@@ -43,6 +44,11 @@ ARMS: dict[str, list[str]] = {
     "bypass": ["--start-off", "--async"],
     "bypass_park": ["--start-off", "--async", "--park-bypass"],
     "async_uncapped": ["--async", "--max-npu-hz", "0"],
+    "async_reproject": ["--async", "--max-npu-hz", "0", "--temporal-reprojection"],
+    "async_local": ["--async", "--max-npu-hz", "0", "--temporal-reprojection", "--local-motion"],
+    "pair_auto": ["--async", "--max-npu-hz", "0", "--temporal-reprojection", "--local-motion"],
+    "pair_control": ["--async", "--max-npu-hz", "0", "--temporal-reprojection", "--local-motion", "--no-fresh-pair"],
+    "pair_fresh": ["--async", "--max-npu-hz", "0", "--temporal-reprojection", "--local-motion", "--fresh-pair"],
     "async_45hz": ["--async", "--max-npu-hz", "45"],
     "bypass_relax_power": ["--start-off", "--async", "--relax-idle-power"],
     "async_legacy_copy": ["--async", "--max-npu-hz", "0", "--legacy-async-copy"],
@@ -79,6 +85,16 @@ def verify_replay_mode(arm: str, session: dict) -> None:
         )
     if "--temporal-reprojection" in ARMS[arm] and not session["config"].get("temporal_reprojection"):
         raise RuntimeError(f"Replay arm {arm} did not activate temporal reprojection")
+    policies = {"pair_control": "off", "pair_fresh": "fresh", "pair_auto": "auto"}
+    pair_test = arm in policies
+    if pair_test and session["config"].get("pair_policy") != policies[arm]:
+        raise RuntimeError("Unexpected two-pass cadence setting")
+    if (pair_test or arm in ("async_local", "async_reproject")) and bool(session["config"].get("local_motion")) != (arm != "async_reproject"):
+        raise RuntimeError("Local motion state changed during the comparison")
+    if (pair_test or arm == "async_local") and not (session.get("async_handoff") or {}).get("local_motion_frames"):
+        raise RuntimeError("No local motion samples recorded")
+    if (pair_test or arm in ("async_reproject", "async_local")) and "suppressed_edits" not in session.get("overall", {}):
+        raise RuntimeError("Rebuild the overlay to measure asynchronous scene cuts")
     if "--no-npu-deadline" in ARMS[arm] and session["config"].get("npu_deadline_hz", 0) != 0:
         raise RuntimeError(f"Replay arm {arm} unexpectedly enabled a deadline")
     if "--npu-deadline-hz" in ARMS[arm]:
@@ -213,29 +229,28 @@ def integrate_rail_energy_j(
     }
 
 
-def correction_energy(session: dict, samples: list[dict]) -> dict:
-    """Gross rail energy per successful, distinct presentation with a new inference.
+POWER_RAILS = ("NPU", "SOC", "SYSTEM", "BATTERY")
 
-    A two-pass correction counts once. A cached re-decode, duplicate presentation
-    or unsuccessful present counts zero. Do not infer watts from utilization.
-    """
-    fresh = session["overall"].get("fresh_corrections")
-    distinct = session["overall"].get("distinct_enhanced_presents")
-    result = {"fresh_corrections": fresh, "rails": {}, "status": "unavailable",
-              "reason": "No fresh corrections"}
-    if not fresh:
-        return result
-    result["reason"] = "Invalid session time window"
-    start, end = session["wall_window_epoch_ms"]
-    duration = (end - start) / 1000
-    if duration <= 0 or abs(session["elapsed_s"] - duration) > 0.25:
-        return result
-    result["reason"] = ("No power samples" if not any(s.get("power_mw") for s in samples)
-                        else "No positive rail with a single source and sufficient time coverage")
-    for name in ("NPU", "SOC", "SYSTEM"):
+
+def window_power(samples, window):
+    """Use the native sensor timestamps and a single power source per window."""
+    start, end = window
+    seconds = (end - start) / 1000
+    if not math.isfinite(seconds) or seconds <= 0:
+        return {}
+    rows = [s for s in samples if start <= s.get("ts", -1) <= end]
+    ac_states = {s["ac"] for s in rows if isinstance(s.get("ac"), bool)}
+    if len(ac_states) > 1:
+        return {}
+    rails = {}
+    for name in POWER_RAILS:
+        # An AC transition or charging interval cannot be bridged by interpolation.
+        if name == "BATTERY" and (not rows or any(s.get("ac") is not False or
+                s.get("discharging") is not True for s in rows)):
+            continue
         points = {}
         sources = set()
-        for s in samples:
+        for s in rows:
             value = (s.get("power_mw") or {}).get(name)
             ts = s.get("rail_ts", {}).get(name, s.get("ts"))
             if (isinstance(ts, (int, float)) and start <= ts <= end and
@@ -247,16 +262,74 @@ def correction_energy(session: dict, samples: list[dict]) -> dict:
         times = sorted(points)
         if len(times) < 3 or max(b - a for a, b in zip(times, times[1:])) > 3000:
             continue
-        stats = integrate_rail_energy_j(list(points.values()), name, target_duration_s=duration)
-        if stats["covered_s"] < 0.8 * duration or stats["mean_w"] <= 0:
+        stats = integrate_rail_energy_j(list(points.values()), name, target_duration_s=seconds)
+        if stats["covered_s"] < 0.8 * seconds or stats["mean_w"] <= 0:
             continue
-        result["rails"][name] = {**stats, "source": next(iter(sources)), "gross_mj_per_fresh": round(1000 * stats["energy_j"] / fresh, 4)}
+        rails[name] = {**stats, "source": next(iter(sources)), "ac": next(iter(ac_states), None)}
+    return rails
+
+
+def correction_energy(session: dict, samples: list[dict]) -> dict:
+    """Keep a bypass power baseline even when there are no fresh corrections."""
+    fresh = session["overall"].get("fresh_corrections")
+    distinct = session["overall"].get("distinct_enhanced_presents")
+    result = {"fresh_corrections": fresh, "rails": {}, "window_power": {},
+              "status": "unavailable", "reason": "Invalid session time window"}
+    start, end = session["wall_window_epoch_ms"]
+    duration = (end - start) / 1000
+    if duration <= 0 or abs(session["elapsed_s"] - duration) > 0.25:
+        return result
+    rails = window_power(samples, (start, end))
+    result["window_power"] = rails
+    if not rails:
+        result["reason"] = ("No power samples" if not any(s.get("power_mw") for s in samples)
+                            else "No stable source with sufficient power coverage")
+        return result
+    if not fresh:
+        result["reason"] = "No fresh corrections"
+        return result
+    for name, stats in rails.items():
+        row = {**stats, "gross_mj_per_fresh": round(1000 * stats["energy_j"] / fresh, 4)}
         if distinct and distinct >= fresh:
-            result["rails"][name]["gross_mj_per_distinct"] = round(1000 * stats["energy_j"] / distinct, 4)
-    if result["rails"]:
-        result["status"] = "measured"
-        del result["reason"]
+            row["gross_mj_per_distinct"] = round(1000 * stats["energy_j"] / distinct, 4)
+        result["rails"][name] = row
+    result["status"] = "measured"
+    del result["reason"]
     return result
+
+
+def compare_to_bypass(arms):
+    """Pair only within a round. Reverse-order rounds can finish bypass last."""
+    pairs = {}
+    for key, data in arms.items():
+        if data["arm"] == "bypass":
+            continue
+        reference = next((r for r in arms.values() if r["round"] == data["round"]
+                          and r.get("variant") == data.get("variant") and r["arm"] == "bypass"), None)
+        if not reference or reference["counters"]["npu_calls"]:
+            continue
+        if data.get("resolution") != reference.get("resolution"):
+            continue
+        pair = {"rail_delta": {}}
+        game = data.get("renderer") or {}
+        base = reference.get("renderer") or {}
+        if (game.get("status") == base.get("status") == "measured" and
+                game["pid"] == base["pid"]):
+            pair["game_p95_delta_ms"] = round(game["between_presents_ms"]["p95"] -
+                                               base["between_presents_ms"]["p95"], 4)
+            pair["game_fps_delta"] = round(game["fps"] - base["fps"], 4)
+        fresh_rate = data["overall"].get("fresh_corrections_per_s")
+        control = reference["correction_energy"]["window_power"]
+        for name, rail in data["correction_energy"]["window_power"].items():
+            prior = control.get(name)
+            if not prior or (rail["source"], rail["ac"]) != (prior["source"], prior["ac"]):
+                continue
+            delta = rail["mean_w"] - prior["mean_w"]
+            pair["rail_delta"][name] = dict(source=rail["source"], watts=round(delta, 4),
+                mj_per_fresh=round(1000 * delta / fresh_rate, 4) if fresh_rate else None)
+        if pair["rail_delta"] or "game_p95_delta_ms" in pair:
+            pairs[key] = pair
+    return pairs
 
 
 class TelemetrySampler:
@@ -335,7 +408,7 @@ class TelemetrySampler:
 
         def _agg(sub: list[dict[str, object]]) -> dict[str, object]:
             out: dict[str, object] = {"samples": len(sub)}
-            rails = ("NPU", "SOC", "SYSTEM", "GPU", "MEMORY", "INFRA", "CPU_CLUSTER_0", "CPU_CLUSTER_1", "CPU_CLUSTER_2")
+            rails = (*POWER_RAILS, "GPU", "MEMORY", "INFRA", "CPU_CLUSTER_0", "CPU_CLUSTER_1", "CPU_CLUSTER_2")
             for r in rails:
                 vals = [
                     float(s["power_mw"][r])
@@ -605,7 +678,11 @@ def run_arm(
     if trace:
         sess_data["renderer"] = trace.summarize(sess_data)
     sess_data["system_telemetry"] = sys_tel
-    sess_data["correction_energy"] = correction_energy(sess_data, sampler.snapshot_samples())
+    samples = sampler.snapshot_samples()
+    sess_data["correction_energy"] = correction_energy(sess_data, samples)
+    if native_power:
+        # Keep the low-rate readings so each derived joule figure can be audited.
+        sess_data["power_samples"] = samples
     if replay_proc is not None and replay_json.is_file():
         sess_data["replay_presenter"] = json.loads(replay_json.read_text(encoding="utf-8"))
     sess_json.write_text(json.dumps(sess_data, indent=2) + "\n", encoding="utf-8")
@@ -631,14 +708,55 @@ def select_game(title, windows):
     return w["hwnd"], w["pid"]
 
 
+def session_order(arms, rounds, compare=False):
+    variants = ("control", "candidate") if compare else ("control",)
+    pairs = [(arm, variant) for arm in arms for variant in variants]
+    return [(i, arm, variant) for i in range(rounds)
+            for arm, variant in (pairs if i % 2 == 0 else reversed(pairs))]
+
+
+def paired_work(arms):
+    """Median candidate minus control, only for completed pairs with fresh results."""
+    grouped = {}
+    for row in arms.values():
+        grouped.setdefault((row["arm"], row["round"]), {})[row["variant"]] = row
+    result = {}
+    for (arm, _), group in grouped.items():
+        if set(group) != {"control", "candidate"}:
+            continue
+        old, new = group["control"], group["candidate"]
+        if old["resolution"] != new["resolution"] or not all(
+                r["overall"].get("fresh_corrections") for r in (old, new)):
+            continue
+        deltas = result.setdefault(arm, {})
+        def add(key, measure):
+            a, b = measure(old), measure(new)
+            if a is not None and b is not None:
+                deltas.setdefault(key, []).append(b - a)
+        for field in ("qnn_ms_p95", "correction_age_p95_ms", "fresh_corrections_per_s",
+                      "source_to_present_p95_ms", "correction_age_p99_ms", "suppressed_edits"):
+            add(field, lambda r: r["overall"].get(field))
+        add("graph_ms_per_fresh", lambda r: (r.get("unified_graph_work") or {}).get("execute_ms_per_fresh"))
+        for name, rail in new["correction_energy"]["rails"].items():
+            base = old["correction_energy"]["rails"].get(name)
+            if base and rail["source"] == base["source"] and old.get("power_source") == new.get("power_source"):
+                add(name + "_mj_per_fresh", lambda r: r["correction_energy"]["rails"][name]["gross_mj_per_fresh"])
+    return {arm: {key: dict(pairs=len(v), delta=round(statistics.median(v), 5))
+                  for key, v in values.items()} for arm, values in result.items()}
+
+
 def session_table(summary):
     lines = [f"# HexEn QNN at {summary['preset']}", "",
              "Game intervals come from PresentMon. Source intervals come from capture or replay.",
              "Energy is gross rail mJ per fresh correction. A dash means unavailable.", "",
+             "Work per fresh correction includes all unified graph calls and process CPU time. "
+             "Graph time includes host waits and cannot establish device utilization or power.", "",
+             "Age starts at host processing. Source age starts at the captured image timestamp and ends "
+             "after Present returns. It excludes scanout. Suppressed edits show the current source unchanged.", "",
              "Duty shows frames running with the lower power request over eligible frames.",
              "A fallback means the timing guard returned to BURST.", "",
-             "| Run | Source p95 ms | Game FPS | Game p95 ms | QNN p95 ms | Age p95 ms | Fresh/s | Calls | Reused calls | Returns | Duty | NPU mJ | SoC mJ | System mJ |",
-             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+             "| Run | Source p95 ms | Game FPS | Game p95 ms | QNN p95 ms | Age p95 ms | Age p99 ms | Capture lead p95 ms | Source age p95 ms | Timestamped | Suppressed | Fresh/s | Graph ms/fresh | CPU ms/fresh | Calls | Reused calls | Returns | Duty | NPU mJ | SoC mJ | System mJ | Battery mJ |",
+             "|---|" + "---:|" * 21]
     notes = set()
     def fmt(value):
         return "-" if value is None else f"{value:.2f}"
@@ -649,11 +767,18 @@ def session_table(summary):
         for info in (game, energy):
             if info.get("reason"):
                 notes.add(info["reason"].replace("\n", " "))
+        graph_work = data.get("unified_graph_work") or {}
+        total_cpu = (data.get("process_cpu") or {}).get("total_ms")
+        fresh = ov.get("fresh_corrections")
         row = [key, fmt(ov["game_frame_p95_ms"]), fmt(game.get("fps")),
                fmt((game.get("between_presents_ms") or {}).get("p95")),
                fmt(ov["qnn_ms_p95"] if counters["npu_calls"] else None),
                fmt(ov["correction_age_p95_ms"] if ov["distinct_enhanced_presents"] else None),
-               fmt(ov.get("fresh_corrections_per_s")), str(counters["npu_calls"]),
+               fmt(ov.get("correction_age_p99_ms") if ov["distinct_enhanced_presents"] else None),
+               fmt(ov.get("capture_lead_p95_ms")), fmt(ov.get("source_to_present_p95_ms")),
+               str(ov.get("source_age_samples", "-")), str(ov.get("suppressed_edits", "-")),
+               fmt(ov.get("fresh_corrections_per_s")), fmt(graph_work.get("execute_ms_per_fresh")),
+               fmt(total_cpu / fresh if fresh and total_cpu is not None else None), str(counters["npu_calls"]),
                str(counters.get("reused_graph_calls", "-")), str(counters.get("returned_corrections", "-"))]
         guard = (data.get("power_audit") or {}).get("deadline") or {}
         duty = "-"
@@ -663,8 +788,57 @@ def session_table(summary):
                 duty += " fallback"
         row.append(duty)
         row.extend(fmt(energy["rails"].get(rail, {}).get("gross_mj_per_fresh"))
-                   for rail in ("NPU", "SOC", "SYSTEM"))
+                   for rail in POWER_RAILS)
         lines.append("| " + " | ".join(row) + " |")
+    motion = [(key, row["async_handoff"]) for key, row in summary["arms"].items()
+              if (row.get("async_handoff") or {}).get("local_motion_frames")]
+    if motion:
+        lines.extend(["", "## Local motion", "",
+                      "Time includes matching and the proxy warp. Applied counts frames with a local match.", "",
+                      "| Run | Applied | Checked | Median ms | p95 ms |", "|---|---:|---:|---:|---:|"])
+        for key, stats in motion:
+            lines.append(f"| {key} | {stats['local_motion_applied']} | {stats['local_motion_frames']} | "
+                         f"{stats['local_motion_ms_median']:.3f} | {stats['local_motion_ms_p95']:.3f} |")
+    pairs = [(key,row) for key,row in summary["arms"].items()
+             if "pair_policy" in row.get("config",{}) and "pair_waits" in (row.get("async_handoff") or {})]
+    if pairs:
+        lines.extend(["", "## Async input scheduling", "",
+                      "Pickup measures time from frame processing start to inference pickup. "
+                      "Waits happen on the worker. Hits count newer inputs received during those waits.", "",
+                      "| Run | Policy | Pickup p95 ms | Fresh age p95 ms | Suppressed age p95 ms | Hits | Waits | Total wait ms |",
+                      "|---|---|---:|---:|---:|---:|---:|---:|"])
+        for key,row in pairs:
+            stats = row["async_handoff"]
+            ov = row["overall"]
+            lines.append(f"| {key} | {row['config']['pair_policy']} | {stats['pickup_ms_p95']:.2f} | "
+                         f"{ov['fresh_age_p95_ms']:.2f} | {ov['suppressed_age_p95_ms']:.2f} | "
+                         f"{stats['pair_hits']} | {stats['pair_waits']} | {stats['pair_wait_ms']:.2f} |")
+    waits = [(key, row["async_handoff"]) for key, row in summary["arms"].items()
+             if (row.get("async_handoff") or {}).get("late_checks")]
+    if waits:
+        lines.extend(["", "## Late asynchronous corrections", "",
+                      "A hit means a newer edit arrived during the short wait. The scene check can still reject it.", "",
+                      "| Run | Hits | Checks | Total waited ms |", "|---|---:|---:|---:|"])
+        for key, stats in waits:
+            lines.append(f"| {key} | {stats['late_hits']} | {stats['late_checks']} | "
+                         f"{stats['late_wait_ms']:.2f} |")
+    if summary.get("vs_bypass"):
+        lines.extend(["", "## Change from bypass in the same round", "",
+                      "Positive watts mean more draw. Keep the same route and frame cap. "
+                      "Battery covers the whole laptop. Never add overlapping rails.", "",
+                      "| Run | Game FPS | Game p95 ms | NPU W | SoC W | System W | Battery W |",
+                      "|---|---:|---:|---:|---:|---:|---:|"])
+        for key, pair in summary["vs_bypass"].items():
+            row = [key, fmt(pair.get("game_fps_delta")), fmt(pair.get("game_p95_delta_ms"))]
+            row.extend(fmt(pair["rail_delta"].get(k, {}).get("watts")) for k in POWER_RAILS)
+            lines.append("| " + " | ".join(row) + " |")
+    if summary.get("paired_work"):
+        lines.extend(["", "## Candidate minus control", "",
+                      "Median of matched differences. Lower time and higher fresh/s are favorable.", "",
+                      "| Mode | Metric | Pairs | Change |", "|---|---|---:|---:|"])
+        for arm, values in summary["paired_work"].items():
+            for metric, value in values.items():
+                lines.append(f"| {arm} | {metric} | {value['pairs']} | {value['delta']:+.3f} |")
     return "\n".join(lines + [""] + sorted(notes)) + "\n"
 
 
@@ -682,6 +856,7 @@ def main() -> int:
     ap.add_argument("--boost", type=float, default=1.75)
     ap.add_argument("--threads", type=int)
     ap.add_argument("--config", type=Path, default=None)
+    ap.add_argument("--compare-config", type=Path, help="Alternate a second QNN bundle on the same local replay")
     ap.add_argument("--native-power", action="store_true", help="Sample NPU and SoC via PDH/HWiNFO in place of CIM system telemetry")
     ap.add_argument("--sdk-htp", action="store_true", help="Use the selected SDK V81 runtime for the overlay child")
     ap.add_argument("--frames-list", type=Path, help="Headless local 2880x1800 BGRA list without a concurrent player")
@@ -722,6 +897,18 @@ def main() -> int:
     if args.frames_list and (args.replay_returnal or args.title):
         ap.error("Use --frames-list separately from live capture and --replay-returnal")
     bundle = args.config.resolve() if args.config else resolve_default_bundle("unified")
+    variants = {"control": bundle}
+    if args.compare_config:
+        if not (args.qnn_session and args.frames_list and args.rounds % 2 == 0):
+            ap.error("--compare-config requires --qnn-session, --frames-list and an even number of rounds")
+        candidate = args.compare_config.resolve()
+        if candidate == bundle:
+            ap.error("Control and candidate are the same directory")
+        variants["candidate"] = candidate
+        manifests = [json.loads((d / "unified_manifest.json").read_bytes()) for d in variants.values()]
+        if (manifests[0]["preset"] != manifests[1]["preset"] or
+                any(args.preset not in {p["id"] for p in m["presets"]} for m in manifests)):
+            ap.error("Use matching families and an available preset")
     out_dir = args.out_dir.resolve()
     if args.qnn_session and (out_dir / "sustained_pacing_summary.json").exists():
         ap.error("Use an empty --out-dir or omit it for a timestamped run")
@@ -753,16 +940,23 @@ def main() -> int:
         "present_sync_interval": None if use_headless else 1,
         "arms": {},
     }
-    order = [(i, arm) for i in range(args.rounds) for arm in (arms if i % 2 == 0 else reversed(arms))]
+    order = session_order(arms, args.rounds, bool(args.compare_config))
+    if args.compare_config:
+        from scripts.tune_npu_strips import digest
+        summary["contexts"] = {label: {"name": d.name, "sha256": digest(d / "context/context.bin")}
+                               for label, d in variants.items()}
     summary["planned_arms"] = len(order)
     sum_path = out_dir / "sustained_pacing_summary.json"
     print(f"[bench] Saving each completed arm to {sum_path}", flush=True)
-    for index, (i, arm) in enumerate(order):
+    for index, (i, arm, variant) in enumerate(order):
+        destination = out_dir if args.rounds == 1 else out_dir / f"round_{i+1}"
+        if args.compare_config:
+            destination = destination / variant
         data = run_arm(
             arm=arm,
             seconds=seconds,
-            out_dir=out_dir if args.rounds == 1 else out_dir / f"round_{i+1}",
-            bundle=bundle,
+            out_dir=destination,
+            bundle=variants[variant],
             preset=args.preset,
             boost=args.boost,
             title=args.title,
@@ -775,7 +969,11 @@ def main() -> int:
             game=game,
         )
         key = arm if args.rounds == 1 else f"{i+1}_{arm}"
+        if args.compare_config:
+            key += "_" + variant
         summary["arms"][key] = {
+            "variant": variant,
+            "arm": arm, "round": i + 1, "resolution": data["resolution"],
             "config": data["config"],
             "renderer": data.get("renderer"),
             "correction_energy": data["correction_energy"],
@@ -787,12 +985,16 @@ def main() -> int:
             "power_audit": data.get("power_audit"),
             "sync_replay": data.get("sync_replay"),
             "process_cpu": data.get("process_cpu"),
+            "unified_graph_work": data.get("unified_graph_work"),
             "async_handoff": data.get("async_handoff"),
             "replay_presenter": data.get("replay_presenter"),
             "system_telemetry_summary": {
                 k: v for k, v in data.get("system_telemetry", {}).items() if k in ("overall", "opening_window", "final_window")
             },
         }
+        summary["vs_bypass"] = compare_to_bypass(summary["arms"])
+        if args.compare_config:
+            summary["paired_work"] = paired_work(summary["arms"])
         tmp = sum_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         tmp.replace(sum_path)

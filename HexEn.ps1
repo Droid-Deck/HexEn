@@ -131,6 +131,11 @@ if ($CleanArgs.Length -gt 0) {
         & $Py @PyPrefix -m scripts.benchmark_sustained_session --qnn-session @Rest
         exit $LASTEXITCODE
     }
+    if ($Cmd0 -eq "--finish-qnn") {
+        $Rest = @($CleanArgs | Select-Object -Skip 1)
+        & $Py @PyPrefix -m scripts.finish_qnn_ladders @Rest
+        exit $LASTEXITCODE
+    }
     if ($Cmd0 -eq "--finish-preseta") {
         $Rest = @($CleanArgs | Select-Object -Skip 1)
         & $Py @PyPrefix -m scripts.finish_preseta_ladder @Rest
@@ -192,7 +197,7 @@ if (-not $HasBundle -and (Test-Path (Join-Path $RepoRoot "models"))) {
     if ($AnyModel) { $HasBundle = $true }
 }
 
-$SkipOnboardFlags = @("--tray", "--build-tray", "--power-info", "--build-only", "--list", "--help", "-h", "--config", "--model-dir", "--self-test")
+$SkipOnboardFlags = @("--tray", "--build-tray", "--check-tray", "--power-info", "--build-only", "--list", "--help", "-h", "--config", "--model-dir", "--self-test")
 $HasSkipOnboard = $false
 foreach ($f in $SkipOnboardFlags) {
     if ($CleanArgs -contains $f) { $HasSkipOnboard = $true; break }

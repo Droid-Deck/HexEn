@@ -12,6 +12,14 @@ This document explains how to build **HexEn** (*Hex*agon Neural Visual *En*hance
 - If you add a visual comparison, capture an original test scene you can distribute. Match the camera, exposure and crop. Label the model, grid, pass count and whether the image is a live capture. Keep game footage and downloadable weights out of the repository.
 - Keep the agents' short hardware anecdotes next to their measurements. Link out to long diagnostics. For future performance updates record the backend, device, warm-up count and whether the timer includes frame presentation.
 
+### Before the first public release
+
+- Run the tests from a clean checkout and build the release ZIP there. Use a separate empty directory when extracting it. Check the archive for private captures, model files, developer paths and credentials. Inspect the history as well as the latest tree before changing visibility.
+- In desktop PowerShell, run `.\HexEn.ps1 --check-tray` with no model, then again after importing. Confirm that the empty install requests weights and that the populated one loads the expected family and presets. Switch models, toggle the effect and exit while a borderless game runs.
+- Label replay timings separately from game measurements. Record driver and SDK versions, a matching bypass route and power source before claiming a frame-rate or battery benefit. Do not infer watts from a smaller spill buffer.
+- The default Python package excludes private archived experiments even on a development machine. Only developers with that local history should set `$env:HEXEN_ENABLE_RESEARCH_ARCHIVE = '1'` for an isolated legacy test process. Leave it unset for release tests. Use `--calib-dir` for custom calibration images.
+- Direct conversions now stage the requested model alongside its destination. A successful replacement keeps the previous model in a sibling `.hexen-previous-*` directory. Allow free space for both models. Use a fresh destination for graph-only exports.
+
 ## 1. Repository Structure
 
 ```text
@@ -39,7 +47,6 @@ HexEn/
 │   ├── export_teacher_v35_exact.py    # Preset B (31-blk) V3.6 Split-Alpha SmoothQuant + Gelu + W4-MSE shaper
 │   ├── export_teacher_v35_preseta.py  # Preset A (71-blk) V3.6 ALL-71 U16 + M4_bprep_win1 + V_h convex-hull shaper
 │   ├── export_teacher_*.py            # Base QNN HTP V81 builders & pyramid/CLE fusion primitives
-│   └── archive/                       # Historical silicon probes, ablation scripts, & student experiments
 │
 ├── native/                            # Self-contained ARM64 NEON + QNN HTP V81 + DirectComposition C++17 engine
 │   ├── universal_hexagon_overlay.cpp  # Self-healing WGC/DXGI capture + Hexagon V81 + w×(h+2) DComp overlay
@@ -49,7 +56,6 @@ HexEn/
 │   ├── qnn_ion_shm.hpp                # Zero-copy FastRPC cached ION shared memory (libcdsprpc.dll heap 25)
 │   ├── qnn_dep_check.hpp              # Native Win32 driver/SDK auditor & portable QAIRT SDK directory resolver
 │   ├── third_party/json.hpp           # Vendored nlohmann/json single-header (MIT — zero external header setup)
-│   └── archive/                       # Historical OpenCL, Vulkan, & block-level Hexagon probe C++ sources
 │
 ├── nrprobe/                           # Python core library: data-only PE32+ parser, DLSS 5 layouts, dep auditor
 ├── docs/                              # Architecture & SOTA engineering docs + preserved research chronicle
@@ -209,6 +215,10 @@ Run these checks from the repository root (your local `HexEn` directory) **befor
 ```
 
 ### 5.2 Manual Dry-Run Inspection of What Git Would Publish
+Run `.\.venv\Scripts\python.exe -B -m scripts.verify_project_health` before committing. In a Git checkout this checks tracked and non-ignored files plus staged versions, including partially staged edits. The portable builder checks the staged folder separately. Both checks reject unapproved media, binary data in text and personal profile paths in HTML and SVG.
+
+When deliberately replacing the logo, wordmark, social preview or icon, inspect the artwork and its metadata first. Update the corresponding SHA-256 in `PUBLIC_ART_SHA256` in `scripts/build_portable_dist.py` after review. Keep captures under `results/`.
+
 Make sure Git is installed (`winget install Git.Git` if not already on `PATH`), then inspect the exact file list **before** committing:
 
 ```powershell

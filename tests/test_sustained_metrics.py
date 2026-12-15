@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.benchmark_sustained_session import select_game, session_table
+from scripts.benchmark_sustained_session import compare_to_bypass, select_game, session_table, window_power
 from scripts.qnn_game_trace import GameTrace, renderer_stats
 
 from scripts.benchmark_sustained_session import correction_energy, verify_replay_mode
@@ -46,6 +46,42 @@ class SessionTests(unittest.TestCase):
         samples[-1]["rail_source"]["NPU"] = "Windows PDH"
         self.assertNotIn("NPU", correction_energy(self.session, samples)["rails"])
 
+    def test_battery_is_separate_and_ac_transitions_disqualify_the_run(self):
+        points = [{**s, "ac": False, "discharging": True,
+                   "power_mw": {"BATTERY": 14000, "SOC": 6000},
+                   "rail_source": {"BATTERY": "Windows battery discharge"}} for s in self.samples]
+        energy = correction_energy(self.session, points)
+        self.assertEqual(energy["rails"]["BATTERY"]["gross_mj_per_fresh"], 7000)
+        self.assertNotIn("NPU", energy["rails"])
+        points[3]["discharging"] = False
+        self.assertNotIn("BATTERY", window_power(points, [1000, 11000]))
+        points[4]["ac"] = True
+        self.assertFalse(window_power(points, [1000, 11000]))
+
+    def test_bypass_is_paired_across_reverse_order_and_matching_sources(self):
+        data = dict(arm="sync", round=2, counters=dict(npu_calls=40),
+                    overall=dict(fresh_corrections_per_s=2),
+                    renderer=dict(status="measured",pid=7,fps=59,between_presents_ms=dict(p95=18)),
+                    correction_energy=correction_energy(self.session, self.samples))
+        self.session["overall"]["fresh_corrections"] = 0
+        base = dict(arm="bypass", round=2, counters=dict(npu_calls=0),
+                    renderer=dict(status="measured",pid=7,fps=60,between_presents_ms=dict(p95=17)),
+                    correction_energy=correction_energy(self.session,
+                        [{**s, "power_mw": {"SOC": 2000}} for s in self.samples]))
+        self.assertFalse(base["correction_energy"]["rails"])
+        arms = {"2_sync": data, "2_bypass": base}
+        pair = compare_to_bypass(arms)["2_sync"]
+        self.assertEqual(pair["game_fps_delta"], -1)
+        self.assertEqual(pair["game_p95_delta_ms"], 1)
+        self.assertEqual(pair["rail_delta"]["SOC"]["mj_per_fresh"], 500)
+        self.assertNotIn("NPU", pair["rail_delta"])
+        base["renderer"]["pid"] = 8
+        base["correction_energy"]["window_power"]["SOC"]["source"] = "HWiNFO"
+        self.assertEqual(compare_to_bypass(arms), {})
+        base["renderer"]["pid"] = 7
+        base["round"] = 1
+        self.assertEqual(compare_to_bypass(arms), {})
+
     def test_reprojection_flag_checked(self):
         config = dict(sync_mode=True, npu_deadline_hz=60)
         with self.assertRaises(RuntimeError):
@@ -60,6 +96,49 @@ class SessionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 select_game(title, windows)
 
+    def test_paired_work_and_order(self):
+        from scripts.benchmark_sustained_session import session_order, paired_work
+        order = session_order(["sync", "async"], 2, True)
+        self.assertEqual([(a, v) for _, a, v in order[:4]], [(a, v) for _, a, v in reversed(order[4:])])
+        def row(variant, time, source="PDH"):
+            rail = dict(source=source, gross_mj_per_fresh=time)
+            return dict(variant=variant, arm="sync", round=1, resolution=[2880, 1800],
+                        overall=dict(fresh_corrections=10, qnn_ms_p95=time),
+                        correction_energy=dict(rails={"SOC":rail}))
+        arms = {"a": row("candidate", 12)}
+        self.assertFalse(paired_work(arms))
+        arms["b"] = row("control", 14, "HWiNFO")
+        work = paired_work(arms)["sync"]
+        self.assertEqual(work["qnn_ms_p95"], {"delta": -2, "pairs": 1})
+        self.assertNotIn("SOC_mj_per_fresh", work)
+        arms["b"] = row("control", 14)
+        self.assertEqual(paired_work(arms)["sync"]["SOC_mj_per_fresh"]["delta"], -2)
+        arms["b"]["overall"]["fresh_corrections"] = 0
+        self.assertFalse(paired_work(arms))
+
+    def test_local_motion_requires_the_expected_mode_and_real_samples(self):
+        sess = dict(config=dict(sync_mode=False, temporal_reprojection=True, local_motion=False),
+                    overall=dict(suppressed_edits=1))
+        with self.assertRaisesRegex(RuntimeError, "Local motion state"):
+            verify_replay_mode("async_local", sess)
+        sess["config"]["local_motion"] = True
+        with self.assertRaisesRegex(RuntimeError, "No local motion"):
+            verify_replay_mode("async_local", sess)
+        sess["async_handoff"] = dict(local_motion_frames=42)
+        verify_replay_mode("async_local", sess)
+        with self.assertRaisesRegex(RuntimeError, "Local motion state"):
+            verify_replay_mode("async_reproject", sess)
+
+    def test_async_reprojection_requires_scene_cut_telemetry(self):
+        sess = {"config": {"sync_mode": False, "temporal_reprojection": True}}
+        with self.assertRaisesRegex(RuntimeError, "scene cuts"):
+            verify_replay_mode("async_reproject", sess)
+        sess["overall"] = {"suppressed_edits": 0}
+        verify_replay_mode("async_reproject", sess)
+        sess["config"]["temporal_reprojection"] = False
+        with self.assertRaisesRegex(RuntimeError, "temporal reprojection"):
+            verify_replay_mode("async_reproject", sess)
+
     def test_session_table_distinguishes_game_and_replay(self):
         data = dict(overall=dict(game_frame_p95_ms=16.67, qnn_ms_p95=9, correction_age_p95_ms=11,
                                  distinct_enhanced_presents=50, fresh_corrections_per_s=2),
@@ -69,6 +148,18 @@ class SessionTests(unittest.TestCase):
         table = session_table(summary)
         self.assertIn("16.67 | - | - | 9.00", table)
         self.assertIn("8/40 fallback", table)
+        data["overall"].update(capture_lead_p95_ms=1.5, source_to_present_p95_ms=12.5,
+                               source_age_samples=48, suppressed_edits=2)
+        self.assertIn("1.50 | 12.50 | 48 | 2", session_table(summary))
+        data["async_handoff"] = dict(late_checks=11, late_hits=9, late_wait_ms=5)
+        self.assertIn("9 | 11 | 5.00", session_table(summary))
+        data["async_handoff"].update(local_motion_applied=15, local_motion_frames=17,
+                                     local_motion_ms_median=.087, local_motion_ms_p95=.199)
+        self.assertIn("15 | 17 | 0.087 | 0.199", session_table(summary))
+        data["overall"]["fresh_corrections"] = 10
+        data["process_cpu"] = {"total_ms": 110}
+        data["unified_graph_work"] = {"execute_ms_per_fresh": 9.5}
+        self.assertIn("9.50 | 11.00 | 40", session_table(summary))
         self.assertIn("No power samples", table)
         data["renderer"] = dict(fps=42, between_presents_ms=dict(p95=26))
         self.assertIn("16.67 | 42.00 | 26.00 | 9.00", session_table(summary))

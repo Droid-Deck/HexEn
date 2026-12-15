@@ -44,6 +44,7 @@
 #include <wrl/client.h>
 
 #include <QnnInterface.h>
+#include "correction_cadence.hpp"
 #include "System/QnnSystemInterface.h"
 #include "HTP/QnnHtpDevice.h"
 #include "HTP/QnnHtpGraph.h"
@@ -103,6 +104,7 @@ constexpr UINT WM_OVERLAY_DCOMP_READY = WM_APP + 12;
 constexpr UINT_PTR TIMER_TRACK_ID = 101;
 constexpr UINT_PTR TIMER_SELFTEST_ANIM_ID = 102;
 constexpr UINT_PTR TIMER_EXIT_ID = 103;
+constexpr UINT_PTR TIMER_LOCK_GAME = 104;
 using universal_teacher::PublishedEffect;
 
 enum HotkeyId : int {
@@ -386,6 +388,8 @@ struct HexagonSession {
     mutable std::mutex perf_mu;
     uint32_t cfg_poll_us = 1000u;
     std::atomic<uint32_t> cur_active_poll_us{0xFFFFFFFFu};
+    // Optional session-owned accumulator. No additional clock reads in ordinary play.
+    std::atomic<uint64_t>* measured_graph_us = nullptr;
     uint64_t execution_serial = 0;  // Only the current inference owner executes graphs.
     std::atomic<uint64_t> reused_graph_calls{0};
     std::atomic<uint64_t> reused_first_only{0};
@@ -960,14 +964,19 @@ public:
             tin.v1.memType = QNN_TENSORMEMTYPE_RAW;
             tin.v1.clientBuf = {in_u16, in_bytes};
         }
-        if (slot.ion_out_u16) {
-            qcheck(api.graphExecute(slot.handle, &tin, 1, &tout, 1, nullptr, nullptr), ("graphExecute:" + slot.name).c_str());
-            if (out_u16 != slot.ion_out_u16) std::memcpy(out_u16, slot.ion_out_u16, out_bytes);
-            return;
+        if (!slot.ion_out_u16) {
+            tout.v1.memType = QNN_TENSORMEMTYPE_RAW;
+            tout.v1.clientBuf = {out_u16, out_bytes};
         }
-        tout.v1.memType = QNN_TENSORMEMTYPE_RAW;
-        tout.v1.clientBuf = {out_u16, out_bytes};
-        qcheck(api.graphExecute(slot.handle, &tin, 1, &tout, 1, nullptr, nullptr), ("graphExecute:" + slot.name).c_str());
+        const double start_ms = measured_graph_us ? now_ms() : 0.0;
+        const auto rc = api.graphExecute(slot.handle, &tin, 1, &tout, 1, nullptr, nullptr);
+        if (measured_graph_us) {
+            const double us = (now_ms() - start_ms) * 1000.0;
+            measured_graph_us->fetch_add(uint64_t(us + 0.5), std::memory_order_relaxed);
+        }
+        if (rc != QNN_SUCCESS) qcheck(rc, ("graphExecute:" + slot.name).c_str());
+        if (slot.ion_out_u16 && out_u16 != slot.ion_out_u16)
+            std::memcpy(out_u16, slot.ion_out_u16, out_bytes);
     }
 
     bool execute_unified_graph_async_probe(int gidx, uint16_t* in_u16, uint32_t in_bytes,
@@ -1408,6 +1417,19 @@ private:
     }
 };
 
+// Defer waking V81 until cache lookup has proved a graph must run.
+// Both a partial mixed-pair hit and a tiled reference still need active votes.
+struct FramePower {
+    bool relax, poll, defaults;
+    std::atomic<uint64_t>& restores;
+
+    void activate(HexagonSession& hex, const unified_panel::LadderPreset& pr) const {
+        if (relax && hex.is_idle_power_relaxed() && hex.set_idle_power_relaxed(false))
+            restores.fetch_add(1, std::memory_order_relaxed);
+        if (poll) hex.select_preset_polling(pr, defaults);
+    }
+};
+
 struct AnyStudentEngine {
     HexagonSession& hex;
     std::unique_ptr<universal_overlay::UniversalEngine> v7;
@@ -1429,6 +1451,28 @@ struct AnyStudentEngine {
         bool repeated=false, swapped=false;
         unsigned remaining=0;
         void invalidate() { repeated=swapped=false; remaining=0; }
+
+        bool matches(const overlay_extras::LastNpuInput& key, int preset, uint64_t execution,
+                     const std::vector<float>& first, const std::vector<float>& last,
+                     bool mixed) const {
+            return remaining && (!mixed || key.matches(preset, execution, coarse, first)) &&
+                   key.matches(preset, execution, base, last);
+        }
+
+        // Retain only the unfiltered correction. Neither a temporal edit nor a published
+        // image is safe to replay. A stream of unique frames makes no cache copies.
+        void miss(const uint16_t* data, size_t count, const std::vector<float>& last,
+                  const std::vector<float>* first, const std::vector<float>* pass2) {
+            if (remaining) --remaining;
+            if (repeated && !remaining) {
+                raw.assign(data, data + count);
+                base = last;
+                if (first) coarse = *first;
+                if (pass2) bridge = *pass2;
+                remaining = 4;
+            }
+            repeated = false;
+        }
     } recent;
     std::vector<float> ref4k_proxy0_;
     std::vector<float> ref4k_cur_rgb_;
@@ -1800,10 +1844,12 @@ struct AnyStudentEngine {
                                double* out_bridge_interp_ms = nullptr,
                                double* out_bridge_lift2_ms = nullptr,
                                double* out_pack1_ms = nullptr,
-                               bool legacy_bridge = false, bool allow_reuse = false) {
+                               bool legacy_bridge = false, bool allow_reuse = false,
+                               const FramePower* power = nullptr) {
         const int pidx = std::clamp(preset_idx, 0, int(hex.unified_presets.size()) - 1);
         const auto& pr = hex.unified_presets[size_t(pidx)];
         if (pr.is_tile_ref && pr.global_idx >= 0 && pr.tile_idx >= 0) {
+            if (power) power->activate(hex, pr);
             if (out_pack1_ms) *out_pack1_ms = 0.0;
             if (out_bridge_ms) *out_bridge_ms = 0.0;
             if (out_bridge_interp_ms) *out_bridge_interp_ms = 0.0;
@@ -1847,9 +1893,8 @@ struct AnyStudentEngine {
                 last_sync_input.matches(pidx, hex.execution_serial, S1.proxy, u_delta1);
             const bool primary = first_hit && (!mixed ||
                 last_sync_input.matches(pidx, hex.execution_serial, S2.proxy, u_next_hi));
-            const bool returning = !primary && recent.remaining &&
-                (!mixed || last_sync_input.matches(pidx,hex.execution_serial,recent.coarse,u_delta1)) &&
-                last_sync_input.matches(pidx,hex.execution_serial,recent.base,mixed ? u_next_hi : u_delta1);
+            const bool returning = !primary && recent.matches(last_sync_input, pidx, hex.execution_serial,
+                                                               u_delta1, mixed ? u_next_hi : u_delta1, mixed);
             if (primary || returning) {
                 const double decode_start = now_ms();
                 if (returning) {
@@ -1881,18 +1926,10 @@ struct AnyStudentEngine {
                 if (out_bridge_lift2_ms) *out_bridge_lift2_ms = 0.0;
                 return out_idx;
             }
-            // Save only when leaving a demonstrably repeated scene, and
-            // expire after four misses. Never cache the temporally blended edit.
-            if (recent.remaining) --recent.remaining;
-            if (recent.repeated && !recent.remaining) {
-                const auto* raw=hex.unified_out_ptr(out_idx,S2);
-                recent.raw.assign(raw,raw+e2.out_elems());
-                recent.base=S2.proxy;
-                if (mixed) recent.coarse=S1.proxy;
-                if (pair) recent.bridge=u_proxy_hi;
-                recent.remaining=4;
-            }
-            recent.repeated=false;
+            if (power) power->activate(hex, pr);
+            if (recent.remaining || recent.repeated)
+                recent.miss(hex.unified_out_ptr(out_idx, S2), e2.out_elems(), S2.proxy,
+                            mixed ? &S1.proxy : nullptr, pair ? &u_proxy_hi : nullptr);
             // Only mixed pairs retain pass one's U16 output in a separate graph slot.
             // A changed fine grid still requires the bridge, pass two and temporal decode.
             reused_sync_first_only = mixed && first_hit;
@@ -1901,6 +1938,7 @@ struct AnyStudentEngine {
                 e1.run_front_from_proxy_nocopy(S1, S1.proxy, in1, pool);
             }
         } else {
+            if (power) power->activate(hex, pr);
             e1.run_front_into(S1, src_bgra, w, h, pitch, in1, pool);
         }
         if (!pr.is_2x || pr.pass2_idx < 0) {
@@ -2000,12 +2038,12 @@ struct AnyStudentEngine {
                           double* out_bridge_interp_ms = nullptr,
                           double* out_bridge_lift2_ms = nullptr,
                           double* out_pack1_ms = nullptr,
-                          bool legacy_bridge = false) {
+                          bool legacy_bridge = false, const overlay_extras::OverlayPostView* view = nullptr) {
         const int out_gidx = run_unified_infer_sync(preset_idx, src_bgra, w, h, pitch, temporal, pool,
                                                     pack_ms, qnn_ms, dec_ms, npu_calls,
                                                     out_bridge_ms, out_bridge_interp_ms,
                                                     out_bridge_lift2_ms, out_pack1_ms, legacy_bridge);
-        compose_unified_sync(out_gidx, src_bgra, pitch, dst_bgra, dst_pitch, strength, boost, use_native, pool, comp_ms, split_x);
+        compose_unified_sync(out_gidx, src_bgra, pitch, dst_bgra, dst_pitch, strength, boost, use_native, pool, comp_ms, split_x, view);
     }
 
     void pack_bgra_any(const std::uint8_t* src_bgra, int w, int h, int pitch,
@@ -2076,7 +2114,9 @@ struct AnyStudentEngine {
 // -----------------------------------------------------------------------------
 using FrameArrivedHandler = ABI::Windows::Foundation::ITypedEventHandler<Capture::Direct3D11CaptureFramePool*, IInspectable*>;
 
-class FrameSignal final : public FrameArrivedHandler {
+using CaptureClosedHandler = ABI::Windows::Foundation::ITypedEventHandler<Capture::GraphicsCaptureItem*, IInspectable*>;
+
+class FrameSignal final : public FrameArrivedHandler, public CaptureClosedHandler {
 public:
     FrameSignal() : handle(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {
         if (!handle) throw std::runtime_error("CreateEventW failed");
@@ -2085,9 +2125,11 @@ public:
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** result) override {
         if (!result) return E_POINTER;
         *result = nullptr;
-        if (id != __uuidof(IUnknown) && id != __uuidof(IAgileObject) && id != __uuidof(FrameArrivedHandler))
-            return E_NOINTERFACE;
-        *result = static_cast<FrameArrivedHandler*>(this);
+        if (id == __uuidof(CaptureClosedHandler))
+            *result = static_cast<CaptureClosedHandler*>(this);
+        else if (id == __uuidof(IUnknown) || id == __uuidof(IAgileObject) || id == __uuidof(FrameArrivedHandler))
+            *result = static_cast<FrameArrivedHandler*>(this);
+        else return E_NOINTERFACE;
         AddRef();
         return S_OK;
     }
@@ -2102,6 +2144,12 @@ public:
         return S_OK;
     }
 
+    HRESULT STDMETHODCALLTYPE Invoke(Capture::IGraphicsCaptureItem*, IInspectable*) override {
+        closed.store(true);
+        SetEvent(handle);
+        return S_OK;
+    }
+    std::atomic<bool> closed{false};
     const HANDLE handle;
 
 private:
@@ -2132,8 +2180,8 @@ struct WgcCapture {
     ComPtr<Capture::IDirect3D11CaptureFramePool> pool;
     ComPtr<Capture::IGraphicsCaptureSession> session;
     ComPtr<FrameSignal> signal;
-    EventRegistrationToken token{};
-    bool subscribed = false;
+    EventRegistrationToken token{}, closed_token{};
+    bool subscribed = false, watching_close = false;
     bool border_disabled = false;
     ABI::Windows::Graphics::SizeInt32 pool_size{};
 
@@ -2150,6 +2198,10 @@ struct WgcCapture {
     }
 
     void stop() {
+        if (watching_close && item) {
+            item->remove_Closed(closed_token);
+            watching_close = false;
+        }
         if (subscribed && pool) {
             pool->remove_FrameArrived(token);
             subscribed = false;
@@ -2184,6 +2236,7 @@ struct WgcCapture {
                      2, pool_size, pool.GetAddressOf()),
                  "CreateFreeThreaded");
         signal.Attach(new FrameSignal);
+        watching_close = SUCCEEDED(item->add_Closed(signal.Get(), &closed_token));
         hr_check(pool->add_FrameArrived(signal.Get(), &token), "add_FrameArrived");
         subscribed = true;
         hr_check(pool->CreateCaptureSession(item.Get(), session.GetAddressOf()), "CreateCaptureSession");
@@ -2213,15 +2266,21 @@ struct WgcCapture {
     }
 
     ComPtr<Capture::IDirect3D11CaptureFrame> drain_latest(size_t& dropped,
-                                                         std::vector<double>* out_sys_rel_ms = nullptr) {
+                                                         std::vector<double>* out_sys_rel_ms = nullptr,
+                                                         double* latest_ms = nullptr) {
         ComPtr<Capture::IDirect3D11CaptureFrame> cur;
         for (;;) {
             ComPtr<Capture::IDirect3D11CaptureFrame> next;
-            if (!pool || FAILED(pool->TryGetNextFrame(next.GetAddressOf())) || !next) break;
-            if (out_sys_rel_ms) {
+            if (!pool) break;
+            hr_check(pool->TryGetNextFrame(next.GetAddressOf()), "WGC TryGetNextFrame");
+            if (!next) break;
+            if (latest_ms) *latest_ms = 0.0; // Never reuse a dropped frame's timestamp.
+            if (out_sys_rel_ms || latest_ms) {
                 ABI::Windows::Foundation::TimeSpan ts{};
                 if (SUCCEEDED(next->get_SystemRelativeTime(&ts))) {
-                    out_sys_rel_ms->push_back(double(ts.Duration) * 1e-4);
+                    const double stamp = double(ts.Duration) * 1e-4;
+                    if (latest_ms) *latest_ms = stamp;
+                    if (out_sys_rel_ms && stamp > 0) out_sys_rel_ms->push_back(stamp);
                 }
             }
             if (cur) {
@@ -2237,9 +2296,8 @@ struct WgcCapture {
 };
 
 // -----------------------------------------------------------------------------
-// DXGI Desktop Duplication Capture (Fallback & Explicit --capture dxgi Backend)
-// Captures the hardware compositor scanout directly (works on DX9/DX11 games where
-// per-window WGC stalls or fails, and respects WDA_EXCLUDEFROMCAPTURE on Win10 2004+/11).
+// Desktop Duplication is explicit only. Some desktop/driver combinations
+// produce excluded-window artifacts, so Auto stays on Windows Graphics Capture.
 // -----------------------------------------------------------------------------
 struct DesktopDupCapture {
     ComPtr<IDXGIOutputDuplication> dup;
@@ -2281,20 +2339,18 @@ struct DesktopDupCapture {
         DXGI_OUTPUT_DESC matched_desc{};
         for (UINT i = 0;; ++i) {
             ComPtr<IDXGIOutput> out;
-            if (adapter->EnumOutputs(i, out.GetAddressOf()) == DXGI_ERROR_NOT_FOUND) break;
+            const HRESULT enum_hr = adapter->EnumOutputs(i, out.GetAddressOf());
+            if (enum_hr == DXGI_ERROR_NOT_FOUND) break;
+            hr_check(enum_hr, "DesktopDup EnumOutputs");
             DXGI_OUTPUT_DESC desc{};
             if (FAILED(out->GetDesc(&desc))) continue;
-            if (!matched) {
-                matched = out;
-                matched_desc = desc;
-            }
-            if (target_mon && desc.Monitor == target_mon) {
+            if (target_mon && desc.Monitor == target_mon && desc.AttachedToDesktop) {
                 matched = out;
                 matched_desc = desc;
                 break;
             }
         }
-        if (!matched) throw std::runtime_error("DesktopDup: no DXGI output found");
+        if (!matched) throw std::runtime_error("DesktopDup: display not on this adapter. Try WGC.");
         HRESULT dhr = E_FAIL;
         ComPtr<IDXGIOutput5> out5;
         if (SUCCEEDED(matched.As(&out5))) {
@@ -2318,19 +2374,21 @@ struct DesktopDupCapture {
     }
 
     // Returns: 1 = frame acquired, 0 = timeout (no new desktop update), -1 = access lost / needs re-init
-    int acquire(ComPtr<ID3D11Texture2D>& out_tex, UINT timeout_ms) {
+    int acquire(ComPtr<ID3D11Texture2D>& out_tex, UINT timeout_ms, double* source_ms = nullptr) {
         if (!dup) return -1;
         release_frame();
         DXGI_OUTDUPL_FRAME_INFO info{};
         ComPtr<IDXGIResource> res;
         const HRESULT hr = dup->AcquireNextFrame(timeout_ms, &info, res.GetAddressOf());
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) return 0;
-        if (FAILED(hr)) return -1;
+        hr_check(hr, "DesktopDup AcquireNextFrame");
         frame_acquired = true;
-        if (FAILED(res.As(&out_tex)) || !out_tex) {
-            release_frame();
-            return -1;
+        if (source_ms) {
+            LARGE_INTEGER freq{};
+            *source_ms = info.LastPresentTime.QuadPart > 0 && QueryPerformanceFrequency(&freq)
+                ? 1000.0 * double(info.LastPresentTime.QuadPart) / double(freq.QuadPart) : 0.0;
         }
+        hr_check(res.As(&out_tex), "DesktopDup source texture");
         return 1;
     }
 
@@ -2507,9 +2565,12 @@ struct OverlayState {
     std::atomic<bool> force_borderless{false};
     std::atomic<int> capture_mode{int(CaptureBackend::Auto)};
     std::atomic<int> split_mode{0}; // 0=Off, 1=50%, 2=25%, 3=75%, 4=Cursor Wipe, 5=Cursor Loupe
-    std::atomic<bool> mini_panel{false};
+    std::atomic<bool> mini_panel{false}, compact_panel{false};
     std::atomic<bool> auto_preset{false};
     std::atomic<bool> hud_guard{false};
+    std::atomic<bool> local_motion{false};
+    hexen::PairPolicy pair_policy = hexen::PairPolicy::Auto;
+    std::atomic<overlay_extras::ImageTuning> image{overlay_extras::ImageTuning{}};
     std::atomic<int> xray_mode{0}; // 0=Off, 1=4x Signed Delta, 2=AO Cyan / Bounce Amber Heatmap
     std::atomic<bool> snapshot_requested{false};
     std::atomic<bool> snapshot_busy{false};
@@ -2623,6 +2684,7 @@ struct OverlayState {
     TargetRect rect{};
 
     // Telemetry & self-test counters
+    std::atomic<uint64_t> graph_us{0};
     std::atomic<uint64_t> npu_calls{0};
     std::atomic<uint64_t> presented_frames{0};
     std::atomic<uint64_t> present_busy{0};
@@ -2657,6 +2719,47 @@ struct OverlayState {
     std::string worker_error;
     std::string last_attach_error;
     std::atomic<bool> capture_denied{false};
+    std::atomic<uint64_t> presented_generation{0}, capture_retries{0};
+    std::atomic<double> capture_started_ms{0}, first_frame_ms{-1}, last_frame_at{0}, last_present_at{0};
+    std::atomic<unsigned> shortcut_failures{0};
+    std::atomic<bool> waiting_focus{false};
+    std::string capture_route, capture_display;
+    HMONITOR tracked_display = nullptr; // UI thread only
+
+    void invalidate_capture() {
+        dcomp_ready.store(false);
+        target_generation.fetch_add(1);
+        notify_worker();
+    }
+    void capture_error(const std::string& error) {
+        std::lock_guard<std::mutex> g(sample_lock);
+        last_attach_error = error;
+        capture_retries.fetch_add(1);
+        capture_route.clear();
+    }
+    std::string capture_status(bool detailed = false) {
+        if (!enabled.load()) return "Bypass";
+        if (waiting_focus.load()) return "Hidden - focus the game";
+        if (!should_capture.load()) return "Waiting for target";
+        std::lock_guard<std::mutex> g(sample_lock);
+        if (capture_denied.load()) return "Capture denied - check desktop access";
+        if (capture_route.empty()) return last_attach_error.empty() ? "Connecting..." : "Retrying - " + last_attach_error;
+        if (first_frame_ms.load() < 0) return capture_route + " - waiting for first frame";
+        if (!dcomp_ready.load()) return capture_route + " - waiting for present";
+        if (!detailed) return capture_route + (now_ms()-last_frame_at.load() > 1000 ? " - no new frame" : " - live");
+        auto age = [](double t) { return t > 0 ? std::to_string(int(std::max(0., now_ms()-t))) + " ms" : "-"; };
+        return capture_route + "   Frame " + age(last_frame_at.load()) + "   Present " + age(last_present_at.load());
+    }
+    Json capture_report() {
+        std::lock_guard<std::mutex> g(sample_lock);
+        const auto mode=CaptureBackend(capture_mode.load());
+        return {{"requested", mode==CaptureBackend::Auto ? "auto" : mode==CaptureBackend::Wgc ? "wgc" : "dxgi"},
+                {"actual",capture_route}, {"display",capture_display},
+                {"generation",target_generation.load()}, {"retries",capture_retries.load()},
+                {"first_frame_ms",first_frame_ms.load() < 0 ? Json(nullptr) : Json(first_frame_ms.load())},
+                {"waiting_focus",waiting_focus.load()}, {"last_error",last_attach_error},
+                {"failed_hotkeys",shortcut_failures.load()}};
+    }
 };
 
 std::atomic<OverlayState*> g_winevent_state{nullptr};
@@ -2721,6 +2824,8 @@ overlay_extras::AppProfileEntry capture_current_app_profile(OverlayState& st) {
     e.sync_mode = st.sync_mode.load(std::memory_order_relaxed);
     e.deadline_hz = st.deadline_hz.load(std::memory_order_relaxed);
     e.hud_guard = st.hud_guard.load(std::memory_order_relaxed);
+    e.image = st.image.load();
+    e.local_motion = st.local_motion.load(std::memory_order_relaxed);
     e.auto_preset = st.auto_preset.load(std::memory_order_relaxed);
     std::lock_guard<std::mutex> g(st.lock);
     const int fi = st.active_family_idx.load(std::memory_order_relaxed);
@@ -2743,6 +2848,9 @@ void apply_app_profile(OverlayState& st, const std::string& exe, const overlay_e
     if (!st.deadline_override)
         st.deadline_hz.store(overlay_extras::saved_deadline_hz(prof.deadline_hz, st.saved_deadline));
     st.hud_guard.store(prof.hud_guard, std::memory_order_release);
+    if (st.panel_ptr) st.panel_ptr->cancel_drag();
+    st.image.store(prof.image);
+    st.local_motion.store(prof.local_motion, std::memory_order_release);
     st.auto_preset.store(prof.auto_preset, std::memory_order_release);
     int new_fam = prev_fam;
     {
@@ -2809,7 +2917,10 @@ void save_overlay_prefs(OverlayState& st) {
             {"npu_deadline_hz", st.saved_deadline},
             {"split_mode", st.split_mode.load(std::memory_order_relaxed)},
             {"mini_panel", st.mini_panel.load(std::memory_order_relaxed)},
+            {"compact_panel", st.compact_panel.load()},
+            {"image", overlay_extras::image_json(st.image.load())},
             {"hud_guard", st.hud_guard.load(std::memory_order_relaxed)},
+            {"local_motion", st.local_motion.load(std::memory_order_relaxed)},
             {"auto_preset", st.auto_preset.load(std::memory_order_relaxed)},
             {"app_profiles", profiles_j},
         };
@@ -3142,6 +3253,14 @@ void sync_overlay_window(OverlayState& st) {
         last_ew = st.last_elev_warn_hwnd;
     }
     if (!ov) return;
+    if (mon_mode) {
+        MONITORINFO info{sizeof(info)};
+        if (!mon || !GetMonitorInfoW(mon,&info)) {
+            mon = get_monitor_by_index(0);
+            { std::lock_guard<std::mutex> g(st.lock); st.target_monitor = mon; }
+            st.invalidate_capture();
+        }
+    }
 
     // Auto-reattach for --title-match (handles Launcher -> Game handoff like SkyrimSELauncher -> SkyrimSE,
     // or starting the overlay before launching the game!)
@@ -3152,8 +3271,18 @@ void sync_overlay_window(OverlayState& st) {
             const std::string cur_t = to_lower_ascii(window_title_utf8(target));
             launcher_active = (cur_t.find("launcher") != std::string::npos);
         }
-        if (need_scan || launcher_active) {
-            HWND found = find_window_by_title_substr(title_needle, ov);
+        HWND fg = GetForegroundWindow();
+        // Do not steal a valid game target for a browser tab or console
+        // that merely mentions the game in its title.
+        bool game_foreground = false;
+        if (fg && fg != target && fg != ov && !need_scan && !launcher_active) {
+            const auto title = to_lower_ascii(window_title_utf8(fg));
+            game_foreground = title == title_needle ||
+                (title_needle.find("skyrim") != std::string::npos &&
+                 overlay_extras::resolve_hwnd_exe_lower(fg, GetCurrentProcessId()) == "skyrimse.exe");
+        }
+        if (need_scan || launcher_active || game_foreground) {
+            HWND found = game_foreground ? fg : find_window_by_title_substr(title_needle, ov);
             if (found && found != target) {
                 {
                     std::lock_guard<std::mutex> g(st.lock);
@@ -3161,8 +3290,7 @@ void sync_overlay_window(OverlayState& st) {
                     st.target_monitor = nullptr;
                 }
                 target = found;
-                st.target_generation.fetch_add(1, std::memory_order_release);
-                st.notify_worker();
+                st.invalidate_capture();
                 std::fprintf(stderr, "[overlay] Auto-attached to window \"%s\" (HWND=%llu)\n",
                              window_title_utf8(found).c_str(),
                              static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(found)));
@@ -3182,7 +3310,7 @@ void sync_overlay_window(OverlayState& st) {
         st.last_borderless_hwnd = target;
     }
 
-    // Warn once if the target/foreground app is Elevated (Administrator) while overlay is not (UIPI blocks topmost!)
+    // Report a privilege mismatch without assuming it caused the visibility problem.
     if (!is_current_process_elevated()) {
         HWND check_hw = mon_mode ? GetForegroundWindow() : target;
         if (check_hw && check_hw != ov && check_hw != last_ew && is_hwnd_elevated(check_hw)) {
@@ -3192,7 +3320,7 @@ void sync_overlay_window(OverlayState& st) {
             }
             std::fprintf(stderr,
                          "[overlay] WARNING: \"%s\" is running as Administrator while the overlay is not.\n"
-                         "          Windows UIPI blocks overlays & hotkeys over elevated apps — re-run from an Administrator terminal!\n",
+                         "          Try running both programs normally with matching privileges.\n",
                          window_title_utf8(check_hw).c_str());
             std::fflush(stderr);
         }
@@ -3202,6 +3330,11 @@ void sync_overlay_window(OverlayState& st) {
     sync_active_app_profile(st, mon_mode, target);
 
     TargetRect tr = compute_target_rect(mon_mode, target, mon);
+    if (tr.valid) {
+        HMONITOR display = mon_mode ? mon : MonitorFromWindow(target,MONITOR_DEFAULTTONEAREST);
+        if (st.tracked_display && st.tracked_display != display) st.invalidate_capture();
+        st.tracked_display = display;
+    }
     bool should_show = st.enabled.load(std::memory_order_acquire) && tr.valid;
     if (should_show && !mon_mode && !st.always_visible.load(std::memory_order_acquire)) {
         HWND fg = GetForegroundWindow();
@@ -3221,17 +3354,22 @@ void sync_overlay_window(OverlayState& st) {
         std::lock_guard<std::mutex> g(st.lock);
         st.rect = tr;
     }
+    st.waiting_focus.store(tr.valid && st.enabled.load() && !should_show);
     const bool prev_sc = st.should_capture.exchange(should_show, std::memory_order_acq_rel);
     if (prev_sc != should_show) {
         st.notify_worker();
     }
     update_track_timer_interval(st, ov, mon_mode, target, title_needle, should_show);
 
-    const bool want_visible = should_show && st.dcomp_ready.load(std::memory_order_acquire);
+    const bool want_visible = should_show && st.dcomp_ready.load(std::memory_order_acquire) &&
+        st.presented_generation.load() == st.target_generation.load();
     if (!want_visible) {
         if (st.overlay_visible.exchange(false, std::memory_order_acq_rel) || IsWindowVisible(ov)) {
             ShowWindow(ov, SW_HIDE);
         }
+        // The independent controls must remain reachable even before the first frame.
+        if (st.panel_ptr && st.panel_ptr->is_visible() && needs_topmost_raise(st.panel_ptr->hwnd(), ov))
+            SetWindowPos(st.panel_ptr->hwnd(), HWND_TOPMOST, 0,0,0,0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
         return;
     }
 
@@ -3293,6 +3431,28 @@ void log_status(OverlayState& st, const char* event) {
     if (st.panel_ptr) st.panel_ptr->repaint();
 }
 
+// Called on the UI thread from the tray and the controls.
+void capture_action(OverlayState& st, HexEnTray::Action action) {
+    if (action == HexEnTray::LockGame) {
+        st.set_toast("Focus the game within 3 seconds");
+        SetTimer(st.overlay_hwnd, TIMER_LOCK_GAME, 3000, nullptr);
+        return;
+    }
+    KillTimer(st.overlay_hwnd, TIMER_LOCK_GAME);
+    if (action == HexEnTray::Monitor) {
+        std::lock_guard<std::mutex> g(st.lock);
+        if (st.target_hwnd) st.target_monitor = MonitorFromWindow(st.target_hwnd,MONITOR_DEFAULTTONEAREST);
+        if (!st.target_monitor) st.target_monitor = get_monitor_by_index(0);
+        st.target_hwnd = nullptr;
+        st.title_match_lower.clear();
+        st.monitor_mode.store(true);
+    } else if (action == HexEnTray::AutoCapture) st.capture_mode.store(int(CaptureBackend::Auto));
+    else if (action == HexEnTray::WindowsCapture) st.capture_mode.store(int(CaptureBackend::Wgc));
+    else if (action == HexEnTray::Duplication) st.capture_mode.store(int(CaptureBackend::Dxgi));
+    st.invalidate_capture();
+    sync_overlay_window(st);
+}
+
 LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_NCCREATE) {
         auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
@@ -3317,6 +3477,19 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
                 sync_overlay_window(*st);
+            } else if (wp == TIMER_LOCK_GAME) {
+                KillTimer(hwnd, TIMER_LOCK_GAME);
+                if (HWND fg = GetForegroundWindow(); fg && fg != hwnd && IsWindowVisible(fg) && !IsIconic(fg)) {
+                    DWORD pid = 0;
+                    GetWindowThreadProcessId(fg, &pid);
+                    if (pid && pid != GetCurrentProcessId()) {
+                        { std::lock_guard<std::mutex> g(st->lock);
+                          st->target_hwnd = fg; st->target_monitor = nullptr; st->title_match_lower.clear(); }
+                        st->monitor_mode.store(false);
+                        st->invalidate_capture();
+                        sync_overlay_window(*st);
+                    }
+                }
             } else if (wp == TIMER_EXIT_ID) {
                 KillTimer(hwnd, TIMER_EXIT_ID);
                 st->stop.store(true, std::memory_order_release);
@@ -3349,9 +3522,8 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DISPLAYCHANGE:
             // Display resolution/mode changed (e.g. game switched monitor resolution):
             // re-sync overlay bounds and trigger clean capture re-attachment!
+            st->invalidate_capture();
             sync_overlay_window(*st);
-            st->target_generation.fetch_add(1, std::memory_order_release);
-            st->notify_worker();
             return 0;
         case WM_HOTKEY: {
             switch (int(wp)) {
@@ -3410,6 +3582,7 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             std::lock_guard<std::mutex> g(st->lock);
                             st->target_hwnd = fg;
                             st->target_monitor = nullptr;
+                            st->title_match_lower.clear();
                         }
                         st->monitor_mode.store(false);
                         st->target_generation.fetch_add(1);
@@ -3577,7 +3750,74 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 // -----------------------------------------------------------------------------
 uint64_t fnv1a_64(const void* data, size_t bytes);
 
+static FramePower frame_power(OverlayState& st, bool async) {
+    return {st.relax_idle_power.load(std::memory_order_relaxed),
+            st.use_preset_polling || (async && st.rpc_polling_pass2_us >= 0),
+            st.use_preset_polling, st.idle_restore_transitions};
+}
+
+// Only the owner of the inference slot uses this timer. A busy display can
+// still submit hundreds of exact repeats while Hexagon has no work to do.
+static void cached_frame_idle(overlay_extras::NpuIdleTimer& idle, bool hit,
+                              HexagonSession& hex, OverlayState& st) {
+    if (!hit || !st.relax_idle_power.load(std::memory_order_relaxed)) {
+        idle.reset();
+        return;
+    }
+    if (!idle.ready(now_ms(), false) || hex.is_idle_power_relaxed()) return;
+    if (hex.set_idle_power_relaxed(true))
+        st.idle_relax_transitions.fetch_add(1, std::memory_order_relaxed);
+    else
+        idle.reset();
+}
+
+// Only the display consumer touches this scratch. The producer's proxy and
+// edit stay immutable even when several display ticks share the same result.
+struct DisplayAlignment {
+    universal_teacher::LocalMotion field;
+    hexen::RejectionHistory cuts;
+    std::atomic<bool> prefer_fresh{false};
+    // Skipping alignment during a preset change must never carry scratch
+    // rows from the previous grid into a new display tick.
+    struct Result {
+        bool accept = true;
+        int dx = 0, dy = 0;
+        const universal_teacher::LocalMotion* motion = nullptr;
+        double local_ms = 0;
+    };
+    std::vector<double> costs;
+    uint64_t frames = 0, applied = 0;
+
+    void reset_stats() { costs.clear(); frames = applied = 0; }
+
+    Result align(const universal_teacher::UniversalTeacherEngine& engine,
+                 const std::vector<float>& ref, const std::vector<float>& edit,
+                 universal_teacher::ProxyView cur, bool enabled,
+                 returnal_fast::ThreadPool& pool, bool measure) {
+        Result result;
+        result.accept = engine.align_display(ref, cur, result.dx, result.dy, enabled);
+        prefer_fresh.store(cuts.observe(result.accept), std::memory_order_relaxed);
+        if (!result.accept || !enabled) return result;
+        const double t = measure ? now_ms() : 0.0;
+        if (field.build(ref, edit, cur, engine.grid_w(), engine.grid_h(), result.dx, result.dy, pool))
+            result.motion = &field;
+        if (measure) {
+            result.local_ms = now_ms() - t;
+            ++frames;
+            if (result.motion) ++applied;
+            if (costs.size() < 20000) costs.push_back(result.local_ms);
+        }
+        return result;
+    }
+};
+
 struct AsyncTeacherRunner {
+    DisplayAlignment alignment;
+    // The display is the sole submitter. Its ProxyView expires before the
+    // next submission. During that interval the unified worker only reads
+    // input elements and swaps allocations between pending, in-flight and
+    // pool-owned buffers. Keep even failed in-flight work alive until join.
+    std::vector<float> in_flight1, in_flight2;
     std::mutex mu;
     std::condition_variable cv_in;
     std::condition_variable cv_out;
@@ -3592,6 +3832,7 @@ struct AsyncTeacherRunner {
     int pending_preset = 0;
     uint64_t pending_seq = 0;
     double pending_capture_ms = 0.0;
+    double pending_capture_lead_ms = -1.0;
     uint64_t finished_pending_seq = 0;
     float temporal_val = 0.30f;
 
@@ -3608,6 +3849,7 @@ struct AsyncTeacherRunner {
     int ready_out_gidx = 0;
     uint64_t ready_seq = 0;
     double ready_capture_ms = 0.0;
+    double ready_capture_lead_ms = -1.0;
     double last_front_ms = 0.0, last_hex_ms = 0.0, last_back_ms = 0.0;
     double last_bridge_ms = 0.0, last_bridge_interp_ms = 0.0, last_bridge_lift2_ms = 0.0;
     std::exception_ptr err;
@@ -3625,6 +3867,32 @@ struct AsyncTeacherRunner {
     uint64_t fresh_effects_published = 0;
     std::atomic<uint64_t> published_effects_atomic{0};
     uint64_t fresh_effects_consumed = 0;
+    uint64_t late_checks = 0, late_hits = 0;
+    uint64_t pair_waits = 0, pair_hits = 0;
+    double pair_wait_ms = 0;
+    std::vector<double> pickup_ms;
+    unsigned late_misses = 0, late_skip = 0;
+    double late_wait_ms = 0.0;
+
+    // A publication just after the latch would otherwise cost a whole extra
+    // display interval. Sleep only for a near-due result, never spin or wait
+    // for a slow graph, a capped producer, or the first edit.
+    void catch_near_ready(std::unique_lock<std::mutex>& lock, double cap_hz) {
+        if (late_skip) { --late_skip; return; }
+        if (cap_hz > 0 || !disp_effect || !disp_seq || ready_seq != disp_seq ||
+            pending_seq == finished_pending_seq || last_hex_ms <= 0 || paused || pause_req || stop_req || err)
+            return;
+        const double start = now_ms();
+        const double age = start - pending_capture_ms;
+        if (age < 6 || age > 25 || age < last_hex_ms || age > last_hex_ms + 4) return;
+        ++late_checks;
+        cv_out.wait_for(lock, std::chrono::microseconds(800), [&] {
+            return ready_seq != disp_seq || err || stop_req || pause_req;
+        });
+        late_wait_ms += now_ms() - start;
+        if (ready_seq != disp_seq) { ++late_hits; late_misses = 0; }
+        else if (++late_misses >= 3) { late_misses = 0; late_skip = 60; }
+    }
     uint64_t prod_pair_copy_ops = 0;
     uint64_t prod_proxy_restore_copy_ops = 0;
     uint64_t prod_copied_bytes_total = 0;
@@ -3646,6 +3914,7 @@ struct AsyncTeacherRunner {
     int disp_out_gidx = 0;
     uint64_t disp_seq = 0;
     double disp_capture_ms = 0.0;
+    double disp_capture_lead_ms = -1.0;
     double prev_present_ms = 0.0;
 
     // Producer-private buffer recycler: returns a buffer solely owned by effect_pool_ (use_count == 1)
@@ -3676,6 +3945,12 @@ struct AsyncTeacherRunner {
         fresh_effects_published = 0;
         published_effects_atomic.store(0, std::memory_order_relaxed);
         fresh_effects_consumed = 0;
+        late_checks = late_hits = 0;
+        alignment.reset_stats();
+        pair_waits = pair_hits = 0;
+        pair_wait_ms = 0;
+        pickup_ms.clear();
+        late_wait_ms = 0;
         prod_pair_copy_ops = 0;
         prod_proxy_restore_copy_ops = 0;
         prod_copied_bytes_total = 0;
@@ -3696,6 +3971,10 @@ struct AsyncTeacherRunner {
         uint64_t pub_n = 0, con_n = 0, p_pair = 0, p_rest = 0, p_bytes = 0, d_pair = 0, d_bytes = 0;
         uint64_t h_ops = 0, h_bytes = 0;
         double qnn_cpu_ms = 0.0, p1_cpu_ms = 0.0, p2_cpu_ms = 0.0, prod_cpu_ms = 0.0;
+        uint64_t wait_n = 0, hit_n = 0, pair_n = 0, newer_n = 0;
+        double held_ms = 0;
+        std::vector<double> pickup;
+        double wait_ms = 0.0;
         bool leg = false, reuse_h = false;
         {
             std::lock_guard<std::mutex> lk(mu);
@@ -3707,6 +3986,13 @@ struct AsyncTeacherRunner {
             executed = executed_qnn_ms_samples;
             pub_n = fresh_effects_published;
             con_n = fresh_effects_consumed;
+            pair_n = pair_waits;
+            newer_n = pair_hits;
+            held_ms = pair_wait_ms;
+            pickup = pickup_ms;
+            wait_n = late_checks;
+            hit_n = late_hits;
+            wait_ms = late_wait_ms;
             p_pair = prod_pair_copy_ops;
             p_rest = prod_proxy_restore_copy_ops;
             p_bytes = prod_copied_bytes_total;
@@ -3730,6 +4016,13 @@ struct AsyncTeacherRunner {
             {"reuse_published_history", reuse_h},
             {"fresh_effects_published", pub_n},
             {"fresh_effects_consumed", con_n},
+            {"local_motion_frames", alignment.frames},
+            {"local_motion_applied", alignment.applied},
+            {"local_motion_ms_median", percentile(alignment.costs, 0.50)},
+            {"local_motion_ms_p95", percentile(alignment.costs, 0.95)},
+            {"pair_waits", pair_n}, {"pair_hits", newer_n}, {"pair_wait_ms", held_ms},
+            {"pickup_ms_med", percentile(pickup, 0.5)}, {"pickup_ms_p95", percentile(pickup, 0.95)},
+            {"late_checks", wait_n}, {"late_hits", hit_n}, {"late_wait_ms", wait_ms},
             {"peak_pool_buffers", peak_pool_buffers.load(std::memory_order_relaxed)},
             {"writable_buffer_waits", writable_buffer_waits.load(std::memory_order_relaxed)},
             {"prod_pair_copies_per_effect", double(p_pair) * inv_pub},
@@ -3788,19 +4081,33 @@ struct AsyncTeacherRunner {
             returnal_fast::ThreadPool npu_pool(std::max(2, npu_threads));
             uint64_t consumed_seq = 0;
             double last_infer_start_ms = 0.0;
-            std::vector<float> local_p1, local_p2, delta1, prod_edit, prod_proxy;
+            hexen::CorrectionCadence cadence;
+            auto& local_p1 = in_flight1;
+            auto& local_p2 = in_flight2;
+            std::vector<float> delta1, prod_edit, prod_proxy;
             overlay_extras::LastNpuInput prior;
+            AnyStudentEngine::ReturnCache recent;
+            overlay_extras::NpuIdleTimer cached_idle;
+            // A returning correction advances temporal history while the resident ION
+            // output still belongs to the interrupted frame. Pin its immutable key
+            // only until the next primary hit or execution, never across a flush.
+            std::shared_ptr<const PublishedEffect> held_key;
             try {
                 for (;;) {
                     float temp_cur = 0.30f;
                     int pidx = 0;
                     double local_capture_ms = 0.0;
+                    double local_capture_lead_ms = -1.0;
                     {
                         std::unique_lock<std::mutex> lk(mu);
                         for (;;) {
                             if (stop_req) break;
                             if (pause_req) {
                                 prior = {};
+                                recent.invalidate();
+                                cadence = {};
+                                cached_idle.reset();
+                                held_key.reset();
                                 paused = true;
                                 cv_out.notify_all();
                                 cv_in.wait(lk, [&]() { return stop_req || !pause_req; });
@@ -3818,6 +4125,25 @@ struct AsyncTeacherRunner {
                                         continue;
                                     }
                                 }
+                                const bool prefer_fresh = st.pair_policy == hexen::PairPolicy::Always ||
+                                    (st.pair_policy == hexen::PairPolicy::Auto &&
+                                     alignment.prefer_fresh.load(std::memory_order_relaxed));
+                                if (prefer_fresh && cap_hz <= 0 && !st.legacy_async_copy.load() &&
+                                    (st.temporal_reprojection || st.local_motion.load())) {
+                                    const double start = now_ms();
+                                    const double delay = cadence.wait_ms(pending_seq, pending_capture_ms,
+                                                                         pending_preset, start);
+                                    if (delay > 0) {
+                                        const auto old = pending_seq;
+                                        cv_in.wait_for(lk, std::chrono::microseconds(int64_t(delay*1000)),
+                                                       [&] {return stop_req || pause_req || pending_seq != old;});
+                                        if (stop_req || pause_req) continue;
+                                        ++pair_waits;
+                                        pair_wait_ms += now_ms() - start;
+                                        if (pending_seq != old) ++pair_hits;
+                                        else cadence.cooldown = 9;
+                                    }
+                                }
                                 break;
                             }
                             cv_in.wait(lk, [&]() {
@@ -3831,16 +4157,11 @@ struct AsyncTeacherRunner {
                         pidx = pending_preset;
                         consumed_seq = pending_seq;
                         local_capture_ms = pending_capture_ms;
+                        local_capture_lead_ms = pending_capture_lead_ms;
                         temp_cur = temporal_val;
                     }
                     last_infer_start_ms = now_ms();
-                    if (st.relax_idle_power.load(std::memory_order_relaxed)) {
-                        const bool was_rel = hex.is_idle_power_relaxed();
-                        hex.set_idle_power_relaxed(false);
-                        if (was_rel && !hex.is_idle_power_relaxed()) {
-                            st.idle_restore_transitions.fetch_add(1, std::memory_order_relaxed);
-                        }
-                    }
+                    cadence.submitted(consumed_seq, local_capture_ms, pidx);
                     const bool legacy_br = st.legacy_bridge.load(std::memory_order_relaxed);
                     const bool legacy_cp = st.legacy_async_copy.load(std::memory_order_relaxed);
                     const bool reuse_hist = (!legacy_cp) && st.reuse_published_history.load(std::memory_order_relaxed);
@@ -3873,17 +4194,34 @@ struct AsyncTeacherRunner {
                     // S1.proxy may be overwritten by the second lift. Keep the
                     // unmodified source for temporal decoding and publication.
                     auto& baseline = mixed ? local_p2 : local_p1;
-                    const bool first_hit = cacheable && previous &&
-                        prior.matches(pidx, hex.execution_serial, mixed ? S1.proxy : previous->proxy, local_p1);
-                    const bool repeat = first_hit && (!mixed ||
-                        prior.matches(pidx, hex.execution_serial, previous->proxy, baseline));
-                    if (st.use_preset_polling || st.rpc_polling_pass2_us >= 0)
-                        hex.select_preset_polling(pr, st.use_preset_polling);
+                    const bool same = cacheable && previous && prior.preset == pidx &&
+                                      prior.execution == hex.execution_serial;
+                    if (!same) {
+                        recent.invalidate();
+                        held_key.reset();
+                    }
+                    const auto* resident = held_key ? held_key.get() : previous.get();
+                    const bool first_hit = same && prior.matches(pidx, hex.execution_serial,
+                                            mixed ? S1.proxy : resident->proxy, local_p1);
+                    const bool primary = first_hit && (!mixed ||
+                        prior.matches(pidx, hex.execution_serial, resident->proxy, baseline));
+                    const bool returning = !primary && recent.matches(prior, pidx, hex.execution_serial,
+                                                                        local_p1, baseline, mixed);
+                    const bool repeat = primary || returning;
+                    if (!repeat && (recent.remaining || recent.repeated)) {
+                        auto& slot = output.slot(0);
+                        recent.miss(hex.unified_out_ptr(out_gidx, slot), output.out_elems(), resident->proxy,
+                                    mixed ? &S1.proxy : nullptr, pair ? &slot.proxy : nullptr);
+                    }
+                    if (!returning) held_key.reset();
+                    cached_frame_idle(cached_idle, repeat, hex, st);
+                    if (!repeat) frame_power(st, true).activate(hex, pr);
                     auto finish_effect = [&]() {
                         wip->proxy.swap(baseline);
                         wip->out_gidx = out_gidx;
                         wip->source_seq = consumed_seq;
                         wip->capture_ms = local_capture_ms;
+                        wip->capture_lead_ms = local_capture_lead_ms;
                         if (verify_checksums.load(std::memory_order_relaxed)) {
                             wip->debug_edit_fnv1a = fnv1a_64(wip->edit.data(), wip->edit.size() * sizeof(float));
                             wip->debug_proxy_fnv1a = fnv1a_64(wip->proxy.data(), wip->proxy.size() * sizeof(float));
@@ -3897,8 +4235,15 @@ struct AsyncTeacherRunner {
                         const double t0 = now_ms();
                         wip = acquire_writable_effect();
                         auto& slot = output.slot(0);
-                        output.decode_total_edit_into(pair ? slot.proxy.data() : baseline.data(), baseline,
-                                                      hex.unified_out_ptr(out_gidx, slot), temp_cur,
+                        if (returning) {
+                            if (!held_key) held_key = previous;
+                            recent.remaining = 4;
+                            hex.returned_corrections.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        recent.repeated = primary;
+                        const auto& add = pair ? (returning ? recent.bridge : slot.proxy) : baseline;
+                        const auto* raw = returning ? recent.raw.data() : hex.unified_out_ptr(out_gidx, slot);
+                        output.decode_total_edit_into(add.data(), baseline, raw, temp_cur,
                                                       wip->edit, npu_pool, true, &step_hist_bytes);
                         finish_effect();
                         hex.reused_graph_calls.fetch_add(pair ? 2 : 1, std::memory_order_relaxed);
@@ -4046,7 +4391,11 @@ struct AsyncTeacherRunner {
                         }
                         ready_out_gidx = out_gidx;
                         finished_pending_seq = consumed_seq;
+                        cadence.work = pair && !repeat ? now_ms() - last_infer_start_ms : 0;
+                        if (pickup_ms.size() < 20000 && !repeat && local_capture_ms > 0)
+                            pickup_ms.push_back(last_infer_start_ms - local_capture_ms);
                         ready_capture_ms = local_capture_ms;
+                        ready_capture_lead_ms = local_capture_lead_ms;
                         last_front_ms = f_ms;
                         last_hex_ms = h_ms;
                         last_back_ms = b_ms;
@@ -4113,6 +4462,7 @@ struct AsyncTeacherRunner {
                 for (;;) {
                     float temp_cur = 0.30f;
                     double local_capture_ms = 0.0;
+                    double local_capture_lead_ms = -1.0;
                     {
                         std::unique_lock<std::mutex> lk(mu);
                         for (;;) {
@@ -4145,6 +4495,7 @@ struct AsyncTeacherRunner {
                         local_proxy.swap(pending_proxy);
                         consumed_seq = pending_seq;
                         local_capture_ms = pending_capture_ms;
+                        local_capture_lead_ms = pending_capture_lead_ms;
                         temp_cur = temporal_val;
                     }
                     last_infer_start_ms = now_ms();
@@ -4186,6 +4537,7 @@ struct AsyncTeacherRunner {
                         wip->out_gidx = 0;
                         wip->source_seq = consumed_seq;
                         wip->capture_ms = local_capture_ms;
+                        wip->capture_lead_ms = local_capture_lead_ms;
                         if (verify_checksums.load(std::memory_order_relaxed)) {
                             wip->debug_edit_fnv1a = fnv1a_64(wip->edit.data(), wip->edit.size() * sizeof(float));
                             wip->debug_proxy_fnv1a = fnv1a_64(wip->proxy.data(), wip->proxy.size() * sizeof(float));
@@ -4208,6 +4560,7 @@ struct AsyncTeacherRunner {
                         }
                         finished_pending_seq = consumed_seq;
                         ready_capture_ms = local_capture_ms;
+                        ready_capture_lead_ms = local_capture_lead_ms;
                         last_front_ms = t1 - t0;
                         last_hex_ms = t2 - t1;
                         last_back_ms = b_ms;
@@ -4261,6 +4614,9 @@ struct AsyncTeacherRunner {
         disp_proxy.clear();
         ready_seq = 0;
         disp_seq = 0;
+        late_skip = late_misses = 0;
+        alignment.cuts = {};
+        alignment.prefer_fresh.store(false, std::memory_order_relaxed);
         prev_present_ms = 0.0;
         if (err) {
             auto e = err; err = nullptr;
@@ -4306,7 +4662,16 @@ struct SessionTelemetry {
         double qnn_ms = 0.0;
         double comp_ms = 0.0;
         double pres_ms = 0.0;
+        double capture_lead_ms = -1.0;
+        bool suppressed = false;
     };
+
+    // QPC milliseconds, shared by WGC SystemRelativeTime and DXGI LastPresentTime.
+    // Exclude absent, future and discontinuous timestamps from source-age statistics.
+    static double capture_lead(double source, double dispatch) {
+        const double dt = dispatch - source;
+        return source > 0.0 && dt >= 0.0 && dt <= 10000.0 ? dt : -1.0;
+    }
 
     bool active = false;
     double start_ms = 0.0;
@@ -4360,11 +4725,12 @@ struct SessionTelemetry {
     }
 
     void record_present(HRESULT phr, bool is_async, uint64_t disp_seq,
-                        double age_ms, double qnn_ms, double comp_ms, double pres_ms) {
+                        double age_ms, double qnn_ms, double comp_ms, double pres_ms,
+                        double capture_lead_ms = -1.0, bool suppressed = false) {
         if (!active) return;
         const bool ok = (phr != DXGI_ERROR_WAS_STILL_DRAWING && phr != DXGI_STATUS_OCCLUDED && SUCCEEDED(phr));
         bool distinct = false;
-        if (ok) {
+        if (ok && !suppressed) {
             if (!is_async) {
                 distinct = true;
             } else if (disp_seq > 0 && disp_seq != last_presented_disp_seq) {
@@ -4374,13 +4740,15 @@ struct SessionTelemetry {
         }
         presents.push_back(PresentEvent{
             elapsed_s(), ok, (phr == DXGI_STATUS_OCCLUDED), (phr == DXGI_ERROR_WAS_STILL_DRAWING),
-            distinct, age_ms, qnn_ms, comp_ms, pres_ms
+            distinct, age_ms, qnn_ms, comp_ms, pres_ms, capture_lead_ms, suppressed
         });
     }
 
     Json summarize_range(double t0, double t1) const {
         const double dur = std::max(1e-6, t1 - t0);
-        std::vector<double> gdt, ages, qnns, comps, press;
+        std::vector<double> gdt, ages, qnns, comps, press, leads, source_ages;
+        std::vector<double> suppressed_ages, fresh_ages;
+        uint64_t suppressed = 0;
         uint64_t pres_ok = 0, pres_occ = 0, pres_busy = 0, distinct_cnt = 0, fresh_cnt = 0;
         for (const auto& g : game_intervals) {
             if (g.t_s >= t0 && g.t_s <= t1) gdt.push_back(g.dt_ms);
@@ -4393,9 +4761,19 @@ struct SessionTelemetry {
                     ++distinct_cnt;
                     if (p.qnn_ms > 0.0) ++fresh_cnt;
                 }
-                ages.push_back(p.age_ms);
+                if (p.suppressed) {
+                    ++suppressed;
+                    suppressed_ages.push_back(p.age_ms);
+                } else {
+                    ages.push_back(p.age_ms);
+                    if (p.distinct_enhanced && p.qnn_ms > 0) fresh_ages.push_back(p.age_ms);
+                    if (p.capture_lead_ms >= 0.0) {
+                        leads.push_back(p.capture_lead_ms);
+                        source_ages.push_back(p.age_ms + p.capture_lead_ms);
+                    }
+                }
                 // Re-decoding a cached result is not a zero-latency graph execution.
-                if (p.qnn_ms > 0.0) qnns.push_back(p.qnn_ms);
+                if (!p.suppressed && p.distinct_enhanced && p.qnn_ms > 0.0) qnns.push_back(p.qnn_ms);
                 comps.push_back(p.comp_ms);
                 press.push_back(p.pres_ms);
             } else if (p.occluded) {
@@ -4420,8 +4798,15 @@ struct SessionTelemetry {
             {"fresh_corrections", fresh_cnt},
             {"fresh_corrections_per_s", double(fresh_cnt) / dur},
             {"distinct_enhanced_fps", double(distinct_cnt) / dur},
+            {"suppressed_edits", suppressed},
+            {"suppressed_age_p95_ms", percentile(suppressed_ages, 0.95)},
+            {"fresh_age_p95_ms", percentile(fresh_ages, 0.95)},
+            {"source_age_samples", source_ages.size()},
+            {"capture_lead_p95_ms", leads.empty() ? Json(nullptr) : Json(percentile(leads, 0.95))},
+            {"source_to_present_p95_ms", source_ages.empty() ? Json(nullptr) : Json(percentile(source_ages, 0.95))},
             {"correction_age_p50_ms", percentile(ages, 0.50)},
             {"correction_age_p95_ms", percentile(ages, 0.95)},
+            {"correction_age_p99_ms", percentile(ages, 0.99)},
             {"correction_age_max_ms", percentile(ages, 1.00)},
             {"qnn_ms_med", percentile(qnns, 0.50)},
             {"qnn_ms_p95", percentile(qnns, 0.95)},
@@ -4430,7 +4815,7 @@ struct SessionTelemetry {
         };
     }
 
-    void write_report(const fs::path& out_path, const OverlayState& st, const HexagonSession& hex,
+    void write_report(const fs::path& out_path, OverlayState& st, const HexagonSession& hex,
                       int width, int height, const Json* async_stats = nullptr) const {
         if (!active || out_path.empty()) return;
         const double total_s = std::max(0.001, elapsed_s());
@@ -4461,6 +4846,8 @@ struct SessionTelemetry {
         const double cpu_tot_ms = cpu_k_ms + cpu_u_ms;
         const Json overall_j = summarize_range(0.0, total_s);
         const uint64_t dist_n = overall_j["distinct_enhanced_presents"].get<uint64_t>();
+        const uint64_t fresh_n = overall_j["fresh_corrections"].get<uint64_t>();
+        const double graph_ms = double(st.graph_us.load(std::memory_order_relaxed)) / 1000.0;
         Json rep = {
             {"elapsed_s", total_s},
             {"wall_window_epoch_ms", {start_epoch_ms, end_epoch_ms}},
@@ -4490,6 +4877,10 @@ struct SessionTelemetry {
                 {"park_bypass", st.park_bypass.load(std::memory_order_relaxed)},
                 {"fast_host_pipeline", st.fast_host_pipeline.load(std::memory_order_relaxed)},
                 {"temporal_reprojection", st.temporal_reprojection},
+                {"local_motion", st.local_motion.load()},
+                {"pair_policy", st.pair_policy == hexen::PairPolicy::Always ? "fresh" :
+                                st.pair_policy == hexen::PairPolicy::Off ? "off" : "auto"},
+                {"image", overlay_extras::image_json(st.image.load())},
                 {"fast_npu_lift", st.fast_npu_lift.load(std::memory_order_relaxed)},
             }},
             {"process_cpu", {
@@ -4497,8 +4888,14 @@ struct SessionTelemetry {
                 {"user_ms", cpu_u_ms},
                 {"total_ms", cpu_tot_ms},
                 {"pct_of_wall", cpu_tot_ms / (total_s * 10.0)},
-                {"ms_per_fresh_effect", dist_n > 0 ? (cpu_tot_ms / double(dist_n)) : 0.0},
+                {"ms_per_distinct", dist_n ? cpu_tot_ms / dist_n : 0.0},
+                {"ms_per_fresh_effect", fresh_n ? cpu_tot_ms / fresh_n : 0.0},
             }},
+            {"unified_graph_work", {
+                {"execute_ms", graph_ms},
+                {"execute_ms_per_fresh", fresh_n && graph_ms > 0 ? Json(graph_ms / fresh_n) : Json(nullptr)},
+            }},
+            {"capture", st.capture_report()},
             {"counters", {
                 {"npu_calls", st.npu_calls.load(std::memory_order_relaxed)},
                 {"reused_graph_calls", hex.reused_graph_calls.load(std::memory_order_relaxed)},
@@ -4526,7 +4923,7 @@ struct SessionTelemetry {
         if (replay_tick_ms > 0 && st.sync_mode.load()) {
             uint64_t late = 0;
             for (const auto& p : presents)
-                if (p.ok && p.age_ms > replay_tick_ms) ++late;
+                if (p.ok && !p.suppressed && p.age_ms > replay_tick_ms) ++late;
             rep["sync_replay"] = {
                 {"budget_ms", replay_tick_ms}, {"over_budget", late},
                 {"coordinator_cpu_ms", coordinator_ms},
@@ -4767,6 +5164,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 
         SessionTelemetry sess_tel;
         const bool sess_enabled = !st.session_log_path.empty();
+        if (sess_enabled) model->hex.measured_graph_us = &st.graph_us;
         sess_tel.begin(sess_enabled);
         int last_known_w = 0, last_known_h = 0;
         overlay_extras::NpuIdleTimer idle_timer;
@@ -4825,7 +5223,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 uint64_t last_pub_effects = pipe.published_effects_atomic.load(std::memory_order_relaxed);
                 double last_npu_hz_ms = now_ms();
                 uint32_t latch_dither_tick = 0;
-                bool dcomp_target_announced = false;
+                unsigned failed_attempts = 0;
                 bool first_present_committed = false;
                 bool was_present_occluded = false;
                 RECT mon_desktop_rect{};
@@ -4837,7 +5235,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 struct FrameConfigKey {
                     int w = 0, h = 0, preset = -1, family = -1, strength = -1, boost_idx = -1, split_x = -1, passes = -1;
                     int split_mode = 0, xray_mode = 0, cursor_qx = -1, cursor_qy = -1;
-                    bool native = false, sync = false, hud_guard = false;
+                    bool native = false, sync = false, hud_guard = false, local_motion = false;
+                    overlay_extras::ImageTuning image{};
                     bool same_infer_cfg(const FrameConfigKey& o) const {
                         return w == o.w && h == o.h && preset == o.preset && family == o.family &&
                                passes == o.passes && sync == o.sync;
@@ -4846,7 +5245,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         return same_infer_cfg(o) && strength == o.strength && boost_idx == o.boost_idx &&
                                split_x == o.split_x && split_mode == o.split_mode && xray_mode == o.xray_mode &&
                                cursor_qx == o.cursor_qx && cursor_qy == o.cursor_qy &&
-                               native == o.native && hud_guard == o.hud_guard;
+                               native == o.native && hud_guard == o.hud_guard && local_motion == o.local_motion && image == o.image;
                     }
                 };
                 std::vector<uint8_t> prev_src_sig;
@@ -4893,8 +5292,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     if ((tnow - last_fse_warn_ms) < 6000.0) return;
                     last_fse_warn_ms = tnow;
                     std::fprintf(stderr,
-                                 "[overlay] WARNING (%s): Exclusive Fullscreen detected — Windows DWM hides desktop overlays behind true Exclusive Fullscreen.\n"
-                                 "          Switch the game to Borderless Windowed (e.g. SkyrimPrefs.ini: bFull Screen=0, bBorderless=1) or pass --force-borderless.\n",
+                                 "[overlay] %s. If the picture is missing, restart the game in borderless windowed mode.\n"
+                                 "          Skyrim SE needs bFull Screen=0 and bBorderless=1. A timeout alone does not identify fullscreen mode.\n",
                                  reason);
                     std::fflush(stderr);
                 };
@@ -4960,6 +5359,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     if (want_fam != loaded_family_idx && want_fam >= 0 && want_fam < int(st.families.size())) {
                         pipe.shutdown();
                         const bool changed = switch_worker_model(st, model, loaded_family_idx, want_fam, cur_w, cur_h);
+                        if (sess_enabled) model->hex.measured_graph_us = &st.graph_us;
                         st.live_zero_copy_ion.store(model->hex.zero_copy_ion_active, std::memory_order_relaxed);
                         update_fallback_gop(model->hex, model->engine);
                         auto_gov.reset();
@@ -4998,6 +5398,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     const bool active = st.enabled.load(std::memory_order_acquire) &&
                                         st.should_capture.load(std::memory_order_acquire);
                     if (!active) {
+                        if (was_active) {
+                            st.dcomp_ready.store(false);
+                            attached_gen = 0;
+                        }
                         if (pipe.started && !pipe.is_paused()) {
                             pipe.flush();
                         }
@@ -5110,7 +5514,34 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     // Re-attach capture whenever target HWND / Monitor / capture_mode changes
                     const uint64_t gen = st.target_generation.load(std::memory_order_acquire);
                     const int want_cap_mode = st.capture_mode.load(std::memory_order_acquire);
+                    auto retry_attach = [&](const char* message) {
+                        if (st.dcomp_ready.exchange(false)) PostMessageW(st.overlay_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
+                        wgc.stop();
+                        dxgi_dup.stop();
+                        attached_gen = 0;
+                        attached_cap_mode = -1;
+                        st.capture_error(message);
+                        const bool denied = std::strstr(message, "0x80070005") != nullptr;
+                        st.capture_denied.store(denied);
+                        if (!quiet_logs && failed_attempts == 0) {
+                            std::fprintf(stderr, "[overlay] Waiting to attach capture: %s\n", message);
+                            if (denied) std::fprintf(stderr, restricted_desktop_session()
+                                ? "[overlay] AppContainer session. Launch HexEn.ps1 from PowerShell on the game desktop.\n"
+                                : "[overlay] Use the unlocked game desktop and allow Windows screen capture.\n");
+                        }
+                        failed_attempts = std::min(5u, failed_attempts + 1);
+                        std::unique_lock<std::mutex> lk(st.bypass_mu);
+                        st.bypass_cv.wait_for(lk, std::chrono::milliseconds(50u << failed_attempts), [&] {
+                            return st.stop.load() || gen != st.target_generation.load() || !st.should_capture.load();
+                        });
+                    };
                     if (!using_test_synth && (gen != attached_gen || want_cap_mode != attached_cap_mode)) {
+                        if (st.dcomp_ready.exchange(false)) PostMessageW(st.overlay_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
+                        has_valid_staging = has_latched_staging = first_present_committed = false;
+                        st.first_frame_ms.store(-1);
+                        st.last_frame_at.store(0);
+                        st.last_present_at.store(0);
+                        st.capture_started_ms.store(now_ms());
                         pipe.flush();
                         wgc.stop();
                         dxgi_dup.stop();
@@ -5134,6 +5565,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             Sleep(20);
                             continue;
                         }
+                        auto monitor_wgc = [&] {
+                            MONITORINFO mi{sizeof(mi)};
+                            if (!resolved_mon || !GetMonitorInfoW(resolved_mon,&mi))
+                                throw std::runtime_error("Monitor WGC: target display unavailable");
+                            wgc.start_target(nullptr, resolved_mon);
+                            mon_desktop_rect = mi.rcMonitor;
+                            wgc_monitor_fallback = !mon_mode;
+                            st.wgc_using_monitor_fallback.store(!mon_mode);
+                        };
                         const CaptureBackend backend = CaptureBackend(want_cap_mode);
                         try {
                             if (backend == CaptureBackend::Dxgi) {
@@ -5145,47 +5585,25 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                                  dxgi_dup.width, dxgi_dup.height);
                                     std::fflush(stderr);
                                 }
+                            } else if (mon_mode) {
+                                monitor_wgc();
                             } else {
                                 try {
-                                    if (mon_mode && tgt_mon) {
-                                        wgc.start_target(nullptr, tgt_mon);
-                                    } else {
-                                        wgc.start_target(tgt_hwnd, nullptr);
-                                    }
-                                    active_is_dxgi = false;
-                                } catch (const std::exception& wgc_ex) {
-                                    if (backend == CaptureBackend::Auto) {
-                                        // Tier 2: Try Monitor-WGC cropped to window first (works with HDR & WDA_EXCLUDEFROMCAPTURE!)
-                                        bool mon_wgc_ok = false;
-                                        if (!mon_mode && resolved_mon) {
-                                            try {
-                                                wgc.start_target(nullptr, resolved_mon);
-                                                MONITORINFO mi{};
-                                                mi.cbSize = sizeof(mi);
-                                                if (GetMonitorInfoW(resolved_mon, &mi)) mon_desktop_rect = mi.rcMonitor;
-                                                wgc_monitor_fallback = true;
-                                                st.wgc_using_monitor_fallback.store(true, std::memory_order_relaxed);
-                                                active_is_dxgi = false;
-                                                mon_wgc_ok = true;
-                                                if (!quiet_logs) {
-                                                    std::fprintf(stderr, "[overlay] Window WGC failed (%s) — auto-switched to Monitor-WGC cropped to window!\n",
-                                                                 wgc_ex.what());
-                                                    std::fflush(stderr);
-                                                }
-                                            } catch (const std::exception&) {
-                                                wgc.stop();
-                                            }
-                                        }
-                                        // Do NOT silently fall back to DXGI Desktop Duplication in Auto mode:
-                                        // IDXGIOutputDuplication conflicts with full-screen WDA_EXCLUDEFROMCAPTURE
-                                        // overlays (causing DWM black-box / self-capture flicker). Retry WGC cleanly.
-                                        if (!mon_wgc_ok) {
-                                            throw;
-                                        }
-                                    } else {
-                                        throw;
-                                    }
+                                    wgc.start_target(tgt_hwnd, nullptr);
+                                } catch (const std::exception& e) {
+                                    if (backend != CaptureBackend::Auto) throw;
+                                    st.capture_error(e.what());
+                                    monitor_wgc();
                                 }
+                            }
+                            {
+                                MONITORINFOEXW mi{};
+                                mi.cbSize = sizeof(mi);
+                                GetMonitorInfoW(resolved_mon, &mi);
+                                std::lock_guard<std::mutex> g(st.sample_lock);
+                                st.capture_display = utf8_from_wide(mi.szDevice);
+                                st.capture_route = active_is_dxgi ? "DXGI" : wgc_monitor_fallback ? "Monitor WGC crop"
+                                    : mon_mode ? "Monitor WGC" : "Window WGC";
                             }
                             attached_gen = gen;
                             attached_cap_mode = want_cap_mode;
@@ -5196,22 +5614,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             last_sync_out_gidx = -1;
                             engine.reset_temporal();
                         } catch (const std::exception& ex) {
-                            {
-                                std::lock_guard<std::mutex> g(st.sample_lock);
-                                st.last_attach_error = ex.what();
-                            }
-                            const bool denied = std::strstr(ex.what(), "0x80070005") != nullptr;
-                            const bool already_denied = st.capture_denied.exchange(denied, std::memory_order_relaxed);
-                            if (!quiet_logs && !(denied && already_denied)) {
-                                std::fprintf(stderr, "[overlay] Waiting to attach capture: %s\n", ex.what());
-                                if (denied) {
-                                    std::fprintf(stderr, restricted_desktop_session()
-                                        ? "[overlay] AppContainer session. Launch HexEn.ps1 from PowerShell on the game desktop.\n"
-                                        : "[overlay] Use the unlocked game desktop and allow Windows screen capture.\n");
-                                }
-                                std::fflush(stderr);
-                            }
-                            Sleep(denied && already_denied ? 500 : 100);
+                            retry_attach(ex.what());
                             continue;
                         }
                     }
@@ -5223,6 +5626,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     const bool latch_still_mode = st.selftest_latch_still_frame.load(std::memory_order_acquire);
                     if (!latch_still_mode) has_latched_staging = false;
                     bool use_latched_staging_only = false;
+                    double captured_source_ms = 0.0;
                     auto check_static_view_dirty = [&]() -> bool {
                         if (!has_valid_staging || !staging || cur_w < 16 || cur_h < 16 || !first_present_committed) return false;
                         const int sm_now = st.split_mode.load(std::memory_order_relaxed);
@@ -5242,6 +5646,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             sm_now != prev_cfg_key.split_mode ||
                             xm_now != prev_cfg_key.xray_mode ||
                             hg_now != prev_cfg_key.hud_guard ||
+                            !(st.image.load() == prev_cfg_key.image) ||
+                            (!sync_cur && st.local_motion.load() != prev_cfg_key.local_motion) ||
                             st.strength_pct.load(std::memory_order_relaxed) != prev_cfg_key.strength ||
                             st.boost_idx.load(std::memory_order_relaxed) != prev_cfg_key.boost_idx ||
                             st.native_mode.load(std::memory_order_relaxed) != prev_cfg_key.native) {
@@ -5265,7 +5671,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         // Direct test-only capture injection when running bypass_lifecycle on DWM-occluded exebox desktop
                     } else if (active_is_dxgi) {
                         const int dx_wait_ms = (st.split_mode.load(std::memory_order_relaxed) >= 4) ? 16 : 40;
-                        const int rc = dxgi_dup.acquire(src_tex, dx_wait_ms);
+                        const int rc = dxgi_dup.acquire(src_tex, dx_wait_ms, sess_enabled ? &captured_source_ms : nullptr);
+                        if (rc == 1 && captured_source_ms > 0) sess_tel.record_wgc_timestamps({captured_source_ms});
                         if (rc == 0) {
                             if (check_static_view_dirty()) {
                                 use_latched_staging_only = true;
@@ -5291,11 +5698,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         }
                     } else {
                         if (!wgc.signal) {
-                            Sleep(15);
+                            retry_attach("WGC: missing frame signal");
                             continue;
                         }
                         const DWORD wgc_wait_ms = (latch_still_mode || st.split_mode.load(std::memory_order_relaxed) >= 4) ? 16u : 40u;
                         const DWORD wait = WaitForSingleObject(wgc.signal->handle, wgc_wait_ms);
+                        if (wgc.signal->closed.load()) {
+                            retry_attach("WGC capture target closed");
+                            continue;
+                        }
                         if (wait == WAIT_TIMEOUT) {
                             if (latch_still_mode && !has_latched_staging && has_valid_staging && staging && cur_w >= 16 && cur_h >= 16) {
                                 has_latched_staging = true;
@@ -5306,6 +5717,10 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 check_static_view_dirty()) {
                                 use_latched_staging_only = true;
                             } else {
+                                if (!wgc_received_frame && now_ms()-last_frame_ms >= 4000.) {
+                                    retry_attach("WGC first frame timeout");
+                                    continue;
+                                }
                                 // Note: In Monitor-WGC mode (or after WGC has already delivered frames), WAIT_TIMEOUT simply
                                 // means the underlying screen/window is currently static — NEVER tear down WGC or switch to
                                 // DXGI Desktop Duplication (which conflicts with full-screen WDA_EXCLUDEFROMCAPTURE overlays!).
@@ -5324,26 +5739,22 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     }
                                     HMONITOR resolved_mon =
                                         (tgt_hwnd && IsWindow(tgt_hwnd) ? MonitorFromWindow(tgt_hwnd, MONITOR_DEFAULTTONEAREST) : get_monitor_by_index(0));
-                                    if (resolved_mon) {
-                                        try {
-                                            wgc.stop();
-                                            wgc.start_target(nullptr, resolved_mon);
-                                            MONITORINFO mi{};
-                                            mi.cbSize = sizeof(mi);
-                                            if (GetMonitorInfoW(resolved_mon, &mi)) mon_desktop_rect = mi.rcMonitor;
-                                            wgc_monitor_fallback = true;
-                                            st.wgc_using_monitor_fallback.store(true, std::memory_order_relaxed);
-                                            wgc_received_frame = false;
-                                            active_is_dxgi = false;
-                                            last_frame_ms = now_ms();
-                                            if (!quiet_logs) {
-                                                std::fprintf(stderr, "[overlay] Window WGC produced no initial frame (>1.5s) — auto-switched to Monitor-WGC cropped to window!\n");
-                                                std::fflush(stderr);
-                                            }
-                                        } catch (const std::exception&) {
-                                            wgc.stop();
-                                            last_frame_ms = now_ms();
-                                        }
+                                    try {
+                                        MONITORINFO mi{sizeof(mi)};
+                                        if (!resolved_mon || !GetMonitorInfoW(resolved_mon, &mi))
+                                            throw std::runtime_error("WGC fallback: display unavailable");
+                                        wgc.start_target(nullptr, resolved_mon);
+                                        mon_desktop_rect = mi.rcMonitor;
+                                        wgc_monitor_fallback = true;
+                                        st.wgc_using_monitor_fallback.store(true);
+                                        last_frame_ms = now_ms();
+                                        std::lock_guard<std::mutex> g(st.sample_lock);
+                                        st.capture_route = "Monitor WGC crop";
+                                        st.last_attach_error = "Window WGC first frame timeout";
+                                        st.capture_retries.fetch_add(1);
+                                    } catch (const std::exception& ex) {
+                                        // start_target stops the old session, so force an actual reattach.
+                                        retry_attach(ex.what());
                                     }
                                 }
                                 decay_idle_fps_if_quiescent();
@@ -5351,15 +5762,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                         }
                         if (!use_latched_staging_only) {
-                            if (wait != WAIT_OBJECT_0) break;
+                            if (wait != WAIT_OBJECT_0) throw std::runtime_error("WGC frame wait failed");
 
                             size_t dropped = 0;
                             std::vector<double> rel_ts;
-                            frame = wgc.drain_latest(dropped, sess_enabled ? &rel_ts : nullptr);
+                            frame = wgc.drain_latest(dropped, sess_enabled ? &rel_ts : nullptr,
+                                                     sess_enabled ? &captured_source_ms : nullptr);
                             if (sess_enabled) sess_tel.record_wgc_timestamps(rel_ts);
                             if (!frame) continue;
-                            wgc_received_frame = true;
-
                             if (!st.enabled.load(std::memory_order_acquire) || !st.should_capture.load(std::memory_order_acquire)) {
                                 close_winrt(frame);
                                 continue;
@@ -5400,6 +5810,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     int cw = cur_w;
                     int ch = cur_h;
                     const double t_frame0 = now_ms();
+                    const double capture_lead = SessionTelemetry::capture_lead(captured_source_ms, t_frame0);
                     D3D11_MAPPED_SUBRESOURCE mapped{};
                     const uint8_t* src_ptr = nullptr;
                     int src_pitch = 0;
@@ -5446,11 +5857,17 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             ensure_swapchain_and_staging(ov_hwnd, cw, ch);
                             last_known_w = cw;
                             last_known_h = ch;
-                            if (!dcomp_target_announced) {
-                                dcomp_target_announced = true;
-                                st.dcomp_ready.store(true, std::memory_order_release);
-                                PostMessageW(ov_hwnd, WM_OVERLAY_DCOMP_READY, 0, 0);
+                            if (gen != st.target_generation.load()) {
+                                close_winrt(frame);
+                                dxgi_dup.release_frame();
+                                continue;
                             }
+                            wgc_received_frame = true;
+                            failed_attempts = 0;
+                            const double arrived = now_ms();
+                            st.last_frame_at.store(arrived);
+                            if (st.first_frame_ms.load() < 0)
+                                st.first_frame_ms.store(arrived - st.capture_started_ms.load());
 
                             if (!latch_still_mode || !has_latched_staging) {
                                 const D3D11_BOX box{UINT(cx), UINT(cy), 0, UINT(cx + cw), UINT(cy + ch), 1};
@@ -5481,6 +5898,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     const float temporal = st.temporal.load(std::memory_order_relaxed);
                     const bool use_native = st.native_mode.load(std::memory_order_relaxed);
                     const bool sync_now = st.sync_mode.load(std::memory_order_relaxed);
+                    const bool local_motion = !sync_now && st.local_motion.load(std::memory_order_relaxed);
                     const bool recording = st.record_samples.load(std::memory_order_relaxed);
                     const int split_mode_cur = std::clamp(st.split_mode.load(std::memory_order_relaxed), 0, 5);
                     const int xray_mode_cur = std::clamp(st.xray_mode.load(std::memory_order_relaxed), 0, 2);
@@ -5505,7 +5923,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     pv.loupe_half = std::clamp(std::min(cw, ch) / 5, 64, 220);
                     pv.xray_mode = xray_mode_cur;
                     pv.hud_guard = hud_guard_cur;
-                    const overlay_extras::OverlayPostView* pv_ptr = pv.has_post_pass() ? &pv : nullptr;
+                    pv.image = st.image.load();
+                    const overlay_extras::OverlayPostView* pv_ptr = pv.has_post_pass() || pv.image.active() ? &pv : nullptr;
                     const int active_preset_cur = hex.is_unified
                         ? std::clamp(st.active_preset_idx.load(std::memory_order_acquire), 0, int(hex.unified_presets.size()) - 1)
                         : 0;
@@ -5525,7 +5944,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         boost_idx_cur, split_x, passes, split_mode_cur, xray_mode_cur,
                         (split_mode_cur >= 4 ? (cur_client_x / 2) : -1),
                         (split_mode_cur == 5 ? (cur_client_y / 2) : -1),
-                        use_native, sync_now, hud_guard_cur
+                        use_native, sync_now, hud_guard_cur, local_motion, pv.image
                     };
                     const int sig_step_y = std::max(1, std::min(8, ch));
                     const int sig_step_x = std::max(1, std::min(8, cw));
@@ -5699,7 +6118,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 
                         bool have_edit = false;
                         bool shift_precomputed = false;
-                        int shift_dx = 0, shift_dy = 0;
+                        DisplayAlignment::Result aligned;
                         double front_ms = 0.0, hex_ms = 0.0, back_ms = 0.0;
                         int disp_gidx = 0;
                         std::shared_ptr<const PublishedEffect> cur_eff;
@@ -5707,11 +6126,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         double disp_lk_us = 0.0;
                         uint64_t disp_step_bytes = 0;
                         if (can_nocopy_cur_proxy) {
-                            // E5 zero-copy cur_proxy handoff: latch current PublishedEffect first, run 0.03 ms
-                            // estimate_global_shift directly on disp_proxy(2)_scratch, then swap into pending_proxy!
+                            // Latch the published pair before handing off the current proxy.
+                            // Unified local matching can overlap inference on the same input.
                             bool have_steady_eff = false;
                             {
                                 std::unique_lock<std::mutex> lk(pipe.mu);
+                                if (st.temporal_reprojection)
+                                    pipe.catch_near_ready(lk, st.max_npu_hz.load(std::memory_order_relaxed));
                                 if (pipe.err) {
                                     auto e = pipe.err; pipe.err = nullptr;
                                     lk.unlock();
@@ -5726,6 +6147,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     pipe.disp_out_gidx = pipe.disp_effect->out_gidx;
                                     pipe.disp_seq = pipe.disp_effect->ready_seq;
                                     pipe.disp_capture_ms = pipe.disp_effect->capture_ms;
+                                    pipe.disp_capture_lead_ms = pipe.disp_effect->capture_lead_ms;
                                 }
                                 cur_eff = pipe.disp_effect;
                                 have_steady_eff = (cur_eff && cur_eff->ready_seq > 0 && !cur_eff->edit.empty() && !cur_eff->proxy.empty());
@@ -5744,10 +6166,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (have_steady_eff) {
                                 have_edit = true;
                                 auto& comp_eng = hex.is_unified ? *engine.unified_engines[size_t(disp_gidx)] : *engine.teacher;
-                                const std::vector<float>& cur_p_ref = mixed_res_2x ? pipe.disp_proxy2_scratch : pipe.disp_proxy_scratch;
-                                if (!hex.is_unified || disp_gidx == out_gidx_for_cur) {
-                                    comp_eng.estimate_global_shift(cur_eff->proxy, cur_p_ref, shift_dx, shift_dy);
-                                }
+                                const universal_teacher::ProxyView cur_p_ref = mixed_res_2x ? pipe.disp_proxy2_scratch : pipe.disp_proxy_scratch;
+                                auto align = [&] {
+                                    if (!hex.is_unified || disp_gidx == out_gidx_for_cur) {
+                                        aligned = pipe.alignment.align(comp_eng, cur_eff->proxy, cur_eff->edit,
+                                            cur_p_ref, local_motion, pool, sess_enabled);
+                                    } else if (st.temporal_reprojection || local_motion) aligned.accept = false;
+                                };
+                                const bool overlap = local_motion && hex.is_unified;
+                                if (!overlap) align();
                                 shift_precomputed = true;
                                 {
                                     std::unique_lock<std::mutex> lk(pipe.mu);
@@ -5758,10 +6185,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                         pipe.pending_preset = cur_preset;
                                     }
                                     pipe.pending_capture_ms = t_frame0;
+                                    pipe.pending_capture_lead_ms = capture_lead;
                                     ++pipe.pending_seq;
                                     pipe.temporal_val = temporal;
                                 }
                                 pipe.cv_in.notify_one();
+                                if (overlap) align();
                             } else {
                                 // Startup frame 0 (no effect ready yet): preserve cur_proxy_copy and wait for 1st effect
                                 pipe.cur_proxy_copy = mixed_res_2x ? pipe.disp_proxy2_scratch : pipe.disp_proxy_scratch;
@@ -5784,6 +6213,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     pipe.pending_preset = cur_preset;
                                 }
                                 pipe.pending_capture_ms = t_frame0;
+                                pipe.pending_capture_lead_ms = capture_lead;
                                 ++pipe.pending_seq;
                                 submitted_seq = pipe.pending_seq;
                                 pipe.temporal_val = temporal;
@@ -5818,6 +6248,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     pipe.disp_out_gidx = pipe.ready_out_gidx;
                                     pipe.disp_seq = pipe.ready_seq;
                                     pipe.disp_capture_ms = pipe.ready_capture_ms;
+                                    pipe.disp_capture_lead_ms = pipe.ready_capture_lead_ms;
                                     disp_step_bytes = (pipe.disp_edit.size() + pipe.disp_proxy.size()) * sizeof(float);
                                 }
                                 have_edit = (!quiescent_drain_only || got_new_ready || want_recompose_existing) &&
@@ -5830,6 +6261,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     pipe.disp_out_gidx = pipe.disp_effect->out_gidx;
                                     pipe.disp_seq = pipe.disp_effect->ready_seq;
                                     pipe.disp_capture_ms = pipe.disp_effect->capture_ms;
+                                    pipe.disp_capture_lead_ms = pipe.disp_effect->capture_lead_ms;
                                 }
                                 cur_eff = pipe.disp_effect;
                                 have_edit = (!quiescent_drain_only || got_new_ready || want_recompose_existing) &&
@@ -5867,21 +6299,27 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         const std::vector<float>& eff_edit = legacy_cp_disp ? pipe.disp_edit : cur_eff->edit;
                         const std::vector<float>& eff_proxy = legacy_cp_disp ? pipe.disp_proxy : cur_eff->proxy;
                         if (!shift_precomputed && (!hex.is_unified || disp_gidx == out_gidx_for_cur)) {
-                            comp_eng.estimate_global_shift(eff_proxy, pipe.cur_proxy_copy, shift_dx, shift_dy);
-                        }
+                            // View-only and drain frames can skip the producer's downsample.
+                            // The last copied proxy may predate the zero-copy handoff.
+                            if (quiescent_drain_only)
+                                comp_eng.downsample_proxy(src_ptr, src_pitch, pipe.cur_proxy_copy, pool);
+                            aligned = pipe.alignment.align(comp_eng, eff_proxy, eff_edit,
+                                pipe.cur_proxy_copy, local_motion, pool, sess_enabled);
+                        } else if (!shift_precomputed && (st.temporal_reprojection || local_motion)) aligned.accept = false;
                         comp_eng.compose_edit(eff_edit, eff_proxy, src_ptr, src_pitch,
                                               dst_bgra.data(), dst_pitch,
-                                              strength, boost, use_native, shift_dx, shift_dy, pool, split_x, pv_ptr);
+                                              strength, boost, use_native, aligned.dx, aligned.dy, pool, split_x, pv_ptr, aligned.accept, aligned.motion);
                         if (st.snapshot_requested.exchange(false, std::memory_order_acq_rel)) {
                             if (split_mode_cur > 0) {
                                 std::vector<uint8_t> snap_enh(size_t(ch) * size_t(dst_pitch));
                                 overlay_extras::OverlayPostView clean_pv{};
                                 clean_pv.hud_guard = hud_guard_cur;
+                                clean_pv.image = pv.image;
                                 clean_pv.xray_mode = xray_mode_cur;
                                 comp_eng.compose_edit(eff_edit, eff_proxy, src_ptr, src_pitch,
                                                       snap_enh.data(), dst_pitch,
-                                                      strength, boost, use_native, shift_dx, shift_dy, pool, 0,
-                                                      clean_pv.has_post_pass() ? &clean_pv : nullptr);
+                                                      strength, boost, use_native, aligned.dx, aligned.dy, pool, 0,
+                                                      clean_pv.has_post_pass() || clean_pv.image.active() ? &clean_pv : nullptr, aligned.accept, aligned.motion);
                                 launch_snapshot_trio(src_ptr, src_pitch, snap_enh.data(), dst_pitch, cw, ch, active_preset_tag);
                             } else {
                                 launch_snapshot_trio(src_ptr, src_pitch, dst_bgra.data(), dst_pitch, cw, ch, active_preset_tag);
@@ -5961,10 +6399,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                     hr_check(dcomp_dev->Commit(), "DComp Commit Unocclude");
                                 }
                             }
-                            if (!first_present_committed && SUCCEEDED(phr)) {
-                                hr_check(dcomp_dev->Commit(), "DComp Commit FirstPresent");
-                                first_present_committed = true;
-                                PostMessageW(ov_hwnd, WM_OVERLAY_DCOMP_READY, 0, 0);
+                            if (phr == S_OK && gen == st.target_generation.load()) {
+                                st.last_present_at.store(now_ms());
+                                if (!first_present_committed) {
+                                    hr_check(dcomp_dev->Commit(), "DComp Commit FirstPresent");
+                                    first_present_committed = true;
+                                    st.presented_generation.store(gen);
+                                    st.dcomp_ready.store(true);
+                                    PostMessageW(ov_hwnd, WM_OVERLAY_DCOMP_READY, 0, 0);
+                                }
                             }
                         }
                         const double tp1 = now_ms();
@@ -5973,7 +6416,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         pipe.prev_present_ms = tp1;
                         if (sess_enabled) {
                             const double age_ms = (pipe.disp_capture_ms > 0.0) ? std::max(0.0, tp1 - pipe.disp_capture_ms) : total_ms;
-                            sess_tel.record_present(phr, true, pipe.disp_seq, age_ms, qnn_ms, comp_ms, pres_ms);
+                            sess_tel.record_present(phr, true, pipe.disp_seq, age_ms, qnn_ms, comp_ms, pres_ms,
+                                                    pipe.disp_capture_lead_ms, !aligned.accept);
                         }
 
                         if (recording) {
@@ -6034,8 +6478,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     }
                     pipe.flush();
                     if (reuse_sync_edit) note_npu_idle();
-                    else idle_timer.reset();
-                    if (!reuse_sync_edit && st.relax_idle_power.load(std::memory_order_relaxed)) {
+                    else if (!hex.is_unified) idle_timer.reset();
+                    if (!hex.is_unified && !reuse_sync_edit && st.relax_idle_power.load(std::memory_order_relaxed)) {
                         const bool was_rel = hex.is_idle_power_relaxed();
                         hex.set_idle_power_relaxed(false);
                         if (was_rel && !hex.is_idle_power_relaxed()) {
@@ -6048,8 +6492,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         const bool is_4k_tile = hex.unified_presets[size_t(pidx)].is_tile_ref;
                         int out_gidx = last_sync_out_gidx;
                         if (!reuse_sync_edit) {
-                            if (st.use_preset_polling)
-                                hex.select_preset_polling(hex.unified_presets[size_t(pidx)], true);
+                            const auto votes = frame_power(st, false);
                             if (is_4k_tile) {
                                 st.set_toast("Computing " + hex.unified_presets[size_t(pidx)].short_label + " on Hexagon V81...");
                                 if (st.panel_ptr) st.panel_ptr->repaint();
@@ -6058,7 +6501,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 pidx, src_ptr, cw, ch, src_pitch, temporal, pool,
                                 pack_ms, qnn_ms, dec_ms, st.npu_calls,
                                 nullptr, nullptr, nullptr, nullptr,
-                                st.legacy_bridge.load(std::memory_order_relaxed), true);
+                                st.legacy_bridge.load(std::memory_order_relaxed), true, &votes);
+                            if (qnn_ms > 0) idle_timer.reset();
+                            else note_npu_idle();
                             last_sync_out_gidx = out_gidx;
                             if (is_4k_tile) {
                                 char tb[96];
@@ -6076,12 +6521,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 std::vector<uint8_t> snap_enh(size_t(ch) * size_t(dst_pitch));
                                 overlay_extras::OverlayPostView clean_pv{};
                                 clean_pv.hud_guard = hud_guard_cur;
+                                clean_pv.image = pv.image;
                                 clean_pv.xray_mode = xray_mode_cur;
                                 double dummy_cm = 0.0;
                                 engine.compose_unified_sync(out_gidx, src_ptr, src_pitch,
                                                             snap_enh.data(), dst_pitch,
                                                             strength, boost, use_native, pool, dummy_cm, 0,
-                                                            clean_pv.has_post_pass() ? &clean_pv : nullptr);
+                                                            clean_pv.has_post_pass() || clean_pv.image.active() ? &clean_pv : nullptr);
                                 launch_snapshot_trio(src_ptr, src_pitch, snap_enh.data(), dst_pitch, cw, ch, active_preset_tag);
                             } else {
                                 launch_snapshot_trio(src_ptr, src_pitch, dst_bgra.data(), dst_pitch, cw, ch, active_preset_tag);
@@ -6171,10 +6617,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             hr_check(dcomp_dev->Commit(), "DComp Commit Unocclude");
                         }
                     }
-                    if (!first_present_committed && SUCCEEDED(phr)) {
-                        hr_check(dcomp_dev->Commit(), "DComp Commit FirstPresent");
-                        first_present_committed = true;
-                        PostMessageW(ov_hwnd, WM_OVERLAY_DCOMP_READY, 0, 0);
+                    if (phr == S_OK && gen == st.target_generation.load()) {
+                        st.last_present_at.store(now_ms());
+                        if (!first_present_committed) {
+                            hr_check(dcomp_dev->Commit(), "DComp Commit FirstPresent");
+                            first_present_committed = true;
+                            st.presented_generation.store(gen);
+                            st.dcomp_ready.store(true);
+                            PostMessageW(ov_hwnd, WM_OVERLAY_DCOMP_READY, 0, 0);
+                        }
                     }
                     const double total_ms = tp1 - t_frame0;
                     const double pres_ms = tp1 - tp0;
@@ -6182,7 +6633,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         st.deadline_state.store(hex.observe_deadline(frame_deadline, tp0 - t_frame0, qnn_ms),
                                                 std::memory_order_relaxed);
                     if (sess_enabled) {
-                        sess_tel.record_present(phr, false, 0, total_ms, qnn_ms, comp_ms, pres_ms);
+                        sess_tel.record_present(phr, false, 0, total_ms, qnn_ms, comp_ms, pres_ms, capture_lead);
                     }
 
                     if (recording) {
@@ -6243,6 +6694,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 }
             } catch (const std::exception& rec_ex) {
                 st.dcomp_ready.store(false, std::memory_order_release);
+                st.capture_error(rec_ex.what());
+                PostMessageW(st.overlay_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
                 // Display recovery reuses the current model. A double load
                 // failure must go straight to the outer worker shutdown path.
                 if (!model) throw;
@@ -6690,7 +7143,7 @@ int run_verify_sync_async(const fs::path& hexagon_dir, const fs::path& out_json,
 }
 
 int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int threads, int passes,
-                  bool sync_mode, int deadline_hz, bool temporal_reprojection) {
+                  bool sync_mode, int deadline_hz, bool temporal_reprojection, bool local_motion) {
     SelfTestScene scene;
     WNDCLASSEXW tc{};
     tc.cbSize = sizeof(tc);
@@ -6726,6 +7179,7 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
     st.sync_mode.store(sync_mode);
     st.deadline_hz.store(deadline_hz);
     st.temporal_reprojection = temporal_reprojection;
+    st.local_motion.store(local_motion);
     st.target_hwnd = test_hwnd;
     st.monitor_mode.store(false);
 
@@ -7150,7 +7604,7 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
     // Phase 2: Live Monitor-wide capture mode (WDA_EXCLUDEFROMCAPTURE, full display resolution)
     // Keep floating Control Panel visible across BOTH live monitor capture AND Phase 2b still-image quiescence!
     unified_panel::OverlayControlPanel test_panel;
-    test_panel.create(oc.hInstance, {}, {}, {}, true, 24, 24, ov_hwnd);
+    test_panel.create(oc.hInstance, {}, {}, {}, true, 24, 24, nullptr);
     st.panel_ptr = &test_panel;
     {
         std::lock_guard<std::mutex> g(st.lock);
@@ -7278,6 +7732,22 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
     const uint64_t latched_extra_presents = lat_pres1 - lat_pres0;
     const uint64_t latched_extra_npu = st.npu_calls.load(std::memory_order_relaxed) - lat_npu0;
     const uint64_t latched_quiescent_skips = st.quiescent_skips.load(std::memory_order_relaxed) - lat_q0;
+    // A view-only adjustment must repaint the held source without submitting
+    // another graph, even when the capture API has stopped delivering frames.
+    const bool test_image = st.num_presets.load() > 0;
+    bool image_recompose_ok = true;
+    if (test_image) {
+        const auto calls=st.npu_calls.load();
+        auto repaint = [&](overlay_extras::ImageTuning value) {
+            const auto before=st.presented_frames.load();
+            st.image.store(value);
+            for (int i=0; i<50 && st.presented_frames.load()==before; ++i) pump_still_ms(10);
+            return st.presented_frames.load()>before;
+        };
+        const bool tuned=repaint({125,75,140,60});
+        const bool neutral=repaint({});
+        image_recompose_ok=tuned && neutral && st.npu_calls.load()==calls;
+    }
     st.selftest_latch_still_frame.store(false, std::memory_order_release);
 
     const bool still_latched_gate_ok =
@@ -7333,6 +7803,8 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
         {"model_graph", model_graph_name},
         {"model_out_ch", model_out_ch},
         {"sync_mode", sync_mode},
+        {"local_motion", local_motion},
+        {"temporal_reprojection", temporal_reprojection},
         {"zero_copy_ion", zero_copy_ion_ok},
         {"split_ab_wipe_ok", split_wipe_ok},
         {"sync_async_2x_parity_ok", sync_async_2x_parity_ok},
@@ -7340,6 +7812,7 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
         {"wgc_monitor_fallback", wgc_win_fallback},
         {"deterministic_still_output_ok", deterministic_still_output_ok},
         {"still_image_stable_ok", still_image_stable_ok},
+        {"image_recompose_without_inference", test_image ? Json(image_recompose_ok) : Json(nullptr)},
         {"still_latched_350ms_extra_presents", latched_extra_presents},
         {"still_latched_350ms_extra_npu_calls", latched_extra_npu},
         {"still_latched_350ms_quiescent_skips", latched_quiescent_skips},
@@ -7392,6 +7865,7 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
         sync_async_2x_parity_ok &&
         deterministic_still_output_ok &&
         still_image_stable_ok &&
+        image_recompose_ok &&
         panel_zorder_ok &&
         title_auto_attach_ok &&
         npu_during_bypass == 0 &&
@@ -7402,6 +7876,7 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
         ph_window_auto.size() >= min_win_auto &&
         live_wgc_deltas_ok &&
         dxgi_ok_or_session_denied;
+    report["dxgi_probe"] = ph_monitor_dxgi.size() >= 6 ? "ok" : session_throttled ? "access_denied" : "insufficient_frames";
     report["dwm_session_throttled"] = session_throttled;
     report["all_checks_passed"] = all_pass;
 
@@ -8111,6 +8586,11 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
         engine.set_temporal_reprojection(job.value("temporal_reprojection", false));
         const bool reset_per_frame = job.value("reset_temporal_per_frame", true);
         // Optional async cadence simulation (source_fps=60, async_cadence_fps=45, npu_latency_ms=17.3)
+        DisplayAlignment alignment;
+        const bool local_motion = job.value("local_motion", false);
+        overlay_extras::OverlayPostView view;
+        view.image = overlay_extras::read_image(job);
+        const auto* tuning = view.image.active() ? &view : nullptr;
         const double async_cadence_fps = job.value("async_cadence_fps", 0.0);
         const double source_fps = job.value("source_fps", 60.0);
         const double npu_latency_ms = job.value("npu_latency_ms", 17.3);
@@ -8151,13 +8631,13 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
             double p_ms = 0, q_ms = 0, d_ms = 0, c_ms = 0;
             std::atomic<uint64_t> npu_c{0};
             int used_src_idx = fidx;
-            int shift_dx = 0, shift_dy = 0;
+            DisplayAlignment::Result aligned;
 
             if (async_cadence_fps <= 0.0) {
                 engine.run_unified_sync(pidx, src_buf.data(), W, H, pitch, dst_buf.data(), pitch,
                                         strength, boost, temporal, use_native, pool,
                                         p_ms, q_ms, d_ms, c_ms, npu_c, 0,
-                                        nullptr, nullptr, nullptr, nullptr, legacy_br);
+                                        nullptr, nullptr, nullptr, nullptr, legacy_br, tuning);
             } else {
                 const double frame_t_ms = double(fidx) * (1000.0 / source_fps);
                 // Launch an NPU job on this frame if NPU is free and cadence interval satisfied
@@ -8182,16 +8662,20 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
                 for (const auto& re : scheduled) {
                     if (re.ready_t_ms <= present_t_ms) chosen = &re;
                 }
-                if (!chosen && !scheduled.empty()) chosen = &scheduled.front();
+                // Never use a result whose simulated completion is in the future.
+                // Keep only the newest completed edit and the in-flight work.
+                if (!chosen) used_src_idx = -1;
                 eo.downsample_proxy(src_buf.data(), pitch, cur_proxy, pool);
                 if (chosen) {
                     used_src_idx = chosen->src_idx;
-                    eo.estimate_global_shift(chosen->proxy, cur_proxy, shift_dx, shift_dy);
+                    aligned = alignment.align(eo, chosen->proxy, chosen->edit, cur_proxy,
+                                              local_motion, pool, true);
                     const double t0 = now_ms();
                     eo.compose_edit(chosen->edit, chosen->proxy, src_buf.data(), pitch,
                                     dst_buf.data(), pitch, strength, boost, use_native,
-                                    shift_dx, shift_dy, pool, 0);
+                                    aligned.dx, aligned.dy, pool, 0, tuning, aligned.accept, aligned.motion);
                     c_ms = now_ms() - t0;
+                    scheduled.erase(scheduled.begin(), scheduled.begin() + (chosen - scheduled.data()));
                 } else {
                     std::memcpy(dst_buf.data(), src_buf.data(), frame_bytes);
                 }
@@ -8205,9 +8689,13 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
             job_frames.push_back({
                 {"frame_idx", fidx},
                 {"edit_src_idx", used_src_idx},
-                {"age_frames", fidx - used_src_idx},
-                {"shift_dx", shift_dx},
-                {"shift_dy", shift_dy},
+                {"age_frames", used_src_idx < 0 || !aligned.accept ? Json(nullptr) : Json(fidx - used_src_idx)},
+                {"suppressed_edit", !aligned.accept},
+                {"local_blocks", aligned.motion ? aligned.motion->blocks() : 0},
+                {"local_motion_ms", aligned.local_ms},
+                {"npu_calls", npu_c.load()},
+                {"shift_dx", aligned.dx},
+                {"shift_dy", aligned.dy},
                 {"qnn_ms", q_ms},
                 {"compose_ms", c_ms},
                 {"out_fnv64", hex64(fnv1a_64(dst_buf.data(), frame_bytes))},
@@ -8220,6 +8708,8 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
             {"legacy_bridge", legacy_br},
             {"boost", boost},
             {"temporal_reprojection", job.value("temporal_reprojection", false)},
+            {"local_motion", local_motion},
+            {"image", overlay_extras::image_json(view.image)},
             {"async_cadence_fps", async_cadence_fps},
             {"frames", job_frames},
         });
@@ -8248,7 +8738,8 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
                                bool npu_wakeup_prio = true,
                                bool fast_host_pipeline = true, bool fast_npu_lift = true,
                                bool use_preset_polling = false, bool sync_mode = false, int deadline_hz = 0,
-                               bool temporal_reprojection = false, float temporal = 0.30f) {
+                               bool temporal_reprojection = false, float temporal = 0.30f, bool local_motion = false,
+                               hexen::PairPolicy pair_policy = hexen::PairPolicy::Auto) {
     const int W = 2880, H = 1800, pitch = W * 4;
     const size_t frame_bytes = size_t(H) * size_t(pitch);
     std::vector<std::vector<uint8_t>> frames;
@@ -8284,6 +8775,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
     const auto& pr = hex.unified_presets[size_t(pidx)];
 
     OverlayState st;
+    hex.measured_graph_us = &st.graph_us;
     st.enabled.store(start_on);
     st.sync_mode.store(sync_mode);
     st.native_mode.store(native_mode);
@@ -8297,6 +8789,8 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
     st.rpc_polling_us = rpc_polling_us;
     st.rpc_polling_pass2_us = rpc_polling_pass2_us;
     st.use_preset_polling = use_preset_polling;
+    st.local_motion.store(local_motion);
+    st.pair_policy = pair_policy;
     if (!sync_mode || pr.is_tile_ref) deadline_hz = 0;
     st.deadline_hz = deadline_hz;
     if (deadline_hz) hex.select_deadline_preset(pidx, deadline_hz);
@@ -8342,6 +8836,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
     bool warmed = (warmup_seconds <= 0);
     if (warmed) tel.begin(true);
 
+    overlay_extras::NpuIdleTimer cached_idle;
     const double clamped_hz = std::clamp(replay_hz, 15.0, 240.0);
     const double tick_ms = 1000.0 / clamped_hz;
     tel.replay_tick_ms = tick_ms;
@@ -8358,6 +8853,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
             warmed = true;
             pipe.reset_stats();
             engine.reset_sigmoid_skip_stats();
+            st.graph_us.store(0, std::memory_order_relaxed);
             st.npu_calls.store(0, std::memory_order_relaxed);
             hex.reused_graph_calls.store(0, std::memory_order_relaxed);
             hex.reused_first_only.store(0, std::memory_order_relaxed);
@@ -8424,11 +8920,12 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
         // Mirror the live lockstep path, including exact-input reuse. Do not
         // start a second NPU worker or count its handoff metrics in this mode.
         if (sync_mode) {
-            if (use_preset_polling) hex.select_preset_polling(pr, true);
+            const auto votes = frame_power(st, false);
             double pack_ms = 0, qnn_ms = 0, dec_ms = 0, comp_ms = 0;
             const int out_idx = engine.run_unified_infer_sync(
                 pidx, src_ptr, W, H, pitch, temporal, pool, pack_ms, qnn_ms, dec_ms,
-                st.npu_calls, nullptr, nullptr, nullptr, nullptr, legacy_bridge, true);
+                st.npu_calls, nullptr, nullptr, nullptr, nullptr, legacy_bridge, true, &votes);
+            cached_frame_idle(cached_idle, qnn_ms == 0, hex, st);
             engine.compose_unified_sync(out_idx, src_ptr, pitch, dst_bgra.data(), pitch,
                                         255.0f, boost, native_mode, pool, comp_ms);
             if (deadline_hz && qnn_ms > 0 && !engine.reused_sync_first_only) hex.observe_deadline(deadline_hz, now_ms() - t_frame0, qnn_ms);
@@ -8461,7 +8958,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
 
         bool have_edit = false;
         bool shift_precomputed = false;
-        int sdx = 0, sdy = 0;
+        DisplayAlignment::Result aligned;
         double hex_ms = 0.0;
         int disp_gidx = out_gidx_for_cur;
         std::shared_ptr<const PublishedEffect> cur_eff;
@@ -8469,6 +8966,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
             bool have_steady_eff = false;
             {
                 std::unique_lock<std::mutex> lk(pipe.mu);
+                if (temporal_reprojection) pipe.catch_near_ready(lk, max_npu_hz);
                 if (pipe.err) std::rethrow_exception(pipe.err);
                 const double dlk0 = now_us();
                 const bool got_new_ready = (pipe.ready_effect && pipe.ready_effect->ready_seq > pipe.disp_seq &&
@@ -8494,10 +8992,15 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
             if (have_steady_eff) {
                 have_edit = true;
                 auto& comp_eng = *engine.unified_engines[size_t(disp_gidx)];
-                const std::vector<float>& cur_p_ref = mixed_res_2x ? pipe.disp_proxy2_scratch : pipe.disp_proxy_scratch;
-                if (disp_gidx == out_gidx_for_cur) {
-                    comp_eng.estimate_global_shift(cur_eff->proxy, cur_p_ref, sdx, sdy);
-                }
+                const universal_teacher::ProxyView cur_p_ref = mixed_res_2x ? pipe.disp_proxy2_scratch : pipe.disp_proxy_scratch;
+                auto align = [&] {
+                    if (disp_gidx == out_gidx_for_cur) {
+                        aligned = pipe.alignment.align(comp_eng, cur_eff->proxy, cur_eff->edit,
+                                                       cur_p_ref, local_motion, pool, true);
+                    } else if (temporal_reprojection || local_motion) aligned.accept = false;
+                };
+                const bool overlap = local_motion;
+                if (!overlap) align();
                 shift_precomputed = true;
                 {
                     std::unique_lock<std::mutex> lk(pipe.mu);
@@ -8510,6 +9013,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
                     pipe.temporal_val = temporal;
                 }
                 pipe.cv_in.notify_one();
+                if (overlap) align();
             } else {
                 pipe.cur_proxy_copy = mixed_res_2x ? pipe.disp_proxy2_scratch : pipe.disp_proxy_scratch;
             }
@@ -8580,17 +9084,18 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
             const std::vector<float>& eff_edit = legacy_async_copy ? pipe.disp_edit : cur_eff->edit;
             const std::vector<float>& eff_proxy = legacy_async_copy ? pipe.disp_proxy : cur_eff->proxy;
             if (!shift_precomputed && disp_gidx == out_gidx_for_cur) {
-                comp_eng.estimate_global_shift(eff_proxy, pipe.cur_proxy_copy, sdx, sdy);
-            }
+                aligned = pipe.alignment.align(comp_eng, eff_proxy, eff_edit,
+                                               pipe.cur_proxy_copy, local_motion, pool, true);
+            } else if (!shift_precomputed && (temporal_reprojection || local_motion)) aligned.accept = false;
             comp_eng.compose_edit(eff_edit, eff_proxy, src_ptr, pitch,
                                   dst_bgra.data(), pitch, 255.0f, boost, native_mode,
-                                  sdx, sdy, pool, 0);
+                                  aligned.dx, aligned.dy, pool, 0, nullptr, aligned.accept, aligned.motion);
             comp_ms = now_ms() - tc0;
             const double tp1 = now_ms();
             const double age_ms = (pipe.disp_capture_ms > 0.0) ? std::max(0.0, tp1 - pipe.disp_capture_ms) : (tp1 - t_frame0);
             if (warmed) {
                 tel.record_wgc_timestamps({t_frame0});
-                tel.record_present(S_OK, true, pipe.disp_seq, age_ms, hex_ms, comp_ms, 0.0);
+                tel.record_present(S_OK, true, pipe.disp_seq, age_ms, hex_ms, comp_ms, 0.0, -1.0, !aligned.accept);
                 st.presented_frames.fetch_add(1, std::memory_order_relaxed);
             }
             prev_tick_done = tp1;
@@ -9248,6 +9753,7 @@ int run_verify_energy_candidates(const fs::path& hexagon_dir, const std::string&
             tr.calls = st.npu_calls.load();
             tr.reused = hex.reused_graph_calls.load();
             tr.partial_hits = hex.reused_first_only.load();
+            tr.returned = hex.returned_corrections.load();
             tr.power_audit = hex.power_audit_json();
             return tr;
         };
@@ -9356,8 +9862,8 @@ int run_verify_energy_candidates(const fs::path& hexagon_dir, const std::string&
                     ok &= row.at("duty_active").get<bool>() && row.at("exit_ok").get<bool>();
                 }
                 row["returned_corrections"] = trial.returned;
-                if (returns && sync) ok &= trial.returned==3;
-                const uint64_t expected = (returns ? (sync ? 6 : 2) : 3) * (base.calls / frames.size());
+                if (returns) ok &= trial.returned == 3;
+                const uint64_t expected = (returns ? 6 : 3) * (base.calls / frames.size());
                 ok &= row.at("byte_identical").get<bool>() && base.calls > 0 &&
                       trial.reused == expected + trial.partial_hits && trial.calls + trial.reused == base.calls;
                 rep[sync ? "sync" : "async"] = row;
@@ -10866,6 +11372,8 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
         full_h = pnl.panel_height();
         GetWindowDisplayAffinity(pnl.hwnd(), &panel_affinity);
         const bool timer_stopped_hidden = !pnl.is_timer_active();
+        pnl.toggle_compact();
+        const bool compact_ok = pnl.panel_width()==284 && pnl.panel_height()==224;
         pnl.set_mini_mode(true);
         mini_w = pnl.panel_width();
         mini_h = pnl.panel_height();
@@ -10878,10 +11386,12 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
         hidden_ticks = pnl.refresh_timer_ticks();
         hidden_pdh_polls = visible_tick_calls.load();
         pnl.set_mini_mode(false);
+        const bool compact_restored = pnl.is_compact() && pnl.panel_width()==284;
+        pnl.toggle_compact();
         restore_w = pnl.panel_width();
         restore_h = pnl.panel_height();
         pnl.destroy();
-        f3_ok = (full_w == 356) && (full_h > 200) && (mini_w == 244) && (mini_h == 28) &&
+        f3_ok = compact_ok && compact_restored && (full_w == 396) && (full_h > 200) && (mini_w == 244) && (mini_h == 28) &&
                 (restore_w == full_w) && (restore_h == full_h) &&
                 timer_stopped_hidden && (hidden_ticks == 0) && (hidden_pdh_polls == 0) &&
                 (panel_affinity == WDA_EXCLUDEFROMCAPTURE);
@@ -11375,8 +11885,10 @@ static fs::path tray_default_bundle() {
         const auto& sdk = qnn_dep_check::resolve_qnn_sdk_dir();
         const auto dir = sdk.parent_path()/"hexagon-v81"/"unsigned";
         if (fs::is_regular_file(dir/"libQnnHtpV81Skel.so") && fs::is_regular_file(dir/"libqnnhtpv81.cat")) {
-            if (!SetEnvironmentVariableW(L"ADSP_LIBRARY_PATH",dir.c_str()))
-                throw std::runtime_error("Could not select the V81 runtime.");
+            // FastRPC reads the C runtime environment. SetEnvironmentVariableW alone
+            // leaves the CRT snapshot stale after Explorer starts the executable.
+            if (_wputenv_s(L"ADSP_LIBRARY_PATH",dir.c_str()) != 0)
+                throw std::runtime_error("Could not select the V81 runtime for this process.");
         }
     }
     return bundle;
@@ -11482,10 +11994,12 @@ int wmain(int argc, wchar_t** argv) {
     bool always_visible = false;
     bool show_menu = argc != 1;
     bool tray_mode = argc == 1;
-    bool mini_panel = false;
+    bool mini_panel = false, compact_panel = false;
     bool has_mini_arg = false;
     bool hud_guard = false;
     bool has_hud_arg = false;
+    bool local_motion = false, has_motion_arg = false;
+    hexen::PairPolicy pair_policy = hexen::PairPolicy::Auto;
     bool auto_preset = false;
     bool has_auto_arg = false;
     int xray_mode = 0;
@@ -11502,9 +12016,20 @@ int wmain(int argc, wchar_t** argv) {
     int threads = 12;
 
     try {
+        if (argc == 2 && std::wstring_view(argv[1]) == L"--check-tray") {
+            // Exercise the double-click path without opening UI, capturing or changing preferences.
+            auto dir = tray_default_bundle();
+            if (dir.empty()) throw std::runtime_error("Import weights from the tray to create a real-time model.");
+            OverlayState probe;
+            auto worker = std::make_unique<WorkerModel>(dir, probe, 0, 0);
+            std::cout << Json{{"model",dir.filename().string()},
+                              {"presets",worker->hex.unified_presets.size()},
+                              {"ready",true}}.dump() << std::endl;
+            return 0;
+        }
         if (argc == 2 && std::wstring_view(argv[1]) == L"--power-stream") {
             // Optional out-of-process sampler. Never poll inside the render loop.
-            overlay_extras::NpuPowerMeter meter;
+            overlay_extras::NpuPowerMeter meter(true);
             double npu, soc;
             while (std::cout) {
                 meter.sample(now_ms(),npu,soc);
@@ -11514,7 +12039,7 @@ int wmain(int argc, wchar_t** argv) {
             return 0;
         }
         if (argc == 2 && std::wstring_view(argv[1]) == L"--power-info") {
-            overlay_extras::NpuPowerMeter meter;
+            overlay_extras::NpuPowerMeter meter(true);
             double npu, soc;
             meter.sample(now_ms(),npu,soc,true);
             Sleep(1050);
@@ -11615,6 +12140,13 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--hide-menu" || arg == L"--no-menu") show_menu = false;
             else if (arg == L"--show-menu") show_menu = true;
             else if (arg == L"--mini-panel") { mini_panel = true; has_mini_arg = true; }
+            else if (arg == L"--compact-panel") { compact_panel = true; mini_panel = false; has_mini_arg = true; }
+            else if (arg == L"--fresh-pair") pair_policy = hexen::PairPolicy::Always;
+            else if (arg == L"--no-fresh-pair") pair_policy = hexen::PairPolicy::Off;
+            else if (arg == L"--local-motion" || arg == L"--no-local-motion") {
+                local_motion = arg == L"--local-motion";
+                has_motion_arg = true;
+            }
             else if (arg == L"--hud-guard") { hud_guard = true; has_hud_arg = true; }
             else if (arg == L"--no-hud-guard") { hud_guard = false; has_hud_arg = true; }
             else if (arg == L"--auto-preset") { auto_preset = true; has_auto_arg = true; }
@@ -11736,14 +12268,14 @@ int wmain(int argc, wchar_t** argv) {
                                               replay_hz, warmup_seconds,
                                               rpc_polling_pass2_us, rpc_control_latency_us, npu_wakeup_prio,
                                               fast_host_pipeline, fast_npu_lift, !explicit_polling && rpc_polling_pass2_us < 0,
-                                              sync_mode, deadline_hz, temporal_reprojection, temporal);
+                                              sync_mode, deadline_hz, temporal_reprojection, temporal, local_motion, pair_policy);
         }
         if (verify_sync_async) {
             return run_verify_sync_async(hexagon_dir, verify_out, verify_frame_bgra, threads);
         }
         if (selftest) {
             return run_self_test(hexagon_dir, selftest_out, threads, passes, sync_mode, deadline_hz,
-                                 temporal_reprojection);
+                                 temporal_reprojection, local_motion);
         }
 
         if (!monitor_mode && !target_hwnd && !active_mode && title_match.empty()) {
@@ -11780,8 +12312,10 @@ int wmain(int argc, wchar_t** argv) {
         if (use_prefs && fs::exists(st.prefs_path)) {
             try {
                 const Json pj = read_json(st.prefs_path);
-                st.panel_pos_x.store(std::clamp(pj.value("panel_x", 24), 0, 3400));
-                st.panel_pos_y.store(std::clamp(pj.value("panel_y", 24), 0, 2000));
+                // A secondary display may start left of or above the primary.
+                // The panel clamps the saved position to the nearest work area.
+                st.panel_pos_x.store(std::clamp(pj.value("panel_x", 24), -32768, 32767));
+                st.panel_pos_y.store(std::clamp(pj.value("panel_y", 24), -32768, 32767));
                 if (!has_strength_arg) strength_pct = std::clamp(pj.value("strength_pct", strength_pct), 10, 100);
                 if (!has_boost_arg) {
                     boost_idx = std::clamp(pj.value("boost_idx", 0), 0, int(kBoostCycle.size()) - 1);
@@ -11794,7 +12328,10 @@ int wmain(int argc, wchar_t** argv) {
                 if (!explicit_deadline) deadline_hz = st.saved_deadline;
                 if (!has_split_arg) split_mode = std::clamp(pj.value("split_mode", 0), 0, 5);
                 if (!has_mini_arg) mini_panel = pj.value("mini_panel", mini_panel);
+                st.compact_panel.store(pj.value("compact_panel",false));
+                st.image.store(overlay_extras::read_image(pj));
                 if (!has_hud_arg) hud_guard = pj.value("hud_guard", hud_guard);
+                if (!has_motion_arg) local_motion = pj.value("local_motion", false);
                 if (!has_auto_arg) auto_preset = pj.value("auto_preset", auto_preset);
                 if (pj.contains("app_profiles") && pj["app_profiles"].is_object()) {
                     for (auto it = pj["app_profiles"].begin(); it != pj["app_profiles"].end(); ++it) {
@@ -11810,7 +12347,10 @@ int wmain(int argc, wchar_t** argv) {
         st.native_mode.store(native_mode);
         st.sync_mode.store(sync_mode);
         st.mini_panel.store(mini_panel);
+        if (compact_panel) st.compact_panel.store(true);
         st.hud_guard.store(hud_guard);
+        st.local_motion.store(local_motion);
+        st.pair_policy = pair_policy;
         st.auto_preset.store(auto_preset);
         st.xray_mode.store(xray_mode);
         st.snapshot_dir = snapshot_dir;
@@ -11938,6 +12478,15 @@ int wmain(int argc, wchar_t** argv) {
                 save_overlay_prefs(st);
                 log_status(st, "Cycled Split / Cursor Wipe / Loupe (UI)");
             };
+            hooks.set_compact = [&st](bool v) {
+                st.compact_panel.store(v);
+                save_overlay_prefs(st);
+            };
+            hooks.get_image = [&st] { return st.image.load(); };
+            hooks.set_image = [&st](overlay_extras::ImageTuning t) { st.image.store(t); };
+            hooks.preview_strength = [&st](int strength) { st.strength_pct.store(strength); };
+            hooks.save_settings = [&st] { save_overlay_prefs(st); };
+            hooks.capture = [&st](HexEnTray::Action a) { capture_action(st,a); };
             hooks.get_mini = [&st]() { return st.mini_panel.load(std::memory_order_relaxed); };
             hooks.set_mini = [&st](bool v) {
                 st.mini_panel.store(v, std::memory_order_release);
@@ -11950,6 +12499,14 @@ int wmain(int argc, wchar_t** argv) {
                 save_overlay_prefs(st);
                 st.set_toast(v ? "Auto-Cadence Governor: ON" : "Auto-Cadence Governor: OFF");
                 log_status(st, v ? "Auto-Cadence Governor ON (UI)" : "Auto-Cadence Governor OFF (UI)");
+            };
+            hooks.get_local_motion = [&st]() { return st.local_motion.load(std::memory_order_relaxed); };
+            hooks.set_local_motion = [&st](bool v) {
+                st.local_motion.store(v, std::memory_order_release);
+                save_overlay_prefs(st);
+                st.notify_worker();
+                st.set_toast(!v ? "Local motion off" : st.sync_mode.load()
+                    ? "Local motion enabled for Async. Uncheck Sync to use it." : "Local motion on");
             };
             hooks.get_hud_guard = [&st]() { return st.hud_guard.load(std::memory_order_relaxed); };
             hooks.set_hud_guard = [&st](bool v) {
@@ -12034,12 +12591,22 @@ int wmain(int argc, wchar_t** argv) {
                 t.zero_copy_ion = st.live_zero_copy_ion.load(std::memory_order_relaxed);
                 t.family_switching = st.family_switching.load(std::memory_order_relaxed);
                 t.capture_denied = st.capture_denied.load(std::memory_order_relaxed);
+                t.capture_status = st.capture_status();
+                t.capture_detail = st.capture_status(true);
+                t.capture_mode = st.capture_mode.load();
+                t.shortcut_failures = st.shortcut_failures.load();
+                {
+                    std::lock_guard<std::mutex> g(st.sample_lock);
+                    t.capture_error = st.last_attach_error;
+                    t.capture_target = st.capture_display;
+                }
                 double gop = st.fallback_gop.load(std::memory_order_relaxed);
                 {
                     std::lock_guard<std::mutex> g(st.lock);
                     t.model_title = st.model_title;
                     t.header_title = st.panel_header_title;
                     t.current_app_exe = st.current_app_exe;
+                    t.capture_target += st.monitor_mode.load() ? "   Whole display" : "   "+st.current_app_exe;
                     t.current_app_pinned = st.current_app_pinned;
                     const int pidx = st.active_preset_idx.load(std::memory_order_relaxed);
                     if (pidx >= 0 && pidx < int(st.presets.size()) && st.presets[size_t(pidx)].gop > 0.0) {
@@ -12055,11 +12622,16 @@ int wmain(int argc, wchar_t** argv) {
                 return t;
             };
             control_panel.create(wc.hInstance, st.presets, fam_tabs, std::move(hooks), show_menu,
-                                 st.panel_pos_x.load(), st.panel_pos_y.load(), ov_hwnd, park_bypass, mini_panel);
+                                 st.panel_pos_x.load(), st.panel_pos_y.load(), nullptr, park_bypass, mini_panel, st.compact_panel.load());
             st.panel_ptr = &control_panel;
         }
 
         if (tray_mode) {
+            st.tray.capture_summary = [&st] {
+                auto status = st.capture_status(true);
+                if (st.shortcut_failures.load()) status += " | Shortcut unavailable";
+                return std::wstring(status.begin(),status.end());
+            };
             st.tray.start(st.enabled, [&st,ov_hwnd](HexEnTray::Action action) {
                 int key = 0;
                 switch (action) {
@@ -12071,6 +12643,19 @@ int wmain(int argc, wchar_t** argv) {
                         return;
                     case HexEnTray::Panel: key = HK_TOGGLE_PANEL_M; break;
                     case HexEnTray::Toggle: key = HK_TOGGLE; break;
+                    case HexEnTray::Compact:
+                        if (st.panel_ptr) {
+                            st.panel_ptr->set_mini_mode(false);
+                            st.mini_panel.store(false);
+                            st.panel_ptr->toggle_compact();
+                            st.panel_ptr->show(true);
+                            st.show_panel.store(true);
+                        }
+                        return;
+                    case HexEnTray::AutoCapture: case HexEnTray::WindowsCapture: case HexEnTray::Duplication:
+                    case HexEnTray::Monitor: case HexEnTray::LockGame: case HexEnTray::Retry:
+                        capture_action(st,action);
+                        return;
                     case HexEnTray::Mini: key = HK_MINI_PANEL; break;
                     case HexEnTray::Previous: key = HK_PRESET_PREV; break;
                     case HexEnTray::Next: key = HK_PRESET_NEXT; break;
@@ -12099,26 +12684,34 @@ int wmain(int argc, wchar_t** argv) {
 
         // Global hotkeys (Ctrl+Alt+F5..F12 + Insert/Ctrl+Alt+M menu + Ctrl+Alt+PgUp/PgDn/2/S/C ladder controls)
         const UINT mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
-        RegisterHotKey(ov_hwnd, HK_CYCLE_MODEL, mods, VK_F5);
-        RegisterHotKey(ov_hwnd, HK_RELOCK_ACTIVE, mods, VK_F6);
-        RegisterHotKey(ov_hwnd, HK_MODE_TOGGLE, mods, VK_F7);
-        RegisterHotKey(ov_hwnd, HK_TOGGLE, mods, VK_F8);
-        RegisterHotKey(ov_hwnd, HK_STRENGTH_DOWN, mods, VK_F9);
-        RegisterHotKey(ov_hwnd, HK_STRENGTH_UP, mods, VK_F10);
-        RegisterHotKey(ov_hwnd, HK_BOOST_CYCLE, mods, VK_F11);
-        RegisterHotKey(ov_hwnd, HK_EXIT, mods, VK_F12);
-        RegisterHotKey(ov_hwnd, HK_TOGGLE_PANEL_INS, MOD_NOREPEAT, VK_INSERT);
-        RegisterHotKey(ov_hwnd, HK_TOGGLE_PANEL_M, mods, 'M');
-        RegisterHotKey(ov_hwnd, HK_PRESET_PREV, mods, VK_PRIOR);
-        RegisterHotKey(ov_hwnd, HK_PRESET_NEXT, mods, VK_NEXT);
-        RegisterHotKey(ov_hwnd, HK_TOGGLE_2X, mods, '2');
-        RegisterHotKey(ov_hwnd, HK_TOGGLE_SYNC, mods, 'S');
-        RegisterHotKey(ov_hwnd, HK_CYCLE_SPLIT, mods, 'C');
-        RegisterHotKey(ov_hwnd, HK_SNAPSHOT, mods, 'P');
-        RegisterHotKey(ov_hwnd, HK_MINI_PANEL, mods, 'N');
-        RegisterHotKey(ov_hwnd, HK_HUD_GUARD, mods, 'H');
-        RegisterHotKey(ov_hwnd, HK_AUTO_PRESET, mods, 'A');
-        RegisterHotKey(ov_hwnd, HK_XRAY_CYCLE, mods, 'D');
+        auto bind_key = [&](int id, UINT flags, UINT key) {
+            if (!RegisterHotKey(ov_hwnd,id,flags,key)) {
+                const auto error = GetLastError();
+                st.shortcut_failures.fetch_or(1u << id);
+                std::fprintf(stderr,"[overlay] Shortcut unavailable (key %u, error %lu)\n",key,error);
+                if (key == VK_INSERT) st.set_toast("Insert unavailable. Use Ctrl+Alt+M.");
+            }
+        };
+        bind_key(HK_CYCLE_MODEL, mods, VK_F5);
+        bind_key(HK_RELOCK_ACTIVE, mods, VK_F6);
+        bind_key(HK_MODE_TOGGLE, mods, VK_F7);
+        bind_key(HK_TOGGLE, mods, VK_F8);
+        bind_key(HK_STRENGTH_DOWN, mods, VK_F9);
+        bind_key(HK_STRENGTH_UP, mods, VK_F10);
+        bind_key(HK_BOOST_CYCLE, mods, VK_F11);
+        bind_key(HK_EXIT, mods, VK_F12);
+        bind_key(HK_TOGGLE_PANEL_INS, MOD_NOREPEAT, VK_INSERT);
+        bind_key(HK_TOGGLE_PANEL_M, mods, 'M');
+        bind_key(HK_PRESET_PREV, mods, VK_PRIOR);
+        bind_key(HK_PRESET_NEXT, mods, VK_NEXT);
+        bind_key(HK_TOGGLE_2X, mods, '2');
+        bind_key(HK_TOGGLE_SYNC, mods, 'S');
+        bind_key(HK_CYCLE_SPLIT, mods, 'C');
+        bind_key(HK_SNAPSHOT, mods, 'P');
+        bind_key(HK_MINI_PANEL, mods, 'N');
+        bind_key(HK_HUD_GUARD, mods, 'H');
+        bind_key(HK_AUTO_PRESET, mods, 'A');
+        bind_key(HK_XRAY_CYCLE, mods, 'D');
 
         SetTimer(ov_hwnd, TIMER_TRACK_ID, 16, nullptr);
         st.cur_track_timer_ms.store(16, std::memory_order_relaxed);
@@ -12239,9 +12832,14 @@ int wmain(int argc, wchar_t** argv) {
         st.panel_ptr = nullptr;
         control_panel.destroy();
         DestroyWindow(ov_hwnd);
-        if (argc == 1 && !st.worker_error.empty())
-            MessageBoxW(nullptr, L"Enhancement stopped. Run HexEn.ps1 --check --live from the game desktop for diagnostics.",
-                        L"HexEn", MB_ICONERROR | MB_OK);
+        if (argc == 1 && !st.worker_error.empty()) {
+            std::string message = "Enhancement stopped.\n\n" + st.worker_error;
+            if (st.worker_error.find("QNN=14001") != std::string::npos)
+                message += "\n\nCheck the QAIRT V81 runtime and its Windows catalog. "
+                           "If you set ADSP_LIBRARY_PATH, check that it matches the selected SDK.";
+            message += "\n\nFor diagnostics run .\\HexEn.ps1 --check --live from the game desktop.";
+            MessageBoxA(nullptr, message.c_str(), "HexEn", MB_ICONERROR | MB_OK);
+        }
         return st.worker_error.empty() ? 0 : 1;
     } catch (const std::exception& ex) {
         if (argc == 1) MessageBoxA(nullptr,ex.what(),"HexEn",MB_ICONERROR|MB_OK);

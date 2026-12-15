@@ -127,7 +127,7 @@ def aggregate_profile(stderr):
 
 
 def benchmark(preset,width,backend,runs,*,lower=0,profile=False,outputs=None,fa=2,attention="batch"):
-    if attention not in {"batch","flash","plain"} or fa not in (1,2):
+    if attention not in {"batch","flash","plain","bias","direct","group","half","scale","strided","pack","combined","selective"} or fa not in (1,2,3):
         raise ValueError("Unknown attention configuration")
     prefix=f"full-{preset}-{width}"
     model=gx.OUT/(prefix+".gguf")

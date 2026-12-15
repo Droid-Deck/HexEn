@@ -10,6 +10,25 @@ from scripts import onboard_dlss5 as onboard
 from scripts import run_universal_overlay as overlay
 
 
+class NativeImageInstall(unittest.TestCase):
+    def test_locked_image_and_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target, image = root/"HexEn.exe", root/"new.exe"
+            target.write_bytes(b"old")
+            image.write_bytes(b"new")
+            with patch.object(overlay, "ROOT", root), patch.object(overlay, "OUT_DIR", root/"build"), \
+                 patch.object(overlay.os, "replace", side_effect=[PermissionError(), OSError()]):
+                if overlay.os.name != "nt":
+                    self.skipTest("Windows executable replacement")
+                with self.assertRaises(OSError):
+                    overlay.publish_executable(image, target)
+                self.assertEqual(target.read_bytes(), b"old")
+                self.assertEqual(image.read_bytes(), b"new")
+            overlay.publish_executable(image, target)
+            self.assertEqual(target.read_bytes(), b"new")
+
+
 class TrayOnboarding(unittest.TestCase):
     def setUp(self):
         tmp=tempfile.TemporaryDirectory()

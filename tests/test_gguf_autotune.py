@@ -76,6 +76,26 @@ class AutoTuneTests(unittest.TestCase):
         self.assertNotEqual(done["signature"],tune.fingerprint(cases,6,"hexagon"))
         self.assertEqual(done["status"],"complete")
 
+    def test_confirmed_costs_and_missing_profile(self):
+        g=self.grid(self.sample)
+        g["confirmation"]["HVX batch"]["median"]=7.5
+        ms=g["profiles"]["HVX batch"]["ms"]
+        ms.update(MUL_MAT=2, MUL_MAT_NX=1.25, GET_ROWS=0.5)
+        gap=tune.performance_gap(g)
+        self.assertEqual(gap["multiple"],2.5)
+        self.assertEqual(gap["non_flash_ms"],3.75)
+        self.assertEqual(gap["matmul_ms"],3.25)
+        g["profiles"].clear()
+        self.assertNotIn("non_flash_ms",tune.performance_gap(g))
+        g["confirmation"]["HVX batch"]["qnn"]=0
+        self.assertIsNone(tune.performance_gap(g))
+
+    def test_explicit_attention_does_not_credit_all_attention_to_flash(self):
+        g=self.grid(self.sample)
+        g["winner"]="Bias + softmax"
+        g["profiles"][g["winner"]]={"ms":{"FLASH_ATTN_EXT":4,"SOFT_MAX":9}}
+        self.assertNotIn("non_flash_ms",tune.performance_gap(g))
+
     def test_lock_blocks_duplicate_job(self):
         with tune.lock_run(self.root) as granted:
             self.assertTrue(granted)

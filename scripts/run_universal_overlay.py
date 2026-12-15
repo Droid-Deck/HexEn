@@ -28,12 +28,14 @@ Usage examples:
 from __future__ import annotations
 
 import argparse
+import time
 import ctypes
 import json
 import tempfile
 from ctypes import wintypes
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -177,6 +179,8 @@ SOURCES = [
     NATIVE_DIR / "universal_v7_engine.hpp",
     NATIVE_DIR / "universal_v8_engine.hpp",
     NATIVE_DIR / "universal_teacher_engine.hpp",
+    NATIVE_DIR / "local_motion.hpp",
+    NATIVE_DIR / "correction_cadence.hpp",
     NATIVE_DIR / "returnal_fast_pool.hpp",
     THIRD_PARTY_HEADERS / "json.hpp",
 ]
@@ -259,6 +263,7 @@ def overlay_compile_command(compiler: Path, source: Path, output: Path) -> list[
         "-luuid",
         "-lwindowscodecs",
         "-lpdh",
+        "-lpowrprof",
         "-lgdi32",
         "-luser32",
         "-lshell32",
@@ -279,6 +284,30 @@ def compile_overlay_image(compiler: Path, output: Path, *, windowed: bool = Fals
         subprocess.run([windres,"-i",rc,"-O","coff","-o",obj],cwd=NATIVE_DIR,check=True)
         command=overlay_compile_command(compiler,NATIVE_DIR/"universal_hexagon_overlay.cpp",output)
         subprocess.run([*command,obj,*(["-mwindows"] if windowed else [])],cwd=ROOT,check=True)
+
+
+def publish_executable(image: Path, target: Path) -> None:
+    """Install a finished image without asking a running tray to exit."""
+    if target.is_symlink():
+        raise ValueError("Refusing to replace a linked executable")
+    try:
+        os.replace(image, target)
+    except PermissionError:
+        if os.name != "nt" or not target.is_file() or target.is_symlink():
+            raise
+        # Windows permits renaming a mapped image on a local volume. Leave
+        # the running process alone. A later launch will open the new binary.
+        directory = OUT_DIR if target == ROOT / "HexEn.exe" else target.parent
+        directory.mkdir(parents=True, exist_ok=True)
+        backup = directory / f"{target.stem}.prev_{os.getpid()}_{time.time_ns()}.exe"
+        target.rename(backup)
+        try:
+            os.replace(image, target)
+        except BaseException:
+            if not os.path.lexists(target):
+                backup.rename(target)
+            raise
+        print("[build] Updated on disk. Exit and reopen the running overlay to use this build.")
 
 
 def build_overlay(force: bool = False) -> Path:
@@ -317,14 +346,7 @@ def build_overlay(force: bool = False) -> Path:
             pass
     print(f"[build] Compiling {target_exe.relative_to(ROOT)}...", flush=True)
     compile_overlay_image(compiler,tmp_exe)
-    try:
-        os.replace(tmp_exe, target_exe)
-    except PermissionError:
-        # On Windows, a running .exe can be renamed aside without affecting the live process.
-        prev_exe = target_dir / f"universal_hexagon_overlay.prev_{os.getpid()}.exe"
-        if target_exe.exists():
-            os.replace(target_exe, prev_exe)
-        os.replace(tmp_exe, target_exe)
+    publish_executable(tmp_exe, target_exe)
     print("[build] Done.", flush=True)
     return target_exe
 
@@ -424,19 +446,36 @@ def enumerate_windows() -> list[dict]:
     return windows
 
 
+def _skyrim_fullscreen_requested(ini: Path) -> bool:
+    """Read only the Display section. Borderless is ignored in fullscreen mode."""
+    try:
+        raw = ini.read_bytes()
+    except OSError:
+        return False
+    encoding = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    display = False
+    for line in raw.decode(encoding, errors="replace").splitlines():
+        line = line.partition(";")[0].partition("#")[0].strip().lower()
+        if line.startswith("["):
+            display = line == "[display]"
+        elif display and re.fullmatch(r"bfull\s+screen\s*=\s*1", line):
+            return True
+    return False
+
+
 def print_windows(windows: list[dict]) -> None:
     print("\nAvailable Windows:")
     for i, w in enumerate(windows, 1):
-        kind = "Fullscreen" if w["fullscreen"] else "Windowed  "
+        # Client size cannot distinguish borderless from exclusive fullscreen.
+        kind = "Screen-size" if w["fullscreen"] else "Windowed   "
         print(f"  [{i:2d}] {kind} {w['width']:4d}x{w['height']:<4d}  {w['proc']:<26s}  \"{w['title']}\" (PID {w['pid']})")
-    print("  [ m] Monitor-wide mode (captures whole Monitor 0 with WDA_EXCLUDEFROMCAPTURE — works for ANY fullscreen/windowed app)")
+    print("  [ m] Monitor-wide mode (captures Monitor 0 by default, use borderless or windowed mode)")
     print("  [ a] Active window lock (focus your app in 2.5s, or press Ctrl+Alt+F6 anytime to re-lock)")
     print("  [ r] Refresh list   |   [ q] Quit")
 
 
 def _start_tray(cmd: list[str], env: dict | None) -> int:
     """Return to the terminal when the tray and the V81 worker have both started."""
-    import time
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=OUT_DIR, prefix="tray-", suffix=".log", delete=False) as stream:
         log = Path(stream.name)
@@ -517,6 +556,10 @@ def _run_overlay(cmd: list[str], bundle: Path, sdk_htp: bool | None, energy_log:
 
 
 def main() -> int:
+    # A single window title with an unsupported character must not prevent
+    # selection of any game on a legacy Windows console or redirected output.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     ap = argparse.ArgumentParser(description="Universal CPU+Hexagon V81 Click-Through Overlay Launcher")
     htp = ap.add_mutually_exclusive_group()
     htp.add_argument("--sdk-htp", dest="sdk_htp", action="store_true",
@@ -534,7 +577,10 @@ def main() -> int:
                     help="Initial ladder preset for unified bundles (e.g. 1x_320, 1x_384, 1x_512, 1x_640, 2x_320_384, 2x_384, 2x_384_512, 2x_512, 2x_384_640)")
     ap.add_argument("--hide-menu", action="store_true",
                     help="Start with the interactive 1x/2x control panel hidden (press Insert or Ctrl+Alt+M anytime to toggle)")
-    ap.add_argument("--mini-panel", action="store_true",
+    panel_size = ap.add_mutually_exclusive_group()
+    panel_size.add_argument("--compact-panel", action="store_true",
+                            help="Start with compact controls, preset stepping and capture status")
+    panel_size.add_argument("--mini-panel", action="store_true",
                     help="Start the control panel collapsed into a compact 244x28 corner Mini-Pill (Ctrl+Alt+N to toggle)")
     ap.add_argument("--list", action="store_true", help="List visible candidate windows and exit")
     ap.add_argument("--title", type=str, default=None, help="Attach to first window whose title contains this substring")
@@ -564,7 +610,7 @@ def main() -> int:
     ap.add_argument("--relax-idle-power", action=argparse.BooleanOptionalAction, default=None, help="Relax HTP DCVS/RPC polling vote after >=500 ms sustained Bypass/idle (default: on)")
     ap.add_argument("--fast-host-pipeline", action=argparse.BooleanOptionalAction, default=None, help="Zero-alloc persistent compose scratches, zero-copy row cache, NEON expand & fused downsample (default: on)")
     ap.add_argument("--fast-npu-lift", action=argparse.BooleanOptionalAction, default=None, help="Zero-copy Pass-1 proxy read and register-direct 16->32 NEON NPU lift (default: on)")
-    ap.add_argument("--native-power", action="store_true", help="Use PDH and optional HWiNFO for --measure-energy (NPU and SoC only)")
+    ap.add_argument("--native-power", action="store_true", help="Use PDH, optional HWiNFO and battery discharge for --measure-energy")
     ap.add_argument("--measure-energy", action="store_true",
                     help="Sample Windows energy counters for --session-log and report gross mJ per fresh correction")
     ap.add_argument("--session-log", type=Path, default=None, help="Write sustained Present1(1) pacing & correction-age telemetry JSON")
@@ -591,12 +637,17 @@ def main() -> int:
                     help="Disable loading/saving persistent UI preferences (overlay_prefs.json)")
     ap.add_argument("--strength", type=int, default=None, help="Initial effect strength 10..100 (default: saved pref or 100)")
     ap.add_argument("--boost", type=float, default=None, help="Effect boost 0.25..3.0 (default: saved pref or 1.0)")
+    ap.add_argument("--fresh-pair", action=argparse.BooleanOptionalAction, default=None,
+                    help="Prefer newer inputs in uncapped two-pass Async with motion checks (default automatic after repeated cuts)")
+    ap.add_argument("--local-motion", action=argparse.BooleanOptionalAction, default=None,
+                    help="Align independently moving regions on the Async display path (default off)")
     ap.add_argument("--temporal-reprojection", action="store_true",
                     help="Align previous neural edits during confident camera pans (experimental)")
     ap.add_argument("--temporal", type=float, default=0.30, help="Motion-gated temporal EMA 0.0..0.85 (default: 0.30)")
     ap.add_argument("--passes", type=int, default=None, help="Neural passes 1..4 (default: 2 for teacher2x, 1 otherwise)")
     ap.add_argument("--threads", type=int, default=None, help="ARM64 worker threads (game-friendly defaults: 4 teacher_pure, 6 teacher_fast, 8 teacher_512/v8/v7, 10 teacher)")
     ap.add_argument("--rebuild", action="store_true", help="Force rebuild of the native overlay executable")
+    ap.add_argument("--check-tray", action="store_true", help="Test the native tray runtime and model without starting capture")
     ap.add_argument("--power-info", action="store_true", help="Show Windows and HWiNFO power readings without starting capture")
     ap.add_argument("--build-tray", action="store_true", help="Build the double-clickable HexEn.exe beside HexEn.ps1")
     ap.add_argument("--build-only", action="store_true", help="Build native executable and exit")
@@ -624,9 +675,12 @@ def main() -> int:
         with tempfile.TemporaryDirectory(dir=ROOT) as scratch:
             image = Path(scratch) / "HexEn.exe"
             compile_overlay_image(COMPILER,image,windowed=True)
-            image.replace(target)
+            publish_executable(image, target)
         print(f"[HexEn] Double-click {target} for tray mode.")
         return 0
+
+    if args.check_tray:
+        return subprocess.call([build_overlay(force=args.rebuild), "--check-tray"])
 
     if args.power_info:
         return subprocess.call([build_overlay(force=args.rebuild), "--power-info"])
@@ -678,6 +732,10 @@ def main() -> int:
         cmd += ["--npu-deadline-hz", str(args.npu_deadline_hz)]
     elif args.no_npu_deadline:
         cmd.append("--no-npu-deadline")
+    if args.fresh_pair is not None:
+        cmd.append("--fresh-pair" if args.fresh_pair else "--no-fresh-pair")
+    if args.local_motion is not None:
+        cmd.append("--local-motion" if args.local_motion else "--no-local-motion")
     if args.temporal_reprojection:
         cmd.append("--temporal-reprojection")
 
@@ -699,21 +757,17 @@ def main() -> int:
     elif args.active:
         target_args = ["--active"]
     elif args.title is not None:
-        # Check SkyrimPrefs.ini (read-only) to warn immediately if Exclusive Fullscreen is enabled
+        # The INI indicates the requested mode. Mods and Windows may change it.
         if "skyrim" in args.title.lower():
             for sub in ("Skyrim Special Edition", "Skyrim Special Edition GOG", "Skyrim"):
                 ini = Path.home() / "Documents" / "My Games" / sub / "SkyrimPrefs.ini"
-                if ini.exists():
-                    try:
-                        txt = ini.read_text(encoding="utf-8", errors="ignore").lower()
-                        if "bfull screen=1" in txt and "bborderless=1" not in txt:
-                            print(
-                                f"[tip] {ini} has bFull Screen=1 (Exclusive Fullscreen).\n"
-                                f"      Set bFull Screen=0 and bBorderless=1 in Skyrim Launcher / SkyrimPrefs.ini so Windows DWM lets the overlay draw above Skyrim!",
-                                flush=True,
-                            )
-                    except OSError:
-                        pass
+                if _skyrim_fullscreen_requested(ini):
+                    print(
+                        f"[tip] {ini} requests fullscreen, even if bBorderless=1.\n"
+                        "      Choose Windowed Mode and Borderless in the Skyrim launcher or set "
+                        "bFull Screen=0 and bBorderless=1 in the active profile. Restart Skyrim.",
+                        flush=True,
+                    )
         wins = enumerate_windows()
         matches = [w for w in wins if args.title.lower() in w["title"].lower()]
         # Prefer non-launcher windows first
@@ -814,6 +868,8 @@ def main() -> int:
         cmd.append("--hide-menu")
     if args.mini_panel:
         cmd.append("--mini-panel")
+    elif args.compact_panel:
+        cmd.append("--compact-panel")
     if args.preset:
         cmd += ["--preset", args.preset]
     if args.split:

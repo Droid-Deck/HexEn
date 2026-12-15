@@ -296,10 +296,12 @@ static Json probe(Api& a, Handle dev, Handle backend, int rows, bool softmax, in
 // window packing and static mask preparation take place before measurement.
 static Json attention(Api& a, Handle dev, Handle backend, int rows, const std::wstring& mode) {
     const int windows=rows/64;
-    if (rows%64 || !windows || (mode!=L"plain" && mode!=L"masked" && mode!=L"flash"))
+    if (rows%64 || !windows || (mode!=L"plain" && mode!=L"masked" && mode!=L"flash" && mode!=L"flat" && mode!=L"batch" && mode!=L"blocked"))
         throw std::runtime_error("Expected complete 8x8 attention windows and plain, masked or flash");
     constexpr int f32=0, f16=1, runs=50;
-    const bool flash=mode==L"flash", plain=mode==L"plain";
+    const bool blocked=mode==L"blocked";
+    const bool batch=mode==L"batch", flat=mode==L"flat" || blocked;
+    const bool flash=mode==L"flash" || batch, plain=mode==L"plain" || flat;
     _setmode(_fileno(stdin),_O_BINARY);
     std::vector<float> query(rows*32), prior(4096), output(rows*32), reference(rows*32);
     std::vector<__fp16> key(rows*32), value(rows*32), mask(4096);
@@ -312,14 +314,22 @@ static Json attention(Api& a, Handle dev, Handle backend, int rows, const std::w
         throw std::runtime_error("Invalid attention temperature");
     read(query); read(key); read(value); read(prior); read(reference);
     for (size_t i=0;i<mask.size();++i) mask[i]=prior[i]*beta;
+    // Match the whole-network formulation with a scaled Q and a unit softmax.
+    if (flat) {
+        for (float& z:query) z*=beta;
+        for (float& z:prior) z*=beta;
+        beta=1.f;
+    }
     Context c{a};
     auto ctx=c.ctx;
     auto tensor=[&](int type) {
         return checked(a.new_tensor_3d(ctx,type,32,64,windows),"attention tensor");
     };
-    auto q=tensor(f32), k=tensor(f16), v=tensor(f16);
+    auto q=tensor(f32), k=tensor(f16);
+    auto v=blocked ? checked(a.new_tensor_3d(ctx,f16,64,32,windows),"packed V") : tensor(f16);
+    std::vector<__fp16> transposed(blocked ? value.size() : 0);
     auto bias=checked(a.new_tensor_2d(ctx,plain ? f32 : f16,64,64),"attention bias");
-    Json result={{"kernel",flash ? "flash" : plain ? "plain" : "masked"},
+    Json result={{"kernel",std::string(mode.begin(),mode.end())},
                  {"windows",windows},{"rows",rows},{"supported",true}};
     auto op=[&](const char* name, Handle node) {
         checked(node,name);
@@ -334,13 +344,20 @@ static Json attention(Api& a, Handle dev, Handle backend, int rows, const std::w
     };
     Handle out;
     if (flash) {
+        if (batch) {
+            q=a.reshape_4d(ctx,q,32,64,1,windows);
+            k=a.reshape_4d(ctx,k,32,64,1,windows);
+            v=a.reshape_4d(ctx,v,32,64,1,windows);
+        }
         auto x=op("flash_attn_ext",a.flash_attn_ext(ctx,q,k,v,bias,beta,0.f,0.f));
-        out=reorder(x,0,2,1);
+        out=batch ? x : reorder(x,0,2,1);
     } else {
         auto logits=op("qk",a.mul_mat(ctx,k,q));
         if (plain) logits=op("bias",a.add(ctx,logits,bias));
+        if (flat) logits=a.reshape_2d(ctx,logits,64,rows);
         auto prob=op("softmax",a.soft_max_ext(ctx,logits,plain ? nullptr : bias,beta,0.f));
-        auto vt=reorder(v,1,0,2);
+        if (flat) prob=a.reshape_3d(ctx,prob,64,64,windows);
+        auto vt=blocked ? v : reorder(v,1,0,2);
         out=op("av",a.mul_mat(ctx,vt,prob));
     }
     if (!result["supported"].get<bool>()) return result;
@@ -352,7 +369,15 @@ static Json attention(Api& a, Handle dev, Handle backend, int rows, const std::w
         if (size!=a.nbytes(t)) throw std::runtime_error("Unexpected attention input size");
         a.backend_tensor_set(t,vec.data(),0,size);
     };
-    auto put=[&] { set(q,query); set(k,key); set(v,value); };
+    auto put=[&] {
+        set(q,query);
+        set(k,key);
+        if (blocked) {
+            for (int i=0;i<windows;++i) for (int t=0;t<64;++t) for (int j=0;j<32;++j)
+                transposed[(i*32+j)*64+t]=value[(i*64+t)*32+j];
+            set(v,transposed);
+        } else set(v,value);
+    };
     if (plain) set(bias,prior); else set(bias,mask);
     put();
     auto compute=[&] {
@@ -465,7 +490,10 @@ int wmain(int argc, wchar_t** argv) {
         if (gguf) {
             if (split || q8) throw std::runtime_error("Unsupported GGUF configuration");
             const std::wstring mode=argv[8];
-            if (mode!=L"plain" && mode!=L"flash" && mode!=L"batch") throw std::runtime_error("Invalid attention");
+            if (mode!=L"plain" && mode!=L"flash" && (mode!=L"batch" && !(network &&
+                (mode==L"bias" || mode==L"direct" || mode==L"group" || mode==L"half" ||
+                 mode==L"scale" || mode==L"strided" || mode==L"pack" || mode==L"combined" || mode==L"selective"))))
+                throw std::runtime_error("Invalid attention");
             auto trial=network ? run_network(api,dev,backend,band,std::stoi(argv[9]),fs::path(argv[10]),
                                       std::wstring(argv[2])==L"plan",mode,band_output) :
                                 run_swin_block(api,dev,backend,band,mode!=L"plain",mode==L"batch",

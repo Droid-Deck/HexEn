@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HexEn • Overlay design study</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--mint:#8ce6c9;--blue:#92caff;--line:#354455;--ice:#b9c8d7;--bg:#101823}
+body{margin:0;background:#0b1018;color:#f0f5fc;font:14px/1.45 "Segoe UI",sans-serif}
+main{max-width:1450px;margin:auto;padding:clamp(14px,3vw,46px)}
+header,.line,footer,.row,.group,nav{display:flex;align-items:center;justify-content:space-between;gap:8px}
+header,footer{flex-wrap:wrap}
+h1{font-size:clamp(20px,2.4vw,31px);letter-spacing:-.7px;margin:3px 0 0;font-weight:600}
+.eyebrow{color:var(--mint);letter-spacing:2px;font-weight:700;font-size:11px;text-transform:uppercase}
+p{color:var(--ice);margin:6px 0 0}
+button,select{font:inherit;font-weight:600;color:inherit;cursor:pointer;background:#222e40;border:1px solid #405064;border-radius:6px;padding:7px 12px}
+button:hover,select:hover{border-color:var(--blue);background:#2d3c51}
+:focus-visible{outline:2px solid #ece58d;outline-offset:2px}
+button[aria-pressed=true]{color:#b7f8e4;border-color:#44997f;background:#173d39}
+#stage{position:relative;isolation:isolate;overflow:hidden;background:#314559;min-height:610px;margin:22px 0 16px;border-radius:14px;border:1px solid var(--line)}
+.scene{position:absolute;inset:0;width:100%;height:100%;z-index:-2}
+#after{z-index:-1}
+#divider{position:absolute;inset:0 auto 0 36%;width:2px;background:#effffa;box-shadow:0 0 8px #0006}
+#divider span{position:absolute;top:18px;left:0;transform:translateX(-50%);white-space:nowrap;border-radius:6px;background:#0d1622ed;padding:6px 12px;font-size:12px;letter-spacing:.5px}
+#panel{font-size:13px;font-variant-numeric:tabular-nums;width:min(396px,calc(100% - 32px));margin:20px 20px 52px auto;background:#101923f7;border:1px solid #63778a;border-radius:12px;box-shadow:0 18px 54px #07112175;overflow:hidden}
+#panel.compact{width:min(284px,calc(100% - 32px))}
+#panel.compact .bar{padding:6px 12px}
+#panel.compact #body{padding:8px 12px}
+#panel.compact button,#panel.compact select{padding:4px 7px;white-space:nowrap}
+#panel.compact #body select{width:108px}
+#panel.compact #readout{padding:6px 12px}
+#panel.compact .row{min-height:32px}
+#panel.compact hr{margin:5px 0}
+#panel.pill{width:min(244px,calc(100% - 32px));border-radius:14px}
+#panel button,#panel select{padding:5px 9px}
+#panel select{max-width:65%}
+.bar{padding:11px 14px;background:#152130;border-bottom:1px solid var(--line)}
+.brand{font-size:16px;letter-spacing:.5px}
+.mark{color:#f57868;font-size:19px;vertical-align:-1px}
+#panel .small{font-size:12px;background:transparent;color:var(--ice);padding:3px 7px}
+#body{padding:12px 15px 14px}
+nav{margin:14px 0 4px;border-bottom:1px solid var(--line);gap:0}
+#panel nav button{background:none;border:0;border-bottom:2px solid transparent;border-radius:0;color:var(--ice);flex:1;padding:8px}
+#panel nav [aria-pressed=true]{color:var(--mint);border-color:var(--mint)}
+.row{min-height:37px}
+.row input[type=range]{width:47%;min-width:60px;flex:1;accent-color:var(--blue)}
+.row label{width:119px;flex-shrink:0}
+.compact .row label{width:58px}
+output{min-width:41px;text-align:right;color:var(--blue)}
+hr{margin:9px 0;border:0;border-top:1px solid var(--line)}
+#readout{background:#0d1521;border-top:1px solid var(--line);padding:10px 15px;font-size:12px;color:var(--mint)}
+#readout.warn{color:#ffd69a}
+input{accent-color:var(--mint)}
+input[type=checkbox]{width:16px;height:16px}
+.hint{font-size:12px;color:var(--ice);margin:8px 0 12px}
+#mini{height:26px;display:flex;align-items:center;justify-content:space-around;font-size:12px}
+#mini button{border:0;padding:1px 10px}
+#mini b{color:var(--mint)}
+#stage>small{position:absolute;left:16px;bottom:12px;color:#d3e4fa;font-size:12px;background:#0b131dcf;border-radius:6px;padding:6px 10px}
+footer{color:var(--ice);font-size:13px}
+footer label{display:flex;align-items:center;gap:10px}
+footer p{max-width:680px}
+#mode{background:#151d2a;padding:4px;border-radius:9px;gap:3px}
+#mode button:not([aria-pressed=true]){background:transparent;border-color:transparent;color:var(--ice)}
+@media(max-width:800px){#panel{margin:62px 16px 56px auto}#stage{min-height:650px}#panel.compact,#panel.pill{margin-bottom:200px}.row label{width:98px}header .group{margin-top:10px}#panel nav button{padding:8px 3px}#mode button{padding:6px 9px}}
+</style>
+<main>
+<header>
+<div><div class="eyebrow">HexEn &nbsp; / &nbsp; Design study</div><h1>One profile, three panel sizes</h1>
+<p>Switch layouts mid-adjustment. Try a capture failure to see the recovery cues.</p></div>
+<div class="group" id="mode" aria-label="Panel size"></div>
+</header>
+<div id="stage">
+<svg class="scene" id="before" viewBox="0 0 1200 640" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+<defs>
+<linearGradient id="sky" x2="0" y2="1"><stop stop-color="#527492"/><stop offset=".44" stop-color="#e1c9b6"/><stop offset=".7" stop-color="#93b4c2"/></linearGradient>
+<linearGradient id="lake" x2=".1" y2="1"><stop stop-color="#a5b5be"/><stop offset="1" stop-color="#35536a"/></linearGradient>
+<radialGradient id="glow"><stop stop-color="#fffbe4"/><stop offset="1" stop-color="#ffdeb8" stop-opacity="0"/></radialGradient>
+<path id="fir" d="M0 0L-7 25 -3 23 -12 42 -6 39 -17 60 -9 55 -21 78 -11 73 -26 96 -2 90 -2 105 2 105 2 90 25 96 11 73 21 78 9 55 17 60 6 39 12 42 3 23 7 25Z"/>
+</defs>
+<g id="valley">
+<rect width="1200" height="640" fill="url(#sky)"/>
+<circle cx="357" cy="203" r="195" fill="url(#glow)"/><circle cx="357" cy="203" r="37" fill="#fff2d2"/>
+<path fill="#a99f9e" d="M0 180L82 201 126 175 147 191 186 182 251 253 296 238 348 278 447 205 476 219 540 140 588 190 666 90 704 153 853 131 981 222 1200 114V420H0Z"/>
+<path fill="#687c92" d="M0 99L139 235 212 220 327 318 399 291 442 245 464 248 574 142 617 199 647 187 723 269 941 190 1200 280V410H0Z"/>
+<path fill="#d2d1cd" d="M398 292L442 245 464 248 574 142 617 199 647 187 687 231 649 212 606 227 574 165 566 193 537 204 511 245 492 244 465 272 441 262Z"/>
+<path fill="#415873" d="M0 195L110 234 222 310 288 324 386 365 505 304 598 239 633 253 680 221 773 283 922 142 1200 232V432H0Z"/>
+<rect y="385" width="1200" height="255" fill="url(#lake)"/>
+<path fill="#fff2d2" opacity=".32" d="M347 387H371L397 512 284 544Z"/>
+<g id="ripples"></g>
+<g fill="#2b455a"><path d="M0 318L130 360 300 387 510 417 170 430 0 470ZM1200 249L639 357 544 391 384 407 718 418 1200 493Z"/><g id="distant"></g></g>
+<path fill="#1a3141" d="M0 392L177 453 271 461 335 487 460 516 646 537 744 508 1200 462V640H0Z"/>
+<g fill="#192d3c" id="forest"></g>
+<path fill="#112432" d="M0 498L170 488 262 545 357 566 409 558 458 591 736 507 900 550 1200 405V640H0Z"/>
+<g fill="#0e202d"><use href="#fir" transform="translate(105 135) scale(4.4)"/><use href="#fir" transform="translate(22 38) scale(5.5)"/><use href="#fir" transform="translate(703 245) scale(3.1)"/></g>
+</g></svg>
+<svg class="scene" id="after" viewBox="0 0 1200 640" preserveAspectRatio="xMidYMid slice" aria-hidden="true"><use href="#valley"/></svg>
+<div id="divider"><span>Source &nbsp; │ &nbsp; Preview</span></div>
+<section id="panel" aria-label="Overlay mockup"></section>
+<small>Illustrative scene · No game connection</small>
+</div>
+<footer><label>Simulate capture<select id="scenario"><option>Live</option><option>Waiting for first frame</option><option>Capture denied</option><option>Hidden by focus</option><option>Presenting, picture missing</option></select></label>
+<p>The scenery uses simple color filters to illustrate the controls. Capture, model, timing and profile actions are simulated. Nothing is saved to disk.</p></footer>
+</main>
+<script>
+const $=id=>document.getElementById(id)
+let seed=10
+const rnd=()=>((seed=(1664525*seed+1013904223)>>>0)/4294967296)
+for(let i=0;i<190;i++){
+ const x=rnd()*1200,y=390+140*rnd()
+ $('ripples').insertAdjacentHTML('beforeend','<rect x="'+x+'" y="'+y+'" width="'+(6+80*rnd())+'" height="1.5" fill="#e7e0cd" opacity=".23"/>')
+}
+for(const [id,n,base] of [['distant',280,405],['forest',120,535]]){
+ for(let i=0;i<n;i++){
+  const x=rnd()*1200,d=Math.abs(420-x)
+  if(d<(id==='forest'?170:70))continue
+  const s=id==='forest'?.4+rnd()*1.25:.08+rnd()*.35
+  const y=base-d*.12-90*s+rnd()*10
+  $(id).insertAdjacentHTML('beforeend','<use href="#fir" transform="translate('+x+' '+y+') scale('+s+')"/>')
+ }
+}
+const defaults={Strength:100,Lighting:100,Color:100,Detail:100,Highlights:0,Boost:'1.00×'}
+let state={...defaults,preset:'B · 1× 384',enabled:true,async:true,motion:true,hud:false,split:true,history:30,guard:false,source:'Auto',pinned:false,showEdit:true}
+let layout='Extended',tab='Image',saved=null
+const tabs=['Image','Motion','Compare','Capture']
+function button(label,action,on=false){return '<button aria-pressed="'+on+'" data-action="'+action+'">'+label+'</button>'}
+function select(key,options,label){return '<select aria-label="'+label+'" data-field="'+key+'">'+options.map(v=>'<option '+(state[key]===v?'selected':'')+'>'+v+'</option>').join('')+'</select>'}
+function range(key,max=150,min=0,label=key){return '<div class="row"><label for="'+key+'">'+label+'</label><input id="'+key+'" data-field="'+key+'" type="range" min="'+min+'" max="'+max+'" value="'+state[key]+'"><output for="'+key+'" id="v'+key+'">'+state[key]+'%</output></div>'}
+function row(label,content){return '<div class="row"><span>'+label+'</span>'+content+'</div>'}
+const hint=t=>'<p class="hint">'+t+'</p>'
+function draw(){
+ const s=state,full=layout==='Extended',mini=layout==='Pill'
+ $('mode').innerHTML=['Extended','Compact','Pill'].map(x=>button(x,x,layout===x)).join('')
+ $('panel').className=layout.toLowerCase()
+ let body='<div class="bar line"><strong class="brand"><span class="mark">⬡</span> HexEn</strong><div class="group">'+button(full?'Compact':'Extended',full?'Compact':'Extended')+button('–','Pill')+'</div></div>'
+ body+='<div id="body"><div class="line">'+button(s.enabled?(full?'Effect on':'On'):'Bypass','enabled',s.enabled)+select('preset',['B · 1× 320','B · 1× 384','B · 1× 512','B · 2× 320→384','A · 1× 384'],'Model and preset')+button(s.async?'Async':'Sync','async',s.async)+'</div>'
+ if(full)body+='<nav>'+tabs.map(t=>button(t,t,t===tab)).join('')+'</nav>'
+ if(!full||tab==='Image'){
+  if(full)body+=hint('Adjust the neural edit while preserving the source.')
+  body+=range('Strength',100,10)
+  if(full)body+=row('Boost',select('Boost',['0.75×','1.00×','1.35×','1.75×'],'Boost'))+'<hr>'+range('Lighting')+range('Color')+range('Detail')+range('Highlights',100,0,'Highlight guard')+row('Protect HUD',button(s.hud?'On':'Off','hud',s.hud))
+ }
+ if(!full||tab==='Motion'){
+  const motion=s.async?(s.motion?'On':'Off'):(s.motion?'Saved · Sync':'Async only')
+  body+=row(full?'Local motion compensation':'Local motion',button(motion,'motion',s.motion))
+  if(full)body+=hint('Local motion follows moving objects in Async. Sync preserves the choice.')+range('history',85,0,'History blend')+row('Camera reprojection',button(s.guard?'On':'Off','guard',s.guard))+hint('Changing history settings restarts temporal accumulation.')
+ }
+ if(full&&tab==='Compare'){
+  body+=row('Show neural edit',button(s.showEdit?'Visible':'Hidden','showEdit',s.showEdit))+hint('Hide the edit briefly while processing continues. Bypass stops work.')+row('Source wipe',button(s.split?'On':'Off','split',s.split))+'<hr>'+row('Image settings',button('Store A','save'))+(saved?row('Stored image settings',button('Restore A','restore')):'')+hint('Store the current image sliders, change the look and restore A to compare. Motion and capture stay unchanged.')
+ }
+ if(full&&tab==='Capture'){
+  body+=row('Target',select('source',['Auto','Window WGC','Monitor WGC','DXGI (manual)'],'Capture source'))+hint('Auto can fall back to monitor capture cropped to the window. Desktop Duplication stays opt-in.')+'<hr>'+row('Game','SkyrimSE.exe')+row('Requested size','2880 × 1800')+row('Presentation','Unknown')+hint('If the panel appears only after Alt+Tab, choose Windowed Mode and Borderless in Skyrim. Restart the game and compare the two WGC targets.')+button('Simulate retry','retry')
+ }
+ body+='<hr><div class="line">'+(full?button(s.pinned?'Pinned':'Pin game','pinned',s.pinned):button('Split','split',s.split))+(full&&tab==='Image'?button('Reset image','reset'):full?'':button('Image','Image'))+(full&&tab!=='Compare'?button('Split','split',s.split):'')+'</div></div>'
+ body+='<div id="readout" role="status"></div>'
+ if(mini)body='<div id="mini"><b>⬡</b>'+button(s.enabled?'On':'Off','enabled',s.enabled)+'<span>'+s.preset+'</span><span>'+($('scenario').selectedIndex?'Check':s.async?'Async':'Sync')+'</span><button data-action="Compact" aria-label="Expand">+</button></div>'
+ $('panel').innerHTML=body
+ refresh()
+}
+function refresh(){
+ const s=state,i=$('scenario').selectedIndex,live=s.enabled&&i===0,visible=live&&s.showEdit
+ const route=s.source==='Auto'?'Window WGC':s.source
+ const statuses=[route+' · Live','No first frame · Try monitor WGC','Capture denied · Check desktop access','Hidden · Focus the target window','Check windowed mode and display']
+ if($('readout')){
+  $('readout').textContent=!s.enabled?'Bypass · Processing paused':i?statuses[i]:!s.showEdit?'Edit hidden · Processing continues':statuses[0]
+  $('readout').className=i?'warn':''
+ }
+ $('divider').hidden=!(visible&&s.split)
+ $('after').style.clipPath=s.split?'inset(0 0 0 36%)':'none'
+ $('after').style.opacity=visible?s.Strength/100:0
+ const b=parseFloat(s.Boost)
+ $('after').style.filter='brightness('+(1+.0017*s.Lighting*b-.0009*s.Highlights)+') saturate('+(1+.005*s.Color*b)+') contrast('+(1+.0018*s.Detail*b)+')'
+}
+document.addEventListener('click',e=>{
+ const a=e.target.dataset.action
+ if(!a)return
+ if(['Extended','Compact','Pill'].includes(a))layout=a
+ else if(tabs.includes(a)){layout='Extended';tab=a}
+ else if(a==='reset')Object.assign(state,defaults)
+ else if(a==='save')saved=Object.fromEntries(Object.keys(defaults).map(k=>[k,state[k]]))
+ else if(a==='restore')Object.assign(state,saved)
+ else if(a==='retry')$('scenario').selectedIndex=0
+ else state[a]=!state[a]
+ draw()
+})
+document.addEventListener('input',e=>{
+ const t=e.target,k=t.dataset.field
+ if(t.id==='scenario'){draw();return}
+ if(!k)return
+ if(t.type==='range'){state[k]=+t.value;$('v'+k).textContent=t.value+'%'}
+ else state[k]=t.value
+ refresh()
+})
+draw()
+</script>
+</html>

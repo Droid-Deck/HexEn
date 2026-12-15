@@ -177,7 +177,35 @@ def benchmark_qnn(bundle, rows, work, core, rounds):
     env = sdk_htp_environment(sdk)
     exe = ensure_unified_compiler(sdk)
     src = bundle/"graphs/g_512"
-    if core == "attention":
+    if core == "block":
+        # One full-width unshifted A512 band. Retain spatial packing, FFN,
+        # residuals, learned priors and the original U16 quantizers.
+        from scripts.tune_npu_strips import load_graph, reschedule
+        require(rows in (4096,8192), "Use one or two complete A512 window rows")
+        original, tensors = load_graph(src)
+        reschedule(original,tensors,"b00",rows//4096)
+        cat = next(n for n in original if n["name"]=="b00_scat0")
+        graph = [n for n in original if n["name"].startswith("b00_") and n!=cat
+                 and ("_h0s" not in n["name"] or "_h0s0_" in n["name"])]
+        require(graph[-1]["name"]=="b00_end", "Unexpected A512 output")
+        for n in graph:
+            n["inputs"] = [cat["inputs"][0] if i==cat["outputs"][0] else i for i in n["inputs"]]
+        ids = sorted({i for n in graph for i in n["inputs"]+n["outputs"]})
+        ts = [tensors[i] for i in ids]
+        blobs = {}
+        for i,t in zip(ids,ts):
+            if t[1]=="3":
+                require(t[-1]==f"weights/{t[0]}.bin", "Unexpected tensor source")
+                blobs[t[0]] = (src/t[-1]).read_bytes()
+            elif "_h0s" not in t[0]:
+                require(t[7:10]==["1","288","512"], "Unexpected field")
+                t[8] = str(rows//512)
+        tensors[graph[-1]["outputs"][0]][1] = "2"
+        for n in graph:
+            for key in ("inputs","outputs"):
+                n[key] = [ids.index(i) for i in n[key]]
+        axes = read(src/"axis_scales.json")
+    elif core == "attention":
         # Preserve batch one and the learned prior. Rebind the three dynamic
         # Q,K,V window tensors as the only inputs of the isolated core.
         import copy

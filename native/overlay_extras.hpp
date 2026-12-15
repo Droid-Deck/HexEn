@@ -10,6 +10,7 @@
 #include <wincodec.h>
 #include <pdh.h>
 #include <pdhmsg.h>
+#include <powerbase.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -196,15 +197,38 @@ inline bool load_png_bgra_wic(const fs::path& path, int& out_w, int& out_h, std:
 // Feature #8: Windows Energy Meter with optional read-only HWiNFO fallback
 // Polled strictly on visible panel 1 Hz timer ticks -> 0 wakeups/CPU when hidden!
 // -----------------------------------------------------------------------------
+// Whole-device battery draw is separate from the NPU/SoC counters. The Windows
+// Rate field is signed despite the DWORD declaration in some SDKs.
+inline int64_t discharge_mw(const SYSTEM_BATTERY_STATE& s) {
+    const LONG rate = static_cast<LONG>(s.Rate);
+    if (!s.BatteryPresent || s.AcOnLine || s.Charging || !s.Discharging ||
+        rate >= 0 || rate == LONG_MIN || rate == -1) return 0;
+    return -int64_t(rate);
+}
+
+inline void sample_battery(Json& sample) {
+    SYSTEM_BATTERY_STATE s{};
+    const auto status = CallNtPowerInformation(SystemBatteryState, nullptr, 0, &s, sizeof(s));
+    sample["battery_status_code"] = status;
+    if (status != 0) return;
+    sample["ac"] = bool(s.AcOnLine);
+    sample["battery_present"] = bool(s.BatteryPresent);
+    sample["discharging"] = bool(s.Discharging);
+    if (const auto mw = discharge_mw(s)) {
+        sample["power_mw"]["BATTERY"] = mw;
+        sample["rail_source"]["BATTERY"] = "Windows battery discharge";
+    }
+}
+
 class NpuPowerMeter {
 public:
-    NpuPowerMeter() = default;
+    explicit NpuPowerMeter(bool session = false) : session_(session) {}
     ~NpuPowerMeter() { close(); }
 
     void close() {
         std::lock_guard<std::mutex> lk(mu_);
         reset_query();
-        last_npu_w_ = last_soc_w_ = -1;
+        last_npu_w_ = last_soc_w_ = last_system_w_ = -1;
         last_sample_ms_ = retry_after_ms_ = retry_hw_ms_ = 0;
         hw_ = {};
         source_mask_ = 0;
@@ -224,7 +248,7 @@ public:
         }
         // Never publish the last successful sample after a failed query.
         last_sample_ms_ = now;
-        npu = soc = last_npu_w_ = last_soc_w_ = -1;
+        npu = soc = last_npu_w_ = last_soc_w_ = last_system_w_ = -1;
         ++poll_count_;
         sample_pdh(now, npu, soc, force);
         source_mask_ = 0;
@@ -257,6 +281,10 @@ public:
         };
         add("NPU",1,last_npu_w_);
         add("SOC",2,last_soc_w_);
+        if (session_) {
+            add("SYSTEM", 0, last_system_w_);
+            sample_battery(sample);
+        }
         return sample;
     }
 
@@ -272,6 +300,15 @@ public:
         Json out = {{"npu",rail(last_npu_w_,1)},{"soc",rail(last_soc_w_,2)},
                     {"pdh_status",status_},{"hwinfo_status",hw_.status},{"hwinfo_error",hw_.error},
                     {"hwinfo_readings",readings}};
+        if (session_) {
+            out["system"] = rail(last_system_w_, 0);
+            Json battery = Json::object();
+            sample_battery(battery);
+            out["battery_status_code"] = battery["battery_status_code"];
+            out["battery_discharge_w"] = nullptr;
+            if (battery.contains("power_mw"))
+                out["battery_discharge_w"] = battery["power_mw"]["BATTERY"].get<double>() / 1000.0;
+        }
         SYSTEM_POWER_STATUS ps{};
         if (GetSystemPowerStatus(&ps)) {
             if (ps.ACLineStatus<=1) out["ac"]=bool(ps.ACLineStatus);
@@ -281,6 +318,8 @@ public:
     }
 
 private:
+    bool session_;
+    double last_system_w_ = -1;
     int source_mask_ = 0;
     double retry_hw_ms_ = 0;
     hexen_hwinfo::Snapshot hw_;
@@ -302,9 +341,10 @@ private:
             };
             add(L"\\Energy Meter(NPU)\\Power", c_npu_);
             add(L"\\Energy Meter(SOC)\\Power", c_soc_);
+            if (session_) add(L"\\Energy Meter(SYSTEM)\\Power", c_system_);
         }
         const auto collected = PdhCollectQueryData(query_);
-        if (collected != ERROR_SUCCESS || (!c_npu_ && !c_soc_)) {
+        if (collected != ERROR_SUCCESS || (!c_npu_ && !c_soc_ && !c_system_)) {
             if (status_ == ERROR_SUCCESS) status_ = collected;
             reset_query();
             retry_after_ms_ = now + 30000;
@@ -328,7 +368,8 @@ private:
         };
         npu = watts(c_npu_);
         soc = watts(c_soc_);
-        if (npu >= 0 || soc >= 0) return true;
+        if (session_) last_system_w_ = watts(c_system_);
+        if (npu >= 0 || soc >= 0 || last_system_w_ >= 0) return true;
         reset_query();
         retry_after_ms_ = now + 30000;
         return false;
@@ -345,10 +386,11 @@ private:
     PDH_HQUERY query_ = nullptr;
     PDH_HCOUNTER c_npu_ = nullptr;
     PDH_HCOUNTER c_soc_ = nullptr;
+    PDH_HCOUNTER c_system_ = nullptr;
     void reset_query() {
         if (query_) PdhCloseQuery(query_);
         query_ = nullptr;
-        c_npu_ = c_soc_ = nullptr;
+        c_npu_ = c_soc_ = c_system_ = nullptr;
         primed_ = false;
     }
     DWORD status_ = ERROR_SUCCESS;
@@ -451,7 +493,24 @@ private:
 // -----------------------------------------------------------------------------
 // Feature #2: Per-Game / Per-App Remembered Profiles
 // -----------------------------------------------------------------------------
+inline Json image_json(ImageTuning t) {
+    return {{"version",1}, {"lighting",t.lighting}, {"color",t.color},
+            {"detail",t.detail}, {"highlights",t.highlights}};
+}
+
+inline ImageTuning read_image(const Json& j) {
+    if (!j.contains("image") || !j["image"].is_object()) return {};
+    const auto& v = j["image"];
+    auto pct = [&](const char* key, int fallback, int limit=150) {
+        auto i = v.find(key);
+        return uint8_t(i == v.end() || !i->is_number_integer() ? fallback :
+            std::clamp(i->get<int>(), 0, limit));
+    };
+    return {pct("lighting",100), pct("color",100), pct("detail",100), pct("highlights",0,100)};
+}
+
 struct AppProfileEntry {
+    ImageTuning image{};
     bool enabled = true;
     std::string family_id;
     std::string preset_id;
@@ -462,6 +521,7 @@ struct AppProfileEntry {
     bool sync_mode = false;
     int deadline_hz = -1; // Older profiles inherit the global setting.
     bool hud_guard = false;
+    bool local_motion = false;
     bool auto_preset = false;
 
     Json to_json() const {
@@ -476,12 +536,15 @@ struct AppProfileEntry {
             {"sync_mode", sync_mode},
             {"npu_deadline_hz", deadline_hz},
             {"hud_guard", hud_guard},
+            {"local_motion", local_motion},
+            {"image", image_json(image)},
             {"auto_preset", auto_preset},
         };
     }
 
     static AppProfileEntry from_json(const Json& j) {
         AppProfileEntry e;
+        e.image = read_image(j);
         e.enabled = j.value("enabled", true);
         e.family_id = j.value("family_id", std::string(""));
         e.preset_id = j.value("preset_id", std::string(""));
@@ -492,6 +555,7 @@ struct AppProfileEntry {
         e.sync_mode = j.value("sync_mode", false);
         e.deadline_hz = saved_deadline_hz(j.value("npu_deadline_hz", -1), -1);
         e.hud_guard = j.value("hud_guard", false);
+        e.local_motion = j.value("local_motion", false);
         e.auto_preset = j.value("auto_preset", false);
         return e;
     }

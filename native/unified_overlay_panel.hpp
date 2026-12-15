@@ -18,6 +18,8 @@
 #include <string>
 #include <vector>
 #include "overlay_idle.hpp"
+#include "overlay_post_view.hpp"
+#include "overlay_tray.hpp"
 
 namespace unified_panel {
 
@@ -56,6 +58,9 @@ struct PanelTelemetry {
     bool zero_copy_ion = false;
     bool family_switching = false;
     bool capture_denied = false;
+    std::string capture_status, capture_detail, capture_target, capture_error;
+    int capture_mode = 0;
+    unsigned shortcut_failures = 0;
     std::string model_title;
     std::string header_title;
     double npu_hz = 0.0;
@@ -94,8 +99,16 @@ struct PanelHooks {
     std::function<PanelTelemetry()> get_telemetry;
     std::function<bool()> get_mini;
     std::function<void(bool)> set_mini;
+    std::function<void(bool)> set_compact;
+    std::function<void(HexEnTray::Action)> capture;
+    std::function<overlay_extras::ImageTuning()> get_image;
+    std::function<void(overlay_extras::ImageTuning)> set_image;
+    std::function<void(int)> preview_strength;
+    std::function<void()> save_settings;
     std::function<bool()> get_auto_preset;
     std::function<void(bool)> set_auto_preset;
+    std::function<bool()> get_local_motion;
+    std::function<void(bool)> set_local_motion;
     std::function<bool()> get_hud_guard;
     std::function<void(bool)> set_hud_guard;
     std::function<int()> get_xray;
@@ -114,12 +127,13 @@ public:
                 const std::vector<ModelFamilyTab>& families, PanelHooks hooks,
                 bool show_initially, int init_x = 24, int init_y = 24,
                 HWND owner_hwnd = nullptr, bool stop_timer_when_hidden = true,
-                bool start_mini = false) {
+                bool start_mini = false, bool start_compact = false) {
         presets_ = presets;
         families_ = families;
         hooks_ = std::move(hooks);
         stop_timer_when_hidden_ = stop_timer_when_hidden;
         mini_mode_ = start_mini;
+        compact_ = start_compact;
         layout_buttons();
 
         WNDCLASSEXW wc{};
@@ -160,6 +174,7 @@ public:
         } else {
             timer_active_ = false;
         }
+        reflow();
         if (show_initially) {
             show(true);
         }
@@ -182,6 +197,7 @@ public:
 
     void show(bool vis) {
         if (!hwnd_) return;
+        if (!vis) finish_drag();
         visible_ = vis;
         if (vis) {
             if (stop_timer_when_hidden_ && !timer_active_) {
@@ -207,6 +223,21 @@ public:
     void toggle() { show(!visible_); }
     bool is_visible() const { return visible_; }
     bool is_mini_mode() const { return mini_mode_; }
+    bool is_compact() const { return compact_; }
+    void toggle_compact() {
+        compact_ = !compact_;
+        reflow();
+        if (hooks_.set_compact) hooks_.set_compact(compact_);
+    }
+    void cancel_drag() {
+        if (drag_ < 0) return;
+        drag_ = -1;
+        if (GetCapture() == hwnd_) ReleaseCapture();
+    }
+    bool find_button(const std::string& text, RECT& rect) const {
+        for (const auto& b : buttons_) if (b.text == text) { rect=b.rc; return true; }
+        return false;
+    }
     int panel_width() const { return panel_w_; }
     int panel_height() const { return panel_h_; }
     void set_mini_mode(bool m) {
@@ -223,6 +254,16 @@ public:
     bool find_sync_checkbox_rect(RECT& out) const {
         for (const auto& b : buttons_) {
             if (b.kind == BtnKind::ToggleSync) {
+                out = b.rc;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool find_motion_rect(RECT& out, bool tools) const {
+        for (const auto& b : buttons_) {
+            if (b.kind == (tools ? BtnKind::Tools : BtnKind::ToggleLocalMotion)) {
                 out = b.rc;
                 return true;
             }
@@ -248,9 +289,14 @@ public:
     }
 
 private:
+    bool compact_ = false, image_open_ = false, capture_open_ = false;
+    int drag_ = -1;
+    overlay_extras::ImageTuning stored_image_{};
+    bool have_stored_image_ = false;
     bool models_open_ = false;
     bool tools_open_ = false;
     void reflow() {
+        finish_drag();
         last_paint_sig_.clear();
         hover_idx_ = -1;
         layout_buttons();
@@ -277,6 +323,8 @@ private:
     enum class BtnKind {
         Close,
         ToggleMini,
+        Compact, StepPreset, CurrentPreset, Image, Capture, CaptureAction,
+        Slider, ResetImage, StoreImage, RestoreImage,
         Models,
         Tools,
         Family,
@@ -292,6 +340,7 @@ private:
         CycleSplit,
         ToggleAuto,
         ToggleHudGuard,
+        ToggleLocalMotion,
         CycleXray,
         SnapPng,
         PinApp,
@@ -314,7 +363,9 @@ private:
             return;
         }
 
-        panel_w_ = 356;
+        panel_w_ = compact_ ? 284 : 396;
+        y_1x_header_ = y_2x_header_ = y_ctrl_header_ = -1;
+        rc_strength_lbl_ = rc_deadline_status_ = {};
         const int pad = 12;
         const int col_gap = 8;
         const int inner_w = panel_w_ - pad * 2;
@@ -324,13 +375,77 @@ private:
         buttons_.push_back({{panel_w_ - 60, 6, panel_w_ - 36, 28}, BtnKind::ToggleMini, 0, "_", ""});
         buttons_.push_back({{panel_w_ - 32, 6, panel_w_ - 8, 28}, BtnKind::Close, 0, "X", ""});
 
-        int y = 104; // below header (34) + 3-line telemetry box (60)
-
+        buttons_.push_back({{panel_w_-130,6,panel_w_-65,28},BtnKind::Compact,0,
+                            compact_ ? "Expand" : "Compact",""});
+        if (compact_) {
+            buttons_.push_back({{10,40,106,66},BtnKind::ToggleEnabled,0,"Effect",""});
+            buttons_.push_back({{112,40,189,66},BtnKind::ToggleSync,0,"Sync",""});
+            buttons_.push_back({{195,40,274,66},BtnKind::Image,0,"Image",""});
+            buttons_.push_back({{10,72,40,98},BtnKind::StepPreset,-1,"<",""});
+            buttons_.push_back({{46,72,238,98},BtnKind::CurrentPreset,0,"Presets",""});
+            buttons_.push_back({{244,72,274,98},BtnKind::StepPreset,1,">",""});
+            buttons_.push_back({{10,104,274,132},BtnKind::Slider,0,"Strength",""});
+            buttons_.push_back({{10,138,165,164},BtnKind::ToggleLocalMotion,0,"Local motion",""});
+            buttons_.push_back({{171,138,274,164},BtnKind::CycleSplit,0,"Split",""});
+            buttons_.push_back({{10,170,274,196},BtnKind::Capture,0,"Capture",""});
+            y_footer_=200;
+            panel_h_=224;
+            return;
+        }
+        int y = 104;
         const bool multi = families_.size() > 1;
-        if (multi)
-            buttons_.push_back({{pad,y,pad+col2_w,y+26}, BtnKind::Models,0,"Models",""});
-        buttons_.push_back({{multi ? pad+col2_w+col_gap : pad,y,pad+inner_w,y+26}, BtnKind::Tools,0,"Tools",""});
+        const int count = multi ? 4 : 3;
+        int col = 0;
+        auto tab = [&](BtnKind kind, const char* name) {
+            const int x0=pad+col*(inner_w+6)/count;
+            const int x1=pad+(++col)*(inner_w+6)/count-6;
+            buttons_.push_back({{x0,y,x1,y+26},kind,0,name,""});
+        };
+        if (multi) tab(BtnKind::Models,"Models");
+        tab(BtnKind::Image,"Image");
+        tab(BtnKind::Tools,"Tools");
+        tab(BtnKind::Capture,"Capture");
         y += 34;
+        if (image_open_ || capture_open_) {
+            buttons_.push_back({{pad,y,pad+110,y+26},BtnKind::ToggleEnabled,0,"Effect",""});
+            buttons_.push_back({{pad+116,y,pad+206,y+26},BtnKind::ToggleSync,0,"Sync",""});
+            buttons_.push_back({{pad+212,y,pad+inner_w,y+26},BtnKind::CycleSplit,0,"Split",""});
+            y += 36;
+            if (image_open_) {
+                const char* labels[]={"Strength","Lighting","Color","Detail","Highlight guard"};
+                for (int i=0;i<5;++i) {
+                    buttons_.push_back({{pad,y,pad+inner_w,y+32},BtnKind::Slider,i,labels[i],""});
+                    y+=38;
+                }
+                buttons_.push_back({{pad,y,pad+116,y+27},BtnKind::CycleBoost,0,"Boost",""});
+                buttons_.push_back({{pad+122,y,pad+242,y+27},BtnKind::ToggleNative,0,"Filter",""});
+                buttons_.push_back({{pad+248,y,pad+inner_w,y+27},BtnKind::ToggleHudGuard,0,"HUD",""});
+                y+=34;
+                buttons_.push_back({{pad,y,pad+116,y+27},BtnKind::StoreImage,0,"Store A",""});
+                buttons_.push_back({{pad+122,y,pad+242,y+27},BtnKind::RestoreImage,0,"Swap A/B",""});
+                buttons_.push_back({{pad+248,y,pad+inner_w,y+27},BtnKind::ResetImage,0,"Reset tuning",""});
+                y+=34;
+                buttons_.push_back({{pad,y,pad+inner_w,y+26},BtnKind::PinApp,0,"Pin App",""});
+                y+=34;
+            } else {
+                y+=91;
+                auto action=[&](int x,int w,HexEnTray::Action a,const char* title) {
+                    buttons_.push_back({{pad+x,y,pad+x+w,y+28},BtnKind::CaptureAction,int(a),title,""});
+                };
+                action(0,116,HexEnTray::AutoCapture,"Auto");
+                action(122,120,HexEnTray::WindowsCapture,"WGC");
+                action(248,124,HexEnTray::Duplication,"DXGI");
+                y+=34;
+                action(0,180,HexEnTray::LockGame,"Lock in 3 seconds");
+                action(186,186,HexEnTray::Monitor,"Whole display");
+                y+=34;
+                action(0,inner_w,HexEnTray::Retry,"Retry capture");
+                y+=36;
+            }
+            y_footer_=y;
+            panel_h_=y+26;
+            return;
+        }
         if (multi && models_open_) {
             const int cols = (families_.size() == 4) ? 2 : std::min(3, int(families_.size()));
             const int fam_w = (inner_w - col_gap * (cols - 1)) / cols;
@@ -413,6 +528,11 @@ private:
             buttons_.push_back({{pad + (col4_w + gap4) * 3, y, pad + inner_w, y + 26}, BtnKind::SnapPng, 0, "Snap PNG", ""});
             y += 32;
 
+            if (hooks_.get_local_motion && hooks_.set_local_motion) {
+                buttons_.push_back({{pad, y, pad + inner_w, y + 26}, BtnKind::ToggleLocalMotion, 0, "Local motion", ""});
+                y += 32;
+            }
+
             // Per-App Auto-Profile Pin row
             buttons_.push_back({{pad, y, pad + inner_w, y + 25}, BtnKind::PinApp, 0, "Pin App", ""});
             y += 30;
@@ -443,14 +563,57 @@ private:
                 if (hooks_.set_mini) hooks_.set_mini(nm);
                 return;
             }
+            case BtnKind::Compact:
+                toggle_compact();
+                return;
+            case BtnKind::StepPreset:
+                if (hooks_.set_preset && hooks_.get_preset && !presets_.empty()) {
+                    int n=int(presets_.size());
+                    hooks_.set_preset((hooks_.get_preset()+b.param+n)%n);
+                }
+                break;
+            case BtnKind::CurrentPreset:
+            case BtnKind::Image:
+            case BtnKind::Capture: {
+                const bool was_compact=compact_;
+                compact_=false;
+                image_open_ = b.kind==BtnKind::Image && (was_compact || !image_open_);
+                capture_open_ = b.kind==BtnKind::Capture && (was_compact || !capture_open_);
+                models_open_=tools_open_=false;
+                if (was_compact && hooks_.set_compact) hooks_.set_compact(false);
+                reflow();
+                return;
+            }
+            case BtnKind::CaptureAction:
+                if (hooks_.capture) hooks_.capture(HexEnTray::Action(b.param));
+                break;
+            case BtnKind::Slider:
+                drag_=idx;
+                SetCapture(hwnd_);
+                return;
+            case BtnKind::StoreImage:
+                if (hooks_.get_image) { stored_image_=hooks_.get_image(); have_stored_image_=true; }
+                break;
+            case BtnKind::RestoreImage:
+            case BtnKind::ResetImage:
+                if (hooks_.set_image && hooks_.get_image) {
+                    if (b.kind==BtnKind::ResetImage) hooks_.set_image({});
+                    else if (have_stored_image_) {
+                        auto old=hooks_.get_image();
+                        hooks_.set_image(stored_image_);
+                        stored_image_=old;
+                    }
+                    if (hooks_.save_settings) hooks_.save_settings();
+                }
+                break;
             case BtnKind::Models:
                 models_open_ = !models_open_;
-                tools_open_ = false;
+                image_open_=capture_open_=tools_open_=false;
                 reflow();
                 break;
             case BtnKind::Tools:
                 tools_open_ = !tools_open_;
-                models_open_ = false;
+                image_open_=capture_open_=models_open_=false;
                 reflow();
                 break;
             case BtnKind::Family:
@@ -500,6 +663,9 @@ private:
                 if (hooks_.get_auto_preset && hooks_.set_auto_preset)
                     hooks_.set_auto_preset(!hooks_.get_auto_preset());
                 break;
+            case BtnKind::ToggleLocalMotion:
+                if (hooks_.get_local_motion && hooks_.set_local_motion) hooks_.set_local_motion(!hooks_.get_local_motion());
+                break;
             case BtnKind::ToggleHudGuard:
                 if (hooks_.get_hud_guard && hooks_.set_hud_guard)
                     hooks_.set_hud_guard(!hooks_.get_hud_guard());
@@ -515,6 +681,33 @@ private:
                 break;
         }
         InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    static int slider_max(int param) { return param==0 || param==4 ? 100 : 150; }
+    int track_left(const Button& b) const { return b.rc.left + (compact_ ? 66 : 112); }
+    void update_drag(int x) {
+        if (drag_<0 || drag_>=int(buttons_.size())) return;
+        const auto& b=buttons_[size_t(drag_)];
+        const int left=track_left(b), width=b.rc.right-48-left;
+        const int minval=b.param==0 ? 10 : 0;
+        const int value=minval+MulDiv(std::clamp(x-left,0,width),slider_max(b.param)-minval,width);
+        if (!b.param) {
+            if (hooks_.preview_strength) hooks_.preview_strength(value);
+            else if (hooks_.set_strength) hooks_.set_strength(value);
+        } else if (hooks_.get_image && hooks_.set_image) {
+            auto t=hooks_.get_image();
+            if (b.param==1) t.lighting=uint8_t(value);
+            if (b.param==2) t.color=uint8_t(value);
+            if (b.param==3) t.detail=uint8_t(value);
+            if (b.param==4) t.highlights=uint8_t(value);
+            hooks_.set_image(t);
+        }
+        InvalidateRect(hwnd_,nullptr,FALSE);
+    }
+    void finish_drag() {
+        if (drag_<0) return;
+        cancel_drag();
+        if (hooks_.save_settings) hooks_.save_settings();
     }
 
     static std::wstring to_wide(const std::string& s) {
@@ -573,11 +766,21 @@ private:
                           tel.current_app_exe.c_str(), tel.toast_text.c_str());
         }
         if (mini_mode_ && tel.capture_denied) return std::string(buf) + "|wait";
+        std::string signature(buf);
+        signature += "|" + tel.capture_status;
+        if (capture_open_ && !compact_) signature += tel.capture_detail + tel.capture_target + tel.capture_error + std::to_string(tel.capture_mode);
+        if (hooks_.get_image && !mini_mode_) {
+            auto t=hooks_.get_image();
+            signature += "|" + std::to_string(t.lighting) + "|" + std::to_string(t.color) +
+                         "|" + std::to_string(t.detail) + "|" + std::to_string(t.highlights);
+        }
+        if (!mini_mode_ && hooks_.get_local_motion)
+            signature += hooks_.get_local_motion() ? "|local" : "|global";
         if (!mini_mode_ && hooks_.get_deadline)
-            return std::string(buf) + (tel.capture_denied ? "|wait|" : "|") +
+            return signature + (tel.capture_denied ? "|wait|" : "|") +
                    std::to_string(tel.hwinfo_sources) + "|" + std::to_string(tel.ac) + "|" + std::to_string(tel.battery) + "|" + std::to_string(hooks_.get_deadline()) + "|" +
                    std::to_string(int(tel.deadline_state));
-        return std::string(buf);
+        return signature;
     }
 
     void paint(HDC screen_dc) {
@@ -637,6 +840,9 @@ private:
                 std::snprintf(pill, sizeof(pill), "BYPASS | %s", active_short.c_str());
             } else if (tel.capture_denied) {
                 std::snprintf(pill, sizeof(pill), "Capture denied - retrying");
+            } else if (tel.fps < 0.05 && !tel.capture_status.empty() &&
+                       tel.capture_status.find(" - live") == std::string::npos) {
+                std::snprintf(pill,sizeof(pill),"%s",tel.capture_status.c_str());
             } else if (tel.fps < 0.05) {
                 if (tel.npu_watts >= 0.0) {
                     std::snprintf(pill, sizeof(pill), "IDLE | %s | %.1fW", active_short.c_str(), tel.npu_watts);
@@ -695,115 +901,138 @@ private:
         SetBkMode(dc, TRANSPARENT);
         SelectObject(dc, font_title_);
         SetTextColor(dc, RGB(235, 244, 255));
-        RECT tr{12, 6, panel_w_ - 64, 28};
-        std::wstring whdr = to_wide(tel.header_title.empty() ? std::string("HexEn · Hexagon V81") : tel.header_title);
+        RECT tr{12, 6, panel_w_ - 134, 28};
+        std::wstring whdr = compact_ ? L"HexEn" : to_wide(tel.header_title.empty() ? std::string("HexEn · Hexagon V81") : tel.header_title);
+        if (!compact_ && cur_f>=0 && cur_f<int(families_.size()) && !families_[cur_f].short_label.empty())
+            whdr = L"HexEn   /   " + to_wide(families_[cur_f].short_label);
         DrawTextW(dc, whdr.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-        // 3-line Telemetry box
-        RECT tbox{12, 38, panel_w_ - 12, 98};
-        fill_round(dc, tbox, 6, RGB(12, 16, 22), RGB(44, 54, 72));
+        const bool show_ladder = !compact_ && !image_open_ && !capture_open_;
+        if (!compact_) {
+            // 3-line Telemetry box
+            RECT tbox{12, 38, panel_w_ - 12, 98};
+            fill_round(dc, tbox, 6, RGB(12, 16, 22), RGB(44, 54, 72));
 
-        char line1[160], line2[160], line3[160];
-        const bool has_toast = !tel.toast_text.empty();
-        if (has_toast) {
-            std::snprintf(line1, sizeof(line1), "%s", tel.toast_text.c_str());
-        } else if (tel.family_switching) {
-            std::snprintf(line1, sizeof(line1), "Loading model...");
-        } else if (tel.capture_denied && is_on) {
-            std::snprintf(line1, sizeof(line1), "Windows denied capture. Retrying...");
-        } else {
-            std::snprintf(line1, sizeof(line1), "%s  [%s%s%s]",
-                          active_lbl.c_str(),
-                          is_on ? "ACTIVE" : "BYPASS",
-                          is_auto ? " · AUTO" : "",
-                          is_hud ? " · HUD" : "");
-        }
-        if (tel.capture_denied && is_on) {
-            std::snprintf(line2, sizeof(line2), "Run HexEn from the unlocked game desktop.");
-        } else if (tel.fps < 0.05 && is_on && !tel.family_switching) {
-            std::snprintf(line2, sizeof(line2), "Idle    Last NPU %.1f ms    %s%s",
-                          tel.npu_ms, tel.is_dxgi ? "DXGI" : "WGC", tel.zero_copy_ion ? " + ION" : "");
-        } else if (!is_on) {
-            std::snprintf(line2, sizeof(line2), "Effect off    %s", is_sync ? "Sync" : "Async");
-        } else {
-            std::snprintf(line2, sizeof(line2), "%.0f FPS    NPU %.1f ms    Total %.1f ms    %s%s",
-                          tel.fps, tel.npu_ms, tel.total_ms, tel.is_dxgi ? "DXGI" : "WGC",
-                          tel.zero_copy_ion ? " + ION" : "");
-        }
-        std::string energy;
-        if (tel.npu_watts >= 0 || tel.soc_watts >= 0) {
-            auto append = [&](const char* name, double w) {
-                if (w < 0) return;
-                char label[40];
-                std::snprintf(label, sizeof(label), "    %s %.1f W", name, w);
-                energy += label;
-            };
-            append(tel.hwinfo_sources&1 ? "NPU*" : "NPU", tel.npu_watts);
-            append(tel.hwinfo_sources&2 ? "SoC*" : "SoC", tel.soc_watts);
-        } else {
-            if (tel.ac >= 0) energy = tel.ac ? "    AC" : "    Battery";
-            if (tel.battery >= 0) energy += " " + std::to_string(tel.battery) + "%";
-            energy += "    Watts unavailable";
-        }
-        if (tel.active_tops > 0.01 && tel.npu_watts >= 0.05 && tel.sustained_tops > 0.05)
-            std::snprintf(line3, sizeof(line3), "%.1f TOPS    %.2f T/W%s",
-                          tel.active_tops, tel.sustained_tops/tel.npu_watts, energy.c_str());
-        else if (tel.active_tops > 0.01)
-            std::snprintf(line3, sizeof(line3), "%.1f TOPS    %.0f Hz%s",
-                          tel.active_tops, tel.npu_hz, energy.c_str());
-        else
-            std::snprintf(line3, sizeof(line3), "Hexagon V81%s", energy.c_str());
+            char line1[160], line2[160], line3[160];
+            const bool has_toast = !tel.toast_text.empty();
+            if (has_toast) {
+                std::snprintf(line1, sizeof(line1), "%s", tel.toast_text.c_str());
+            } else if (tel.family_switching) {
+                std::snprintf(line1, sizeof(line1), "Loading model...");
+            } else if (tel.capture_denied && is_on) {
+                std::snprintf(line1, sizeof(line1), "Windows denied capture. Retrying...");
+            } else {
+                std::snprintf(line1, sizeof(line1), "%s  [%s%s%s]",
+                              active_lbl.c_str(),
+                              is_on ? "ACTIVE" : "BYPASS",
+                              is_auto ? " · AUTO" : "",
+                              is_hud ? " · HUD" : "");
+            }
+            if (tel.capture_denied && is_on) {
+                std::snprintf(line2, sizeof(line2), "Run HexEn from the unlocked game desktop.");
+            } else if (tel.fps < 0.05 && is_on && !tel.family_switching) {
+                std::snprintf(line2, sizeof(line2), "Idle    Last NPU %.1f ms    %s%s",
+                              tel.npu_ms, tel.is_dxgi ? "DXGI" : "WGC", tel.zero_copy_ion ? " + ION" : "");
+            } else if (!is_on) {
+                std::snprintf(line2, sizeof(line2), "Effect off    %s", is_sync ? "Sync" : "Async");
+            } else {
+                std::snprintf(line2, sizeof(line2), "%.0f FPS    NPU %.1f ms    Total %.1f ms    %s%s",
+                              tel.fps, tel.npu_ms, tel.total_ms, tel.is_dxgi ? "DXGI" : "WGC",
+                              tel.zero_copy_ion ? " + ION" : "");
+            }
+            std::string energy;
+            if (tel.npu_watts >= 0 || tel.soc_watts >= 0) {
+                auto append = [&](const char* name, double w) {
+                    if (w < 0) return;
+                    char label[40];
+                    std::snprintf(label, sizeof(label), "    %s %.1f W", name, w);
+                    energy += label;
+                };
+                append(tel.hwinfo_sources&1 ? "NPU*" : "NPU", tel.npu_watts);
+                append(tel.hwinfo_sources&2 ? "SoC*" : "SoC", tel.soc_watts);
+            } else {
+                if (tel.ac >= 0) energy = tel.ac ? "    AC" : "    Battery";
+                if (tel.battery >= 0) energy += " " + std::to_string(tel.battery) + "%";
+                energy += "    Watts unavailable";
+            }
+            if (tel.active_tops > 0.01 && tel.npu_watts >= 0.05 && tel.sustained_tops > 0.05)
+                std::snprintf(line3, sizeof(line3), "%.1f TOPS    %.2f T/W%s",
+                              tel.active_tops, tel.sustained_tops/tel.npu_watts, energy.c_str());
+            else if (tel.active_tops > 0.01)
+                std::snprintf(line3, sizeof(line3), "%.1f TOPS    %.0f Hz%s",
+                              tel.active_tops, tel.npu_hz, energy.c_str());
+            else
+                std::snprintf(line3, sizeof(line3), "Hexagon V81%s", energy.c_str());
 
-        SelectObject(dc, font_bold_);
-        SetTextColor(dc, has_toast ? RGB(130, 245, 185)
-                                   : (!is_on ? RGB(230, 100, 100)
-                                             : (active_is_2x ? RGB(255, 198, 72) : RGB(82, 218, 255))));
-        RECT tl1{18, 41, panel_w_ - 18, 59};
-        std::wstring wl1 = to_wide(line1);
-        DrawTextW(dc, wl1.c_str(), -1, &tl1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-        SelectObject(dc, font_small_);
-        SetTextColor(dc, RGB(175, 190, 212));
-        RECT tl2{18, 59, panel_w_ - 18, 77};
-        std::wstring wl2 = to_wide(line2);
-        DrawTextW(dc, wl2.c_str(), -1, &tl2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-        SetTextColor(dc, RGB(132, 214, 196));
-        RECT tl3{18, 77, panel_w_ - 18, 95};
-        std::wstring wl3 = to_wide(line3);
-        DrawTextW(dc, wl3.c_str(), -1, &tl3, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-        // Section headers
-        auto draw_hdr = [&](int yy, const wchar_t* txt, COLORREF col) {
-            if (yy < 0) return;
             SelectObject(dc, font_bold_);
-            SetTextColor(dc, col);
-            RECT r{14, yy, panel_w_ - 14, yy + 16};
-            DrawTextW(dc, txt, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        };
-        draw_hdr(y_1x_header_, L"1x   Single pass", RGB(96, 205, 245));
-        draw_hdr(y_2x_header_, L"2x   Two passes", RGB(255, 190, 68));
-        draw_hdr(y_ctrl_header_, L"Controls", RGB(155, 170, 195));
+            SetTextColor(dc, has_toast ? RGB(130, 245, 185)
+                                       : (!is_on ? RGB(230, 100, 100)
+                                                 : (active_is_2x ? RGB(255, 198, 72) : RGB(82, 218, 255))));
+            RECT tl1{18, 41, panel_w_ - 18, 59};
+            std::wstring wl1 = to_wide(line1);
+            DrawTextW(dc, wl1.c_str(), -1, &tl1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-        // Strength center readout
-        fill_round(dc, rc_strength_lbl_, 5, RGB(24, 30, 40), RGB(48, 58, 76));
-        char sbuf[48];
-        std::snprintf(sbuf, sizeof(sbuf), "Str %d%%", str_pct);
-        SelectObject(dc, font_body_);
-        SetTextColor(dc, RGB(220, 230, 245));
-        std::wstring ws = to_wide(sbuf);
-        RECT srr = rc_strength_lbl_;
-        DrawTextW(dc, ws.c_str(), -1, &srr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(dc, font_small_);
+            SetTextColor(dc, RGB(175, 190, 212));
+            RECT tl2{18, 59, panel_w_ - 18, 77};
+            std::wstring wl2 = to_wide(line2);
+            DrawTextW(dc, wl2.c_str(), -1, &tl2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
+            SetTextColor(dc, RGB(132, 214, 196));
+            RECT tl3{18, 77, panel_w_ - 18, 95};
+            std::wstring wl3 = to_wide(line3);
+            DrawTextW(dc, wl3.c_str(), -1, &tl3, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        }
+        if (!compact_ && capture_open_) {
+            const char* modes[]={"Auto","WGC","DXGI"};
+            std::string info[]={
+                std::string("Requested ")+modes[std::clamp(tel.capture_mode,0,2)]+"    "+tel.capture_target,
+                tel.capture_detail,
+                tel.capture_error.empty() ? "No previous capture errors" : "Last error   "+tel.capture_error,
+                tel.shortcut_failures ? "Shortcut unavailable. Use the tray menu." : "Fullscreen issue? Try borderless windowed mode."
+            };
+            SelectObject(dc,font_small_);
+            for (int j=0;j<4;++j) {
+                RECT r{16,175+21*j,panel_w_-16,196+21*j};
+                SetTextColor(dc,j==1 ? RGB(132,226,204) : RGB(190,205,221));
+                DrawTextW(dc,to_wide(info[j]).c_str(),-1,&r,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
+            }
+        }
+        if (show_ladder) {
+            // Section headers
+            auto draw_hdr = [&](int yy, const wchar_t* txt, COLORREF col) {
+                if (yy < 0) return;
+                SelectObject(dc, font_bold_);
+                SetTextColor(dc, col);
+                RECT r{14, yy, panel_w_ - 14, yy + 16};
+                DrawTextW(dc, txt, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            };
+            draw_hdr(y_1x_header_, L"1x   Single pass", RGB(96, 205, 245));
+            draw_hdr(y_2x_header_, L"2x   Two passes", RGB(255, 190, 68));
+            draw_hdr(y_ctrl_header_, L"Controls", RGB(155, 170, 195));
+
+            // Strength center readout
+            fill_round(dc, rc_strength_lbl_, 5, RGB(24, 30, 40), RGB(48, 58, 76));
+            char sbuf[48];
+            std::snprintf(sbuf, sizeof(sbuf), "Str %d%%", str_pct);
+            SelectObject(dc, font_body_);
+            SetTextColor(dc, RGB(220, 230, 245));
+            std::wstring ws = to_wide(sbuf);
+            RECT srr = rc_strength_lbl_;
+            DrawTextW(dc, ws.c_str(), -1, &srr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        }
         const int deadline = hooks_.get_deadline ? hooks_.get_deadline() : 0;
-        if (hooks_.get_deadline && hooks_.set_deadline) {
+        const bool local_motion = hooks_.get_local_motion && hooks_.get_local_motion();
+        const bool tiled = cur_p >= 0 && cur_p < int(presets_.size()) && presets_[size_t(cur_p)].is_tile_ref;
+        if (show_ladder && hooks_.get_deadline && hooks_.set_deadline) {
             using State = overlay_extras::DeadlineState;
-            const bool tile = cur_p >= 0 && cur_p < int(presets_.size()) && presets_[size_t(cur_p)].is_tile_ref;
             const wchar_t* status = L"BURST";
             COLORREF color = RGB(160, 185, 208);
             if (!deadline) status = L"Off";
             else if (!is_on || tel.family_switching) status = L"Paused";
-            else if (tile) status = L"Tiled";
+            else if (tiled) status = L"Tiled";
             else if (!is_sync) status = L"Async";
             else if (tel.deadline_state == State::Idle) status = L"Idle";
             else if (tel.deadline_state == State::Unavailable) status = L"N/A";
@@ -821,12 +1050,53 @@ private:
         for (int i = 0; i < int(buttons_.size()); ++i) {
             const auto& b = buttons_[size_t(i)];
             const bool hov = (i == hover_idx_);
+            const bool motion_button = b.kind == BtnKind::ToggleLocalMotion;
+            const bool checkbox = motion_button || b.kind == BtnKind::ToggleSync || b.kind == BtnKind::ToggleDeadline;
+            const bool checked = motion_button ? local_motion : b.kind == BtnKind::ToggleSync ? is_sync : deadline > 0;
             COLORREF bg = hov ? RGB(44, 56, 76) : RGB(30, 38, 52);
             COLORREF bd = hov ? RGB(105, 130, 170) : RGB(56, 68, 90);
             COLORREF fg = RGB(225, 234, 248);
             std::string label = b.text;
 
-            if (b.kind == BtnKind::Close) {
+            if (b.kind==BtnKind::Slider) {
+                const auto t=hooks_.get_image ? hooks_.get_image() : overlay_extras::ImageTuning{};
+                const int values[]={str_pct,t.lighting,t.color,t.detail,t.highlights};
+                const int v=values[b.param], minval=b.param==0 ? 10 : 0, maxval=slider_max(b.param);
+                const int left=track_left(b), right=b.rc.right-48, cy=(b.rc.top+b.rc.bottom)/2;
+                const int x=left+MulDiv(v-minval,right-left,maxval-minval);
+                const bool active=hov || drag_==i;
+                fill_round(dc,b.rc,5,active?RGB(32,48,65):RGB(22,31,44),RGB(53,69,89));
+                fill_round(dc,{left,cy-2,right,cy+2},2,RGB(68,83,101),RGB(68,83,101));
+                if (x>left) fill_round(dc,{left,cy-2,x,cy+2},2,RGB(94,184,242),RGB(94,184,242));
+                if (maxval==150) {
+                    int tick=left+MulDiv(100,right-left,150);
+                    fill_round(dc,{tick-1,cy-5,tick+1,cy+5},1,RGB(135,210,184),RGB(135,210,184));
+                }
+                fill_round(dc,{x-5,cy-6,x+6,cy+6},6,RGB(157,218,255),RGB(178,233,255));
+                SelectObject(dc,compact_?font_small_:font_body_);
+                SetTextColor(dc,RGB(226,236,248));
+                RECT name{b.rc.left+7,b.rc.top,left-5,b.rc.bottom};
+                DrawTextW(dc,to_wide(label).c_str(),-1,&name,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+                RECT value{right+5,b.rc.top,b.rc.right-5,b.rc.bottom};
+                SetTextColor(dc,RGB(148,215,255));
+                DrawTextW(dc,(std::to_wstring(v)+L"%").c_str(),-1,&value,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
+                continue;
+            }
+            if (b.kind==BtnKind::Image || b.kind==BtnKind::Capture) {
+                const bool image=b.kind==BtnKind::Image;
+                bool open=!compact_ && (image?image_open_:capture_open_);
+                if (compact_ && !image) label=tel.toast_text.empty()?tel.capture_status:tel.toast_text;
+                else if (open) label+="   -";
+                else if (image && hooks_.get_image && hooks_.get_image().active()) label+=" *";
+                if (open) { bg=RGB(22,66,84); bd=RGB(70,189,222); }
+            } else if (b.kind==BtnKind::CurrentPreset) {
+                label=(cur_f>=0 && cur_f<int(families_.size()) ? families_[cur_f].short_label+"   " : "")+active_short;
+            } else if (b.kind==BtnKind::RestoreImage && !have_stored_image_) {
+                fg=RGB(130,146,170);
+            } else if (b.kind==BtnKind::CaptureAction && b.param>=int(HexEnTray::AutoCapture) &&
+                       b.param-int(HexEnTray::AutoCapture)==tel.capture_mode) {
+                bg=RGB(22,66,84); bd=RGB(70,189,222);
+            } else if (b.kind == BtnKind::Close) {
                 bg = hov ? RGB(165, 48, 58) : RGB(40, 48, 64);
                 bd = hov ? RGB(220, 90, 100) : RGB(68, 78, 98);
             } else if (b.kind == BtnKind::ToggleMini) {
@@ -835,9 +1105,8 @@ private:
             } else if (b.kind == BtnKind::Models || b.kind == BtnKind::Tools) {
                 const bool models = b.kind == BtnKind::Models;
                 const bool open = models ? models_open_ : tools_open_;
-                if (models && cur_f >= 0 && cur_f < int(families_.size()))
-                    label = "Model   " + families_[size_t(cur_f)].short_label;
-                if (!models && !open && (is_auto || is_hud || xray_m || tel.current_app_pinned))
+                if (models) label = "Models";
+                if (!models && !open && (is_auto || is_hud || xray_m || tel.current_app_pinned || local_motion))
                     label = "Tools  *";
                 label += open ? "   -" : "   +";
                 if (open) {
@@ -863,8 +1132,7 @@ private:
                 label = is_on ? "Effect: ON" : "Effect: OFF";
                 bg = is_on ? RGB(22, 92, 54) : RGB(112, 34, 42);
                 bd = is_on ? RGB(72, 210, 130) : RGB(225, 92, 102);
-            } else if (b.kind == BtnKind::ToggleSync || b.kind == BtnKind::ToggleDeadline) {
-                const bool checked = b.kind == BtnKind::ToggleSync ? is_sync : deadline > 0;
+            } else if (checkbox) {
                 bg = checked ? RGB(22, 76, 120) : (hov ? RGB(44, 56, 76) : RGB(30, 38, 52));
                 bd = checked ? RGB(88, 198, 255) : (hov ? RGB(105, 130, 170) : RGB(68, 82, 106));
                 fg = checked ? RGB(255, 255, 255) : RGB(215, 226, 244);
@@ -933,8 +1201,7 @@ private:
             }
 
             fill_round(dc, b.rc, 5, bg, bd);
-            if (b.kind == BtnKind::ToggleSync || b.kind == BtnKind::ToggleDeadline) {
-                const bool checked = b.kind == BtnKind::ToggleSync ? is_sync : deadline > 0;
+            if (checkbox) {
                 const int cy = (b.rc.top + b.rc.bottom) / 2;
                 const RECT cb{b.rc.left + 11, cy - 7, b.rc.left + 25, cy + 7};
                 fill_round(dc, cb, 3,
@@ -952,8 +1219,13 @@ private:
                 SelectObject(dc, checked ? font_bold_ : font_body_);
                 SetTextColor(dc, fg);
                 RECT rcb{cb.right + 6, b.rc.top, b.rc.right - 4, b.rc.bottom};
-                DrawTextW(dc, b.kind == BtnKind::ToggleSync ? L"Sync" : L"NPU deadline",
-                          -1, &rcb, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                const wchar_t* caption = b.kind == BtnKind::ToggleSync ? L"Sync" : L"NPU deadline";
+                if (motion_button) {
+                    caption = compact_ ? (tiled || is_sync ? L"Motion (paused)" : L"Local motion") :
+                              tiled ? L"Local motion (paused for stills)" :
+                              is_sync ? L"Local motion (uncheck Sync to use)" : L"Local motion compensation";
+                }
+                DrawTextW(dc, caption, -1, &rcb, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                 continue;
             }
             const bool bold_sel = (b.kind == BtnKind::Preset && b.param == cur_p) ||
@@ -985,7 +1257,11 @@ private:
         SelectObject(dc, font_small_);
         SetTextColor(dc, RGB(124, 138, 162));
         RECT rf{8, y_footer_, panel_w_ - 8, panel_h_ - 4};
-        DrawTextW(dc, L"Insert   Menu      Ctrl+Alt+N   Mini      Ctrl+Alt+F12   Exit", -1, &rf,
+        const std::wstring footer=compact_ ? to_wide(active_short+"    "+std::to_string(int(tel.fps+.5))+" FPS    "+(is_sync?"Sync":"Async"))
+            : image_open_ ? L"Lighting, color and detail affect the neural edit only"
+            : capture_open_ ? L"DXGI is manual. Use Auto if the picture flickers."
+            : to_wide(tel.capture_status.empty() ? "Insert   Menu      Ctrl+Alt+N   Mini      Ctrl+Alt+F12   Exit" : tel.capture_status);
+        DrawTextW(dc, footer.c_str(), -1, &rf,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         BitBlt(screen_dc, 0, 0, panel_w_, panel_h_, dc, 0, 0, SRCCOPY);
@@ -1028,6 +1304,7 @@ private:
                 return DefWindowProcW(hwnd, msg, wp, lp);
             case WM_MOUSEMOVE: {
                 POINT pt{short(LOWORD(lp)), short(HIWORD(lp))};
+                if (self->drag_>=0) { self->update_drag(pt.x); return 0; }
                 int h = self->hit_test(pt);
                 if (h != self->hover_idx_) {
                     self->hover_idx_ = h;
@@ -1047,8 +1324,17 @@ private:
                 POINT pt{short(LOWORD(lp)), short(HIWORD(lp))};
                 int idx = self->hit_test(pt);
                 if (idx >= 0) self->handle_click(idx);
+                self->update_drag(pt.x);
                 return 0;
             }
+            case WM_LBUTTONUP:
+                self->update_drag(short(LOWORD(lp)));
+                self->finish_drag();
+                return 0;
+            case WM_CAPTURECHANGED:
+            case WM_CANCELMODE:
+                self->finish_drag();
+                return 0;
             case WM_EXITSIZEMOVE: {
                 RECT wr{};
                 if (GetWindowRect(hwnd, &wr) && self->hooks_.on_move) {

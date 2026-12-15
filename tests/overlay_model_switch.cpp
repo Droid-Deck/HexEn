@@ -39,6 +39,7 @@ static void check_tray() {
     std::vector<T::Action> actions;
     auto note = [&](T::Action a){ actions.push_back(a); };
     T tray;
+    tray.capture_summary=[] { return std::wstring(L"Window WGC"); };
     tray.start(enabled,note);
     HWND hwnd=last_icon.hWnd;
     const auto callback=last_icon.uCallbackMessage;
@@ -53,6 +54,12 @@ static void check_tray() {
     require_switch(wcsstr(last_icon.szTip,L"Enabled"),"tray activation");
     SendMessageW(hwnd,RegisterWindowMessageW(L"TaskbarCreated"),0,0);
     require_switch(adds==2 && versions==2,"Explorer restart");
+    for (auto action : {T::Compact,T::Retry,T::LockGame,T::Monitor,T::AutoCapture,T::WindowsCapture,T::Duplication}) {
+        popup_result=action;
+        SendMessageW(hwnd,callback,0,MAKELPARAM(WM_CONTEXTMENU,1));
+        require_switch(actions.back()==action,"tray capture or layout action not dispatched");
+        actions.pop_back();
+    }
     popup_result=T::Import;
     SendMessageW(hwnd,callback,0,MAKELPARAM(WM_CONTEXTMENU,1));
     popup_result=T::Exit;
@@ -84,6 +91,17 @@ static void check_tray() {
 }
 
 static void check_power_reader() {
+    SYSTEM_BATTERY_STATE battery{};
+    battery.BatteryPresent = battery.Discharging = TRUE;
+    battery.Rate = static_cast<DWORD>(-12345);
+    require_switch(overlay_extras::discharge_mw(battery) == 12345, "signed battery rate");
+    battery.AcOnLine = TRUE;
+    require_switch(!overlay_extras::discharge_mw(battery), "AC power is not battery discharge");
+    battery.AcOnLine = FALSE;
+    for (LONG value : {LONG_MIN, -1L, 0L, 20000L}) {
+        battery.Rate = static_cast<DWORD>(value);
+        require_switch(!overlay_extras::discharge_mw(battery), "invalid discharge rate");
+    }
     using namespace hexen_hwinfo;
     for (unsigned ver : {1u,2u}) {
         size_t ss = ver==1 ? 264 : 392, rs = ver==1 ? 316 : 444;
@@ -188,9 +206,202 @@ static void check_double_failure(const fs::path& root) {
                    "missing worker failure diagnostics");
 }
 
+static void check_local_motion_control(const fs::path& root) {
+    unified_panel::OverlayControlPanel panel;
+    unified_panel::PanelHooks hooks;
+    OverlayState state;
+    state.prefs_path = root / "motion_prefs.json";
+    state.current_app_exe = "test-motion.exe";
+    state.current_app_pinned = true;
+    auto& enabled = state.local_motion;
+    bool sync = true;
+    hooks.get_local_motion = [&] { return enabled.load(); };
+    hooks.set_local_motion = [&](bool v) { enabled = v; save_overlay_prefs(state); };
+    hooks.get_sync = [&] { return sync; };
+    hooks.set_sync = [&](bool v) { sync = v; };
+    hooks.get_telemetry = [] { return unified_panel::PanelTelemetry{}; };
+    panel.create(GetModuleHandleW(nullptr), {}, {}, std::move(hooks), false);
+    auto click = [&](const RECT& rc) {
+        SendMessageW(panel.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON,
+                     MAKELPARAM((rc.left+rc.right)/2, (rc.top+rc.bottom)/2));
+    };
+    RECT tools{}, motion{}, mode{};
+    require_switch(panel.find_motion_rect(tools,true) && !panel.find_motion_rect(motion,false),
+                   "local motion must be in Tools");
+    click(tools);
+    require_switch(panel.find_motion_rect(motion,false) && motion.bottom < panel.panel_height(),
+                   "local motion button missing");
+    const auto before = panel.debug_paint_signature();
+    click(motion);
+    require_switch(enabled && sync && panel.debug_paint_signature()!=before, "motion changed sync or failed to repaint");
+    const auto saved = read_json(state.prefs_path);
+    require_switch(saved.at("local_motion").get<bool>(), "motion preference not saved");
+    require_switch(panel.find_sync_checkbox_rect(mode), "missing sync switch");
+    click(mode);
+    require_switch(enabled && !sync, "motion selection lost on mode change");
+    click(motion);
+    require_switch(!enabled && !sync, "could not disable local motion");
+    require_switch(!read_json(state.prefs_path).at("local_motion").get<bool>(), "motion preference stuck on");
+    panel.destroy();
+    using P = overlay_extras::AppProfileEntry;
+    apply_app_profile(state, state.current_app_exe, P::from_json(saved.at("app_profiles").at(state.current_app_exe)));
+    require_switch(enabled, "profile lost motion selection");
+    apply_app_profile(state, "legacy.exe", P::from_json(Json::object()));
+    require_switch(!enabled, "legacy profile enabled local motion");
+}
+
+static void check_display_controls(const fs::path& root) {
+    using namespace unified_panel;
+    using T = overlay_extras::ImageTuning;
+    OverlayState state;
+    state.prefs_path=root/"display.json";
+    state.current_app_exe="example.exe";
+    state.current_app_pinned=true;
+    OverlayControlPanel panel;
+    state.panel_ptr=&panel;
+    int saves=0, preset=0;
+    HexEnTray::Action command=HexEnTray::Panel;
+    PanelHooks hooks;
+    hooks.set_compact=[&](bool value) { state.compact_panel.store(value); };
+    hooks.get_image=[&] { return state.image.load(); };
+    hooks.set_image=[&](T value) { state.image.store(value); };
+    hooks.get_strength=[&] { return state.strength_pct.load(); };
+    hooks.preview_strength=[&](int value) { state.strength_pct.store(value); };
+    hooks.get_preset=[&] { return preset; };
+    hooks.set_preset=[&](int p) { preset=p; };
+    hooks.save_settings=[&] { ++saves; save_overlay_prefs(state); };
+    hooks.capture=[&](HexEnTray::Action action) { command=action; };
+    panel.create(GetModuleHandleW(nullptr),{{"a"},{"b"}},{},std::move(hooks),false);
+    auto find=[&](const char* label) {
+        RECT r{};
+        require_switch(panel.find_button(label,r) && r.right<=panel.panel_width() &&
+                       r.bottom<=panel.panel_height(),label);
+        return r;
+    };
+    auto click=[&](const char* label) {
+        const auto r=find(label);
+        const LPARAM pt=MAKELPARAM((r.left+r.right)/2,(r.top+r.bottom)/2);
+        SendMessageW(panel.hwnd(),WM_LBUTTONDOWN,MK_LBUTTON,pt);
+        SendMessageW(panel.hwnd(),WM_LBUTTONUP,0,pt);
+    };
+    click("Compact");
+    require_switch(state.compact_panel && panel.panel_width()==284 && panel.panel_height()==224,"compact dimensions");
+    click("<");
+    require_switch(preset==1,"previous preset did not wrap");
+    click(">");
+    require_switch(preset==0,"next preset did not wrap");
+    panel.set_mini_mode(true);
+    panel.set_mini_mode(false);
+    require_switch(panel.is_compact() && panel.panel_width()==284,"pill lost compact layout");
+    click("Strength");
+    require_switch(state.strength_pct<100 && state.strength_pct>10 && saves==1,"compact strength");
+    click("Image");
+    require_switch(!state.compact_panel && !panel.is_compact(),"image page did not expand");
+    const RECT r=find("Lighting");
+    SendMessageW(panel.hwnd(),WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(r.left+2,r.top+2));
+    require_switch(state.image.load().lighting==0 && saves==1,"premature slider persist");
+    SendMessageW(panel.hwnd(),WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(r.right+70,r.top));
+    SendMessageW(panel.hwnd(),WM_LBUTTONUP,0,MAKELPARAM(r.right+70,r.top));
+    require_switch(state.image.load().lighting==150 && saves==2,"drag release");
+    click("Color"); click("Detail"); click("Highlight guard");
+    auto selected=state.image.load();
+    require_switch(selected.color<100 && selected.detail<100 && selected.highlights>0,"image slider ranges");
+    const auto j=read_json(state.prefs_path);
+    require_switch(overlay_extras::read_image(j)==selected &&
+        overlay_extras::AppProfileEntry::from_json(j.at("app_profiles").at("example.exe")).image==selected,
+        "display tuning did not persist");
+    require_switch(overlay_extras::read_image(Json::object())==T{},"legacy tuning defaults");
+    click("Store A"); click("Reset tuning");
+    require_switch(state.image.load()==T{},"reset failed");
+    click("Swap A/B");
+    require_switch(state.image.load()==selected,"stored tuning lost");
+    SendMessageW(panel.hwnd(),WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(r.left+2,r.top+2));
+    apply_app_profile(state,"next.exe",overlay_extras::AppProfileEntry{});
+    SendMessageW(panel.hwnd(),WM_LBUTTONUP,0,MAKELPARAM(r.right,r.top));
+    require_switch(state.image.load()==T{},"old drag overwritten new profile");
+    click("Capture"); click("Retry capture");
+    require_switch(command==HexEnTray::Retry,"retry command");
+    click("DXGI");
+    require_switch(command==HexEnTray::Duplication,"DXGI command");
+    state.dcomp_ready.store(true);
+    state.should_capture.store(true);
+    const auto gen=state.target_generation.load();
+    state.invalidate_capture();
+    require_switch(!state.dcomp_ready && state.target_generation==gen+1,"retarget reused old display");
+    state.capture_error("mock timeout");
+    require_switch(state.capture_status().find("Retrying")!=std::string::npos,"lost retry status");
+    state.capture_route="Window WGC";
+    state.first_frame_ms.store(12);
+    state.last_frame_at.store(now_ms());
+    state.dcomp_ready.store(true);
+    require_switch(state.capture_status().find("live")!=std::string::npos &&
+                   state.capture_report().at("last_error")=="mock timeout","historical error hid recovery");
+    ComPtr<FrameSignal> signal;
+    signal.Attach(new FrameSignal);
+    signal->Invoke(static_cast<Capture::IGraphicsCaptureItem*>(nullptr),nullptr);
+    require_switch(signal->closed && WaitForSingleObject(signal->handle,0)==WAIT_OBJECT_0,"target closure did not wake capture");
+    panel.destroy();
+}
+
+static void check_late_policy() {
+    AsyncTeacherRunner runner;
+    std::unique_lock<std::mutex> lock(runner.mu);
+    runner.paused = false;
+    runner.disp_effect = std::make_shared<PublishedEffect>();
+    runner.disp_seq = runner.ready_seq = 1;
+    runner.pending_seq = 2;
+    runner.last_hex_ms = 14;
+    runner.pending_capture_ms = now_ms() - 16;
+    runner.catch_near_ready(lock, 30);
+    runner.pending_capture_ms = now_ms() - 3;
+    runner.catch_near_ready(lock, 0);
+    runner.pending_capture_ms = now_ms() - 50;
+    runner.catch_near_ready(lock, 0);
+    require_switch(!runner.late_checks, "waited for capped, early or late work");
+    for (int i=0; i<3; ++i) {
+        runner.pending_capture_ms = now_ms() - 16;
+        runner.catch_near_ready(lock, 0);
+    }
+    require_switch(runner.late_checks==3 && runner.late_skip==60 && !runner.late_hits,
+                   "missing wait backoff");
+    runner.catch_near_ready(lock, 0);
+    require_switch(runner.late_checks==3 && runner.late_skip==59, "ignored backoff");
+}
+
+static void check_capture_timing() {
+    using T = SessionTelemetry;
+    require_switch(T::capture_lead(1000,1003)==3 && T::capture_lead(0,1003)<0 &&
+                   T::capture_lead(1004,1003)<0 && T::capture_lead(1,60000)<0,
+                   "capture clock validity");
+    T tel;
+    tel.begin(true);
+    tel.record_present(S_OK,true,1,17,12,1,2,3);
+    // This old edit is suppressed on the cut and has never been displayed.
+    tel.record_present(S_OK,true,2,99,13,1,2,11,true);
+    tel.record_present(DXGI_STATUS_OCCLUDED,true,2,98,13,1,2,10);
+    auto a = tel.summarize_range(0,10);
+    require_switch(a["suppressed_edits"]==1 && a["fresh_corrections"]==1 &&
+                   a["source_age_samples"]==1 && a["source_to_present_p95_ms"]==20 &&
+                   a["correction_age_max_ms"]==17, "suppression or timing attribution");
+    tel.record_present(S_OK,true,2,18,13,1,2,4);
+    tel.record_present(S_OK,true,2,34,13,1,2,4);
+    auto b = tel.summarize_range(0,10);
+    require_switch(b["fresh_corrections"]==2 && b["source_age_samples"]==3,
+                   "suppressed edit consumed new sequence or counted twice");
+    tel.begin(true);
+    tel.record_present(S_OK,false,0,11,8,1,0);
+    auto c = tel.summarize_range(0,10);
+    require_switch(c["source_age_samples"]==0 && c["source_to_present_p95_ms"].is_null() &&
+                   c["capture_lead_p95_ms"].is_null(), "missing source timestamp fabricated");
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc != 2) return 2;
     try {
+        check_local_motion_control(argv[1]);
+        check_display_controls(argv[1]);
+        check_late_policy();
+        check_capture_timing();
         check_tray();
         check_power_reader();
         check_switches(argv[1]);

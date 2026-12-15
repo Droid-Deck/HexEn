@@ -138,6 +138,22 @@ deadline flag directly requests duty mode on the candidate sync path so
 that output parity is checked under the real vote. Live operation always
 requires the full qualification window.
 
+## Idle during repeated frames
+
+At 500 ms without a new inference, the overlay can request an idle vote and
+drop FastRPC polling to zero even if capture is still busy. The cache check
+now precedes the wakeup. Both full misses and partial mixed-pair hits restore
+active votes before submitting new work. The frame still receives temporal
+decoding and composition on a cache hit.
+
+A three-second B320 two-pass replay at 15 Hz alternated a held scene with a
+brief interruption. Both modes executed four graphs and reused 88 calls.
+Each entered idle twice, restored once and finished with polling at zero.
+The same runs with idle disabled stayed at 800 microseconds. All four
+driver status codes succeeded. A wake transition took 0.79 ms in Sync
+and 0.99 ms in Async. This measures accepted requests and wake time.
+Energy savings still need a meter.
+
 ## Windows power and capture
 
 Run `.\HexEn.ps1 --power-info` on the unlocked game desktop. The diagnostic reads power without opening a model or capturing the screen. Each available rail shows watts and its source. A null rail means unavailable. AC status and battery percentage are separate from power measurements.
@@ -149,7 +165,7 @@ The panel checks Windows Energy Meter first. For missing rails, it checks the re
 - Normal play samples at most about once a second while the panel is visible. A closed or busy HWiNFO mapping cannot block rendering. Cached watts expire on a failed read.
 - `0x80070005` means Windows denied capture. Check the unlocked session, Windows screen capture permissions and the desktop hosting the game. Auto mode tries window WGC and then monitor WGC for a window target. `--capture dxgi` explicitly selects Desktop Duplication. Windows may restrict both. Replay tests do not validate live capture.
 
-To use the same PDH and HWiNFO sources during a timed session, add `--native-power` to `--measure-energy`. This substitutes a low-frequency NPU/SoC sampler for CIM system and thermal collection. Per-correction energy uses the sensor's own poll time when available. Duplicate timestamps are counted once and a change of provider invalidates the affected rail for that run.
+To use the same PDH and HWiNFO sources during a timed session, add `--native-power` to `--measure-energy`. This selects a low-frequency native sampler for NPU, SoC, system and battery measurements in place of CIM system and thermal collection. Per-correction energy uses the sensor's own poll time when available. Duplicate timestamps are counted once and a change of provider invalidates the affected rail for that run.
 
 ```powershell
 .\HexEn.ps1 --sync --measure-energy --native-power --session-log results\game-power.json --session-seconds 90
@@ -196,6 +212,21 @@ stops early, compare completed entries against `planned_arms`.
 - Check actual duty frames before drawing conclusions about a power mode.
   The guard can revert to BURST on a relative slowdown inside the budget.
 
+### Reading the paired results
+
+The native sampler reads [Windows battery state](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-system_battery_state)
+once per second during measurement. It accepts a negative discharge rate
+only on battery, while discharging and without charging. Battery power
+covers the whole laptop, including the display. The diagnostic leaves it
+blank on AC. No additional battery polling runs in the live render loop.
+
+The JSON includes native samples, qualified window watts even in bypass,
+and changes from bypass within each round. Subtraction requires matching
+power providers, AC state and resolution. Frame-time comparisons require
+the same game PID. A negative power difference can reflect route variation
+or meter noise. Each energy figure uses one rail. Never sum battery, system,
+SoC and NPU readings.
+
 ### X2 Elite Extreme replay check
 
 Two seven-second rounds on B384 sustained about 60 fresh corrections per
@@ -207,6 +238,33 @@ and 103/420. Both reprojection runs fell back to BURST. The forced BURST
 control recorded 10.89 and 11.42 ms. No sensor met the energy requirements.
 A live game and a working power source are still needed to measure gaming
 impact and energy per correction.
+
+## Compare two full QNN bundles
+
+Run a local paired replay before choosing between two compiled bundles. Choose the same family, preset, set of frames and thread count. The command below assumes the control and candidate are still at their original paths. After installation, use the printed backup directory for the control and the installed model for the candidate.
+
+~~~powershell
+.\HexEn.ps1 --qnn-session --config models\dlss5_presetb_unified --compare-config results\qnn_ladders\b512 --frames-list results\npu_main\unique.txt --preset 1x_512 --arms sync_deadline_60 --seconds 15 --rounds 2
+~~~
+
+Use an even number of rounds. Each pair runs in opposite order on the next round. Every completed arm gets a checkpoint. Both context hashes appear in the JSON report. The Markdown table reports median candidate minus control changes. Power differences require a matching sensor and power source. This test uses local frames without game or display timing.
+
+## Measuring correction age
+
+Close the tray, open a borderless game, then run the following from an interactive PowerShell window. Replace the title with a unique substring of the game window. Use a repeatable route with camera pans and abrupt cuts. The runner alternates the order on the second round and writes a Markdown table and JSON under `results/qnn_sessions`.
+
+~~~powershell
+.\HexEn.ps1 --qnn-session --title "Returnal" --preset 1x_512 --arms sync_deadline_60 async_uncapped async_reproject --seconds 30 --rounds 2
+~~~
+
+- **Age** starts when the host begins processing the edit's input and ends when the overlay's present call returns. Repeated use of an older correction increases its age.
+- **Capture lead** measures the time before host processing. [Windows Graphics Capture](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.direct3d11captureframe.systemrelativetime) provides compositor time. [Desktop Duplication](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/ns-dxgi1_2-dxgi_outdupl_frame_info) provides the last desktop update time. Both use the performance counter clock.
+- **Source age** adds the matching lead to each correction's age before computing p95. Async keeps the source stamp with the published edit, even if newer frames arrive. Check the timestamped sample count. Missing, future and discontinuous timestamps, pointer-only desktop updates and direct replays supply no capture lead. No measurement here includes display scanout.
+- **Suppressed** counts successful presentations where the guard withheld an old edit. Compare the count, p99 age and fresh corrections per second together. Frequent suppression on normal movement warrants turning the option off.
+
+## Work per fresh correction
+
+The session table reports two timing measures even when the power columns are empty. Graph ms/fresh sums wall time inside unified QNN graph calls, including waits, and divides by accepted fresh corrections. CPU ms/fresh divides process CPU time across all threads by the same count. Cached display updates do not inflate the denominator. All graph calls count, including both passes and results that never reach the display. These are costs per delivered update. Neither measure gives device utilization or joules. Compare runs on the same model, grid, cadence and scene.
 
 ## Measuring energy in a game
 

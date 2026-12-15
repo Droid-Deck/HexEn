@@ -22,10 +22,10 @@ def fingerprint(folder):
              "cpu_front_back_weights.bin", *(f"weights_g_{width}.bin" for width in WIDTHS))}
 
 
-def validate(folder, mode):
+def validate(folder, mode, preset="preset-a"):
     m = read(folder / "unified_manifest.json")
     cfg = read(folder / "session.json")
-    require(m["preset"] == cfg["preset"] == "preset-a" and m.get("attention", "stock") == mode,
+    require(m["preset"] == cfg["preset"] == preset and m.get("attention", "stock") == mode,
             "Wrong model or attention mode")
     graphs = {g["name"]: g for g in m["graphs"]}
     names = {"g_" + w for w in WIDTHS}
@@ -43,28 +43,31 @@ def validate(folder, mode):
         require(g["weights_file"] == f"weights_{name}.bin" and g["in_bits"] == g["out_bits"] == 16,
                 "Expected U16 graph boundaries and local CPU weights")
         h = compiled["compiled_htp"][name]
-        require(h["optimization_level"] == (2 if name == "g_640" else 3)
+        require(h["optimization_level"] == (2 if preset == "preset-a" and name == "g_640" else 3)
                 and h["dlbc"] == int(name != "g_320"), "Incorrect HTP schedule")
     if mode != "stock":
         check_attention_bundle(folder, m, cfg)
     return graphs, expected
 
 
-def render(exe, env, folder, presets, frame, tmp):
-    jobs = []
-    for p in presets:
-        output = tmp / (p["id"] + ".bgra")
-        output.unlink(missing_ok=True)
-        jobs.append(dict(name=p["id"], preset=p["id"], native_mode=True,
-                         frames=[dict(in_bgra=str(frame), out_bgra=str(output))]))
-    save(tmp / "jobs.json", dict(jobs=jobs))
-    subprocess.run([exe, "--config", folder, "--threads", "8", "--render-batch", tmp / "jobs.json"],
-                   env=env, cwd=ROOT, check=True, timeout=120, stdout=subprocess.DEVNULL)
+def render(exe, env, folder, presets, frames, tmp, temporal=False):
+    """Run each preset with its own history and keep only hashes after each job."""
     hashes = {}
     for p in presets:
-        path = tmp / (p["id"] + ".bgra")
-        require(path.stat().st_size == 2880*1800*4, "Wrong render size")
-        hashes[p["id"]] = digest(path)
+        with tempfile.TemporaryDirectory(dir=tmp) as scratch:
+            work = Path(scratch)
+            outputs = [work / f"{i}.bgra" for i in range(len(frames))]
+            job = dict(name=p["id"], preset=p["id"], native_mode=True,
+                       reset_temporal_per_frame=not temporal, temporal=0.3 if temporal else 0.0,
+                       temporal_reprojection=temporal,
+                       frames=[dict(in_bgra=str(src), out_bgra=str(dst))
+                               for src, dst in zip(frames, outputs)])
+            save(work / "jobs.json", dict(jobs=[job]))
+            subprocess.run([exe, "--config", folder, "--threads", "8", "--render-batch", work / "jobs.json"],
+                           env=env, cwd=ROOT, check=True, timeout=max(120, len(frames)*3),
+                           stdout=subprocess.DEVNULL)
+            require(all(path.stat().st_size == 2880*1800*4 for path in outputs), "Wrong render size")
+            hashes[p["id"]] = [digest(path) for path in outputs] if temporal else digest(outputs[0])
     return hashes
 
 
@@ -87,13 +90,18 @@ def benchmark(exe, env, folder, runs, tmp):
 def check(args):
     folders = {"control": args.control.resolve(), **{k: getattr(args, k).resolve() for k in MODES}}
     require(len(set(folders.values())) == len(folders), "Select four distinct ladders")
+    return compare_ladders(args, folders, "preset-a")
+
+
+def compare_ladders(args, folders, preset, *, sequence=False):
+    """Compare a stock candidate and optional arithmetic variants to a control."""
     sdk, _ = resolve_runtime_sdk()
     require(sdk is not None, "QAIRT SDK missing")
     exe, overlay = ensure_unified_compiler(sdk), build_overlay()
     env = sdk_htp_environment(sdk) if args.sdk_htp else None
     info = {}
     for k, folder in folders.items():
-        info[k], presets = validate(folder, "stock" if k == "control" else k)
+        info[k], presets = validate(folder, "stock" if k == "control" else k, preset)
     report = {"runs": args.runs, "rounds": [], "parity": {}, "renders": {}, "ms": {}}
     report["fingerprints"] = {k: fingerprint(p) for k,p in folders.items()}
     args.report.parent.mkdir(parents=True, exist_ok=True)
@@ -117,16 +125,25 @@ def check(args):
                 report["parity"][name] = len(paths)
                 print(name, len(paths), "byte-identical U16 outputs", flush=True)
         if args.frames_list:
-            frame = args.frames_list.parent / next(line.strip() for line in
-                args.frames_list.read_text(encoding="utf-8-sig").splitlines() if line.strip())
+            frames = [(args.frames_list.parent / line.strip()).resolve(strict=True) for line in
+                      args.frames_list.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+            if not sequence:
+                frames = frames[:1]
+            require(frames, "Empty sequence")
+            report["frames_per_preset"] = len(frames)
             for k, folder in folders.items():
-                report["renders"][k] = render(overlay, env, folder, presets, frame.resolve(), tmp)
+                report["renders"][k] = render(overlay, env, folder, presets, frames, tmp, sequence)
+                print(k, len(frames) * len(presets), "renders checked", flush=True)
             require(report["renders"]["control"] == report["renders"]["stock"], "Stock render mismatch")
         save(args.report, report)
         for i in range(args.rounds):
             results = {}
             for k in (folders if i % 2 == 0 else reversed(folders)):
                 data = benchmark(exe, env, folders[k], args.runs, tmp)
+                if sequence and k == "stock" and i + 1 == args.rounds:
+                    # Keep a real bench-multi output for offline GGUF fixtures.
+                    # Only the staged candidate receives it, never the control.
+                    save(folders[k] / "bench.json", data)
                 results[k] = {p["id"]: (data["chains"][p["pass1"]+"->"+p["pass2"]]["total_ms"]
                                if p["is_2x"] else data["graphs"][p["pass1"]]["qnn_ms"]) for p in presets}
                 print(i+1, k, " ".join(f"{t['median']:.2f}" for t in results[k].values()), flush=True)
@@ -137,6 +154,7 @@ def check(args):
         report["ms"][name] = {k: {field: statistics.median(r[k][name][field] for r in report["rounds"])
                                    for field in ("median", "p95")} for k in folders}
     save(args.report, report)
+    return report
 
 
 if __name__ == "__main__":
