@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 from scripts import build_portable_dist as dist_mod
@@ -77,6 +78,9 @@ class TestPortableDistribution(unittest.TestCase):
             self.assertFalse(list(out_dir.rglob("*.pyc")))
             self.assertIsNotNone(res["zip_path"])
             self.assertTrue(Path(res["zip_path"]).is_file())
+            with zipfile.ZipFile(res["zip_path"]) as archive:
+                for rel in dist_mod.RUNTIME_NOTICE_SHA256:
+                    self.assertEqual(archive.read(f"{out_dir.name}/{rel}"), (ROOT / rel).read_bytes())
             for rel in (
                 "HexEn.cmd",
                 "HexEn.ps1",
@@ -98,6 +102,26 @@ class TestPortableDistribution(unittest.TestCase):
                 "native/correction_cadence.hpp",
             ):
                 self.assertTrue((out_dir / rel).is_file(), f"Missing staged file: {rel}")
+
+    def test_incomplete_runtime_notices_block_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "release"
+            dist_mod.stage_portable_dist(folder, include_native_binaries=False, run_smoke_test=False)
+            archive = Path(tmp) / "release.zip"
+            for rel in ("licenses/COPYING.MinGW-w64-runtime.txt", "licenses/COPYING.winpthreads.txt",
+                        "licenses/LLVM-LICENSE.txt", "NOTICE"):
+                with self.subTest(rel=rel):
+                    path = folder / rel
+                    original = path.read_bytes()
+                    path.unlink()
+                    with self.assertRaisesRegex(RuntimeError, "NOTICE|runtime notice"):
+                        dist_mod.audit_staged_package(folder, expect_prebuilt_exes=False)
+                    path.write_bytes(original[:32])
+                    with self.assertRaisesRegex(RuntimeError, "NOTICE|runtime notice"):
+                        dist_mod.create_portable_zip(folder, archive)
+                    self.assertFalse(archive.exists())
+                    path.write_bytes(original)
+            dist_mod.verify_runtime_notices(folder)
 
     def test_release_builder_preserves_existing_install_and_archive(self):
         with tempfile.TemporaryDirectory() as tmp:

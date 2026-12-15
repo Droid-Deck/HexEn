@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The portable builder and project health checks now verify the MinGW-w64 runtime, winpthreads and LLVM notices against the toolchain copies. A missing or modified notice blocks packaging.
+
 - Clarified the scope of the MIT license, authorized weight import and local model handling. Corrected the Python and QAIRT setup guidance and distinguished GPU shader use from end-to-end frame time.
 - Added a [security policy](../SECURITY.md), [contributor guide](../CONTRIBUTING.md) and GitHub forms for bugs, performance reports, features and private vulnerability reports. Future portable builds include both guides.
 

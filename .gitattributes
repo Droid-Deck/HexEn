@@ -1,0 +1,4 @@
+# Preserve the exact upstream texts, including MinGW's original whitespace.
+licenses/COPYING.MinGW-w64-runtime.txt text eol=lf whitespace=-blank-at-eol,-space-before-tab
+licenses/COPYING.winpthreads.txt text eol=lf
+licenses/LLVM-LICENSE.txt text eol=lf whitespace=-blank-at-eof

@@ -67,6 +67,14 @@ ALLOWED_EXES: frozenset[str] = frozenset({
     "bin/teacher_v35_unified_bench.exe",
 })
 
+# From llvm-mingw-20261020-ucrt-aarch64. Review against the target runtime
+# and toolchain when changing compiler versions.
+RUNTIME_NOTICE_SHA256 = {
+    "licenses/COPYING.MinGW-w64-runtime.txt": "1db8da07b436c68833c0673ffee3d9fcb2526047f3820b81661865dfedc79a1f",
+    "licenses/COPYING.winpthreads.txt": "63263614cdd29f2f93cba85e992f041b31f9fc7b4033692f31269489a8a1b177",
+    "licenses/LLVM-LICENSE.txt": "8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee",
+}
+
 TEXT_AUDIT_EXTS: frozenset[str] = frozenset({
     ".py", ".cpp", ".hpp", ".h", ".md", ".ps1", ".cmd", ".json", ".txt", ".toml",
     ".html", ".svg", ".glsl", ".wgsl", ".comp", ".yml", ".yaml",
@@ -96,7 +104,7 @@ def check_public_name(rel: str) -> None:
         rel.lower().startswith(("scripts/archive/", "native/archive/", "models/")) and rel != "models/README.md"
     ):
         raise RuntimeError(f"Private file in publication: {rel}")
-    if (rel not in PUBLIC_ART_SHA256 and rel not in {"LICENSE", "NOTICE", ".gitignore"}
+    if (rel not in PUBLIC_ART_SHA256 and rel not in {"LICENSE", "NOTICE", ".gitignore", ".gitattributes"}
             and path.suffix.lower() not in TEXT_AUDIT_EXTS):
         raise RuntimeError(f"Unexpected public file type: {rel}")
 
@@ -134,9 +142,25 @@ def _copy_file(src: Path, dst: Path) -> None:
     shutil.copy2(src, dst)
 
 
+def verify_runtime_notices(folder: Path) -> None:
+    """Require the reviewed license texts and their references in NOTICE."""
+    notice = folder / "NOTICE"
+    if not notice.is_file() or notice.is_symlink():
+        raise RuntimeError("Missing or linked NOTICE")
+    text = notice.read_text(encoding="utf-8")
+    for rel, expected in RUNTIME_NOTICE_SHA256.items():
+        path = folder / rel
+        if not path.is_file() or path.is_symlink() or _sha256_file(path) != expected:
+            raise RuntimeError(f"Missing or altered runtime notice: {rel}")
+        if rel not in text:
+            raise RuntimeError(f"NOTICE must reference {rel}")
+
+
 def audit_staged_package(out_dir: Path, *, expect_prebuilt_exes: bool) -> dict:
     """Audit staged portable directory for zero proprietary assets and zero personal paths."""
+    verify_runtime_notices(out_dir)
     required_files = [
+        "LICENSE",
         "HexEn.cmd",
         "HexEn-Tray.cmd",
         *PUBLIC_ART_SHA256,
@@ -284,6 +308,9 @@ def smoke_test_staged_package(out_dir: Path, *, expect_prebuilt_exes: bool) -> d
 
 def create_portable_zip(out_dir: Path, zip_path: Path) -> Path:
     """Zip staged portable directory with a clean top-level folder prefix."""
+    if zip_path.exists():
+        raise FileExistsError(zip_path)
+    verify_runtime_notices(out_dir)
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     top = out_dir.name
     with zipfile.ZipFile(zip_path, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
@@ -318,6 +345,7 @@ def stage_portable_dist(
         out_dir = Path(tempfile.mkdtemp(prefix="HexEn-Portable-",dir=out_dir.parent))
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    verify_runtime_notices(ROOT)
     # 1. Root launchers, user/agent docs, license & metadata
     for rel in ROOT_FILES:
         src = ROOT / rel

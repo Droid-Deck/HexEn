@@ -42,10 +42,18 @@ earlier WGSL adaptation above remains a distinct, unchanged experiment.
 
 Native OpenCL builds use Khronos OpenCL-Headers, Apache-2.0 licensed; the full
 notice is retained in licenses/OpenCL-Headers-LICENSE.txt and upstream header
-copyright notices remain intact. The local portable LLVM-MinGW toolchain is
-not redistributed; its archive and bundled component licenses remain under
-ignored tooling/. Compiler and header versions are recorded in bin/BUILD_INFO.json
-inside portable builds.
+copyright notices remain intact.
+
+The Windows ARM64 overlay and model compiler are built with LLVM-MinGW.
+The executables statically link MinGW-w64 runtime code, including gdtoa.
+Keep these notices with the binaries when redistributing them:
+
+  licenses/COPYING.MinGW-w64-runtime.txt  MinGW-w64 runtime and component notices
+  licenses/COPYING.winpthreads.txt        MinGW-w64 thread library notices
+  licenses/LLVM-LICENSE.txt               LLVM license and exceptions
+
+HexEn does not distribute the compiler toolchain. See bin/BUILD_INFO.json
+in the portable package for build details.
 
 The contention probe uses the installed rendercanvas 2.7.2 textured cube example,
 BSD-2-Clause licensed. The original license and copyright notice are retained in

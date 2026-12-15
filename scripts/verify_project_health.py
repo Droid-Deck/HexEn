@@ -148,7 +148,8 @@ def check_repo_hygiene() -> None:
     assert not leaks, f"Forbidden binary/weight artifacts found in tracked dirs: {leaks[:10]}"
 
     # Verify zero hardcoded personal user-profile paths in tracked files
-    from scripts.build_portable_dist import PERSONAL_PATH_RE as personal_pat
+    from scripts.build_portable_dist import PERSONAL_PATH_RE as personal_pat, verify_runtime_notices
+    verify_runtime_notices(ROOT)
     personal_hits: list[str] = []
     for p in ROOT.iterdir():
         if p.is_file() and p.suffix.lower() in {".md", ".ps1", ".cmd", ".txt", ".toml"}:
