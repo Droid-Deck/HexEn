@@ -22,11 +22,12 @@ class CorrectionCadenceTests(unittest.TestCase):
                 verify_replay_mode("pair_control" if arm!="pair_control" else "pair_auto",report)
 
     def test_worker_policy(self):
-        if os.name=="nt":
+        # This standalone header probe needs a host compiler. On Windows x64,
+        # prefer MinGW's matched compiler and STL over a separate LLVM/MSVC pair.
+        compiler = shutil.which("g++" if os.name == "nt" else "c++")
+        if not compiler and os.name == "nt":
             from scripts.run_universal_overlay import COMPILER
             compiler = COMPILER if COMPILER.is_file() else None
-        else:
-            compiler = shutil.which("c++")
         if not compiler:
             self.skipTest("C++17 compiler unavailable")
         with tempfile.TemporaryDirectory() as tmp:

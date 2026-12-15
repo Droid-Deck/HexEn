@@ -101,7 +101,8 @@ class TestFFN(unittest.TestCase):
             self.assertEqual(tune.stage_winner(bundle, home, report), "single")
             result = tune.read(home / "unified_manifest.json")
             self.assertEqual(result["presets"], manifest["presets"][:2])
-            self.assertEqual((home / result["graphs"][0]["weights_file"]).resolve(), bundle / "w")
+            # Windows runners may spell the temp directory with its short (8.3) name.
+            self.assertEqual((home / result["graphs"][0]["weights_file"]).resolve(), (bundle / "w").resolve())
             self.assertEqual(tune.read(bundle / "unified_manifest.json"), manifest)
             row["nodes"] += 1
             with self.assertRaises(ValueError):
