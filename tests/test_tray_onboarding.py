@@ -1,10 +1,13 @@
 """Clean installation import, cancellation and local bundle protection."""
+from io import BytesIO
 from pathlib import Path
 import struct
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+
+from PIL import Image
 
 from scripts import onboard_dlss5 as onboard
 from scripts import run_universal_overlay as overlay
@@ -87,6 +90,14 @@ class TrayOnboarding(unittest.TestCase):
             self.assertEqual(w,h)
             self.assertEqual(bits,32)
             self.assertLessEqual(offset+length,len(raw))
-            self.assertTrue(raw[offset:].startswith(b"\x89PNG"))
-            sizes.add(w or 256)
-        self.assertTrue({16,20,24,32,48,256}.issubset(sizes))
+            side = w or 256
+            with Image.open(BytesIO(raw[offset:offset + length])) as frame:
+                self.assertEqual(frame.format, "PNG")
+                self.assertEqual(frame.size, (side, side))
+                alpha = frame.getchannel("A")
+                for x in (0, side - 1):
+                    for y in (0, side - 1):
+                        self.assertEqual(alpha.getpixel((x, y)), 0)
+                self.assertGreater(alpha.getpixel((side // 2, side // 2)), 235)
+            sizes.add(side)
+        self.assertTrue({16, 20, 24, 28, 32, 36, 40, 44, 48, 56, 64, 96, 128, 256}.issubset(sizes))

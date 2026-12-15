@@ -16,7 +16,7 @@
 
 # HexEn · Player 3 has entered the race
 
-**HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X with green rings by the Windows clock. That's your ignition switch.
+**HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
 Flip through the benchmark pages. CPU gets a lap time. GPU gets a lap time. Anybody remember to open the third garage?
 

@@ -46,7 +46,7 @@ After onboarding, add `--bundle-dir models\dlss5_presetb_unified` to either live
 
 ### Step 2 - Import weights from the tray
 
-1. Double-click **HexEn-Tray.cmd**. On first run, choose **Yes** to open the file picker. To come back later, right-click the red crystalline X near the clock and choose **Import weights...**. Check the hidden icons menu if the X isn't visible.
+1. Double-click **HexEn-Tray.cmd**. On first run, choose **Yes** to open the file picker. To come back later, right-click the red X in the hexagonal loupe near the clock and choose **Import weights...**. Check the hidden icons menu if the X isn't visible.
 2. Select your own **nvngx_dlssnr.dll** or a ZIP containing it. The wizard checks which presets are available. When both are offered, press **Enter** for Preset B, choose **2** for A or **3** for both.
 3. Keep the setup console open until compilation finishes. HexEn stages each new preset separately and keeps existing model folders intact. A first-time import starts the tray paused. If you added another model to an already running overlay, exit and reopen the tray to pick it.
 

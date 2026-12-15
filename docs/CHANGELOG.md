@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- File Explorer and the Windows tray now show the red X inside a hexagonal loupe with a transparent background at 14 sizes from 16 to 256 pixels.
 - The portable builder and project health checks now verify the MinGW-w64 runtime, winpthreads and LLVM notices against the toolchain copies. A missing or modified notice blocks packaging.
 
 - Clarified the scope of the MIT license, authorized weight import and local model handling. Corrected the Python and QAIRT setup guidance and distinguished GPU shader use from end-to-end frame time.
