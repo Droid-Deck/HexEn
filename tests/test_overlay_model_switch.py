@@ -90,6 +90,21 @@ class ModelSwitchTests(unittest.TestCase):
                 for key in ("last_relax_rpc_rc", "last_relax_dcvs_rc", "last_restore_rpc_rc", "last_restore_dcvs_rc"):
                     self.assertEqual(power[key], 0, key)
 
+    def test_all_grid_input_codes(self):
+        source = Path(os.environ["HEXEN_TEST_SWITCH_BUNDLE"]).resolve()
+        manifest = json.loads((source/"unified_manifest.json").read_bytes())
+        sdk, _ = resolve_runtime_sdk(bundle_dir=source)
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp)/"lift.json"
+            subprocess.run([overlay.build_overlay(),"--config",source,"--threads","8",
+                            "--verify-energy-candidates","lift_equiv",report],
+                           cwd=overlay.ROOT, env=sdk_htp_environment(sdk), check=True, timeout=90)
+            data = json.loads(report.read_bytes())
+            self.assertEqual(data["frames"],8)
+            self.assertEqual([row["graph"] for row in data["grids"]], [g["name"] for g in manifest["graphs"]])
+            self.assertTrue(all(row["codes"]>0 and not row["different"] for row in data["grids"]))
+            self.assertTrue(data["all_checks_passed"])
+
     def test_exact_partial_reuse(self):
         source = Path(os.environ["HEXEN_TEST_SWITCH_BUNDLE"]).resolve()
         manifest = json.loads((source / "unified_manifest.json").read_bytes())

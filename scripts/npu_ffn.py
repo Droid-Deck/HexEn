@@ -29,7 +29,7 @@ def shorten_skips(nodes, tensors):
         nodes.insert(last_use + 1, convert)
 
 
-def region(nodes, tensors, block, merge, project=False):
+def region(nodes, tensors, block, merge, project=False, *, interior=False):
     """Accept only pointwise operations and exact 2x nearest-neighbor expansion."""
     prefix = "m" + block[1:]
     first = next(i for i, n in enumerate(nodes) if n["name"] == block + "_fskip")
@@ -53,8 +53,13 @@ def region(nodes, tensors, block, merge, project=False):
         end += len(tail)
         ops = nodes[first:end]
         results = [tail[i]["outputs"][0] for i in (-6, -3, -2, -1)]
-    check(batch == 1 and c == 32 and height > 0 and width > 0 and height % 8 == width % 8 == 0,
-          "Expected an 8-aligned C32 NHWC field")
+    if interior:
+        check(not merge and not project and batch == 1 and c in (32, 64, 128)
+              and height > 0 and width > 0 and tensors[result][2] == "16",
+              "Expected a pointwise U16 interior FFN")
+    else:
+        check(batch == 1 and c == 32 and height > 0 and width > 0 and height % 8 == width % 8 == 0,
+              "Expected an 8-aligned C32 NHWC field")
     defined, external = set(), {}
     for n in ops:
         out, = n["outputs"]
@@ -85,11 +90,11 @@ def region(nodes, tensors, block, merge, project=False):
             if tid in defined:
                 continue
             if tensors[tid][1] == "3":
-                check(kind == "Conv2d" or shape(tensors[tid]) == (1, 1, 1, 32),
+                check(kind == "Conv2d" or shape(tensors[tid]) == (1, 1, 1, c),
                       "Non-broadcast static tensor")
                 continue
             factor = 2 if kind == "ResizeNearestNeighbor" else 1
-            check(shape(tensors[tid]) == (1, height//factor, width//factor, 32),
+            check(shape(tensors[tid]) == (1, height//factor, width//factor, c),
                   "Unexpected FFN input geometry")
             external[tid] = factor
         defined.add(out)
@@ -98,8 +103,8 @@ def region(nodes, tensors, block, merge, project=False):
     return first, end, external, height, width, results
 
 
-def tile(nodes, tensors, block, rows, merge=False, project=False):
-    first, end, external, h, w, results = region(nodes, tensors, block, merge, project)
+def tile(nodes, tensors, block, rows, merge=False, project=False, *, interior=False):
+    first, end, external, h, w, results = region(nodes, tensors, block, merge, project, interior=interior)
     check(0 < rows < h and rows % 8 == 0, "Band must be a positive multiple of eight below field height")
     body = nodes[first:end]
     pieces, outputs = [], {i: [] for i in results}
@@ -117,7 +122,7 @@ def tile(nodes, tensors, block, rows, merge=False, project=False):
             pieces.append(node)
 
         for tid, factor in external.items():
-            bounds = [0, 1, 1, start//factor, stop//factor, 1, 0, w//factor, 1, 0, 32, 1]
+            bounds = [0, 1, 1, start//factor, stop//factor, 1, 0, w//factor, 1, 0, shape(tensors[tid])[-1], 1]
             emit(tid, dict(name=prefix + f"slice{tid}", type="StridedSlice", inputs=[tid],
                            params=[dict(name="ranges", shape=[4, 3], values=bounds, kind="tensor_i32")]), factor)
         for base in body:
@@ -174,6 +179,14 @@ def decoder_band_schedules():
 
 
 def schedules(target):
+    if target in ("a384", "b640"):
+        # Keep the installed attention schedule. Vary only the merged
+        # decoder's pointwise working set, preserving all activation types.
+        block = "b70" if target == "a384" else "b30"
+        return {"stock": {}, **{
+            f"merge{rows}": {"ffn": {"tiles": {block: rows}, "merge": True}}
+            for rows in (16, 32)
+        }}
     check(target in ("a512", "b384"), "Unsupported FFN target")
     if target == "a512":
         decoder = {"tiles": {"b70": 16}}

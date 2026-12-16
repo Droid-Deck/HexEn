@@ -1,0 +1,687 @@
+// Render the real panel into a memory bitmap using synthetic telemetry.
+// No screen capture, application settings, models or graphics driver required.
+#define HEXEN_PANEL_TESTS
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <cassert>
+#include <chrono>
+#include "overlay_extras.hpp"
+
+namespace unified_panel {
+struct PanelProbe {
+    static constexpr int base_w=666,base_h=338;
+    static void geometry() {
+        LensFeed gate;
+        int rescans=0;
+        gate.changed=[&]{++rescans;};
+        gate.request({0,0,base_w,base_h});
+        assert(gate.overlaps(0,0,2880,1800));
+        for(int x=1;x<=100;++x) gate.request({x,0,x+base_w,base_h});
+        assert(rescans==1);
+        gate.request({2879,0,2879+base_w,base_h});
+        assert(rescans==2);
+        gate.request({0,0,base_w,base_h});
+        assert(rescans==3);
+        gate.clear();
+        assert(rescans==4);
+        for(int panel:{284,396}) for(int scale:{1,3}) {
+            const auto size=LensShape::fit(panel,scale,2880,1158);
+            const int r=LensShape::radiusFor(size.cx);
+            const auto base=LensShape::face(size.cx/2,LensShape::Hex::height(r),r);
+            assert(base.right-base.left+1==panel*scale);
+            assert(LensShape::anchor(size.cx)==size.cx/2);
+            LensArt art;
+            std::vector<uint32_t> pane(size.cx*size.cy);
+            art.draw(pane.data(),size.cx,size.cy,nullptr);
+            assert(!art.bands.empty());
+            // Changes elsewhere on the desktop must not dirty the glass.
+            LensFeed::Sample original,changed;
+            original.pitch=size.cx;
+            original.area={0,0,size.cx,size.cy};
+            auto pixels=std::make_shared<std::vector<uint8_t>>(size.cx*size.cy*4,90);
+            original.pixels=pixels;
+            changed=original;
+            auto edited=std::make_shared<std::vector<uint8_t>>(*pixels);
+            changed.pixels=edited;
+            edited->front()=123;
+            assert(art.unchanged(original,changed));
+            (*edited)[(size.cy/2*size.cx+size.cx/2)*4+2]^=1;
+            assert(!art.unchanged(original,changed));
+            changed.area.left=1;
+            assert(!art.unchanged(original,changed));
+            int cool=0,warm=0,partial=0;
+            for(auto band:art.bands) {
+                const auto inside=LensShape::face(size.cx/2,band.y-size.cy/2,r);
+                assert(inside.contains(band.begin) && inside.contains(band.end-1));
+                for(int x=band.begin;x<band.end;++x) {
+                    const auto color=pane[band.y*size.cx+x];
+                    const unsigned alpha=color>>24;
+                    assert(alpha>0);
+                    for(int shift:{0,8,16}) assert(((color>>shift)&255)<=alpha);
+                    if(alpha<255) {
+                        ++partial;
+                        if((color&255)>((color>>16)&255)) ++cool;
+                        if((color&255)<((color>>16)&255)) ++warm;
+                        assert(LensArt::over(color,0xffffffff)!=LensArt::over(color,0xff000000));
+                    }
+                    assert((LensArt::over(color,0xff373737)>>24)==255);
+                    assert(LensArt::over(color,0)==color);
+                }
+            }
+            assert(warm>panel*scale && cool>panel*scale && partial>panel*scale*8);
+            // Compare every tinted span and scalar tail, including a clip
+            // through the glass, to independent per-pixel composition.
+            std::vector<uint32_t> active=pane;
+            for(size_t i=0;i<pixels->size();++i) (*pixels)[i]=uint8_t(i*17+(i>>8));
+            for(int cut:{0,17,int(size.cx/3)}) {
+                original.area={cut,cut/3,size.cx-cut,size.cy-cut/3};
+                original.origin=size_t(original.area.top)*size.cx+cut;
+                art.draw(active.data(),size.cx,size.cy,&original,false);
+                for(int y=0;y<size.cy;++y) {
+                    const auto row=LensShape::face(size.cx/2,y-size.cy/2,r);
+                    for(int x=0;x<size.cx;++x) {
+                        const int at=y*size.cx+x;
+                        const uint32_t src=row.contains(x)?original.at(x,y):0;
+                        assert(active[at]==LensArt::over(pane[at],src));
+                    }
+                }
+            }
+            assert(pane[(size.cy/2)*size.cx+size.cx/2]==0);
+            assert(size.cy<=1158 && size.cx<=2880);
+            auto limited=LensShape::fit(panel,scale,1280,390);
+            assert(limited.cx<=1280 && limited.cy<=390);
+            assert(!LensShape::fit(panel,scale,500,40).cy);
+        }
+    }
+    static int folds(const OverlayControlPanel& p) { return p.folded_; }
+    static bool position_matches(OverlayControlPanel& p,PanelStrip& l) {
+        RECT owner{},glass{};
+        GetWindowRect(p.hwnd(),&owner);
+        GetWindowRect(l.window,&glass);
+        const int width=glass.right-glass.left;
+        return glass.bottom==owner.top &&
+               glass.left+width/2==owner.left+p.panel_width()/2;
+    }
+    // Time host-side drag rasterization independently of model and DWM time.
+    // Baseline materializes each viewport and repaints the complete backing.
+    static void benchmark() {
+        using Clock=std::chrono::steady_clock;
+        constexpr int w=2880,h=1800;
+        std::vector<uint8_t> pixels(size_t(w)*h*4);
+        for(size_t i=0;i<pixels.size();++i) pixels[i]=uint8_t(i*17+(i>>13));
+        for(int scale:{1,3}) {
+            auto size=LensShape::fit(396,scale,w,1142);
+            const int sw=size.cx,sh=size.cy;
+            LensFeed feed;
+            LensFeed::Sample sample;
+            feed.request({0,0,sw,sh});
+            auto input=pixels;
+            feed.publish(input,w,h,0,0,2,1.75f);
+            auto copy=std::make_shared<std::vector<uint8_t>>(size_t(sw)*sh*4);
+            LensArt art;
+            const auto cold=Clock::now();
+            art.prepare(sw,sh);
+            const auto build=std::chrono::duration<double,std::milli>(Clock::now()-cold).count();
+            std::printf("%dx prepare %.4f ms\n",scale,build);
+            std::vector<uint32_t> output(sw*sh),reference(sw*sh);
+            art.draw(output.data(),sw,sh,nullptr);
+            std::array<std::vector<double>,2> times;
+            for(int i=0;i<68;++i) {
+                for(int j=0;j<2;++j) {
+                    const bool reuse=(i+j)%2;
+                    const int x=(i*37)%(w-sw),y=(i*29)%(h-sh);
+                    const auto start=Clock::now();
+                    feed.request({x,y,x+sw,y+sh});
+                    assert(feed.read(sample));
+                    if(reuse) art.draw(output.data(),sw,sh,&sample,false);
+                    else {
+                        auto crop=sample;
+                        for(int row=0;row<sh;++row)
+                            std::memcpy(copy->data()+size_t(row)*sw*4,sample.row(0,row),sw*4);
+                        crop.origin=0; crop.pitch=sw; crop.pixels=copy;
+                        art.draw(reference.data(),sw,sh,&crop);
+                    }
+                    const double ms=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+                    if(i>=4) times[reuse].push_back(ms);
+                }
+                assert(output==reference);
+            }
+            for(int mode=0;mode<2;++mode) {
+                auto& rows=times[mode];
+                std::sort(rows.begin(),rows.end());
+                std::printf("%dx %s n=%zu median %.4f ms p95 %.4f ms\n",scale,
+                            mode?"shared":"copy",rows.size(),(rows[31]+rows[32])/2,rows[60]);
+            }
+            auto peer=sample;
+            auto duplicate=std::make_shared<std::vector<uint8_t>>(*sample.pixels);
+            peer.pixels=duplicate;
+            const auto start=Clock::now();
+            int skipped=0;
+            for(int i=0;i<64;++i) {
+                (*duplicate)[i]^=1;
+                skipped+=art.unchanged(sample,peer);
+            }
+            const auto total=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+            assert(skipped==64);
+            std::printf("%dx unchanged checks %d/64 mean %.4f ms\n",scale,skipped,total/64);
+            art.draw(output.data(),sw,sh,nullptr,false);
+            art.draw(reference.data(),sw,sh,nullptr);
+            assert(output==reference);
+        }
+    }
+    static void visible_strips(OverlayControlPanel& p,LensFeed& feed) {
+        auto& l=p.lens_;
+        auto& m=p.marquee_;
+        auto check=[&](bool visible) {
+            assert(feed.wanted==visible);
+            for(auto surface:{p.hwnd(),m.window}) {
+                BYTE opacity=0;
+                DWORD flags=0;
+                assert(GetLayeredWindowAttributes(surface,nullptr,&opacity,&flags));
+                assert(flags==LWA_ALPHA && opacity==255);
+            }
+            for(auto* part:{&l,&m}) {
+                assert(part->shown()==visible);
+                assert(bool(IsWindowVisible(part->window))==visible);
+                DWORD mode=0;
+                assert(GetWindowDisplayAffinity(part->window,&mode) && mode==WDA_EXCLUDEFROMCAPTURE);
+            }
+        };
+        p.show(true);
+        check(true);
+        std::vector<uint8_t> sample(20*20*4,130);
+        const auto t=GetTickCount64();
+        RECT glass{};
+        GetWindowRect(l.window,&glass);
+        feed.publish(sample,20,20,glass.left+18,glass.top+10,2,1.75f);
+        l.update(p.hooks_.get_telemetry(),false);
+        l.tick(t);
+        assert(l.has_frame && l.frame.at(18,10)==0xff828282 && l.frame.at(17,10)==0);
+        assert(!l.frame.at(38,10));
+        assert(!feed.overlaps(glass.left-1,glass.top,2,1));
+        assert(feed.overlaps(glass.left+base_w/2,glass.top+base_h/2,1,1));
+        assert(!feed.overlaps(glass.right,glass.top,20,20));
+        RECT owner{};
+        GetWindowRect(p.hwnd(),&owner);
+        SetWindowPos(p.hwnd(),nullptr,owner.left+8,owner.top+4,0,0,SWP_NOACTIVATE|SWP_NOSIZE|SWP_NOZORDER);
+        assert(l.has_frame && l.frame.at(10,6)==0xff828282 && !l.frame.at(30,6));
+        RECT shifted{};
+        GetWindowRect(l.window,&shifted);
+        assert(shifted.left==glass.left+8 && shifted.top==glass.top+4);
+        // One frame, multiple real WM_MOVE events. Verify the exact new
+        // center immediately, with no timer or worker frame in between.
+        constexpr int stride=1024;
+        std::vector<uint8_t> ramp(stride*256*4);
+        for(int i=0;i<stride*256;++i) {
+            ramp[4*i]=uint8_t(i);
+            ramp[4*i+1]=uint8_t(i>>8);
+            ramp[4*i+2]=uint8_t(i>>16);
+        }
+        feed.publish(ramp,stride,256,glass.left,glass.top,2,1.75f);
+        for(int dx:{132,591,12,0}) {
+            SetWindowPos(p.hwnd(),nullptr,owner.left+dx,owner.top,0,0,SWP_NOACTIVATE|SWP_NOSIZE|SWP_NOZORDER);
+            RECT moved{};
+            GetWindowRect(l.window,&moved);
+            assert(moved.left==glass.left+dx && moved.top==glass.top);
+            constexpr int x=base_w/2,y=base_h/2;
+            assert(l.has_frame && l.frame.at(x,y)==(0xff000000u|unsigned(y*stride+x+dx)));
+        }
+        UpdateWindow(l.window);
+        assert(position_matches(p,l));
+        const auto surface=l.bitmap;
+        // Drag the lens out of its dock, then move the panel independently.
+        auto drag=[&](int dx,int dy) {
+            SendMessageW(l.window,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(280,135));
+            SendMessageW(l.window,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(280+dx,135+dy));
+            SendMessageW(l.window,WM_LBUTTONUP,0,MAKELPARAM(280,135));
+        };
+        drag(140,80);
+        RECT detached{},fixed{};
+        GetWindowRect(l.window,&detached);
+        assert(!l.docked && detached.left==glass.left+140 && detached.top==glass.top+80);
+        SetWindowPos(p.hwnd(),nullptr,owner.left+60,owner.top,0,0,SWP_NOACTIVATE|SWP_NOSIZE|SWP_NOZORDER);
+        GetWindowRect(l.window,&fixed);
+        assert(EqualRect(&detached,&fixed));
+        drag(-80,-80);
+        assert(l.docked && position_matches(p,l) && l.bitmap==surface);
+        SendMessageW(l.window,WM_LBUTTONDBLCLK,MK_LBUTTON,MAKELPARAM(280,135));
+        assert(!l.docked);
+        SendMessageW(l.window,WM_LBUTTONDBLCLK,MK_LBUTTON,MAKELPARAM(280,135));
+        assert(l.docked);
+        assert(l.art.artwork && l.art.width==base_w);
+        UpdateWindow(m.window);
+        for(int layout=0;layout<2;++layout) {
+            auto cycle=[&]{p.toggle_strip(1,true);};
+            cycle();
+            assert(l.scale==3 && l.shown() && feed.wanted && position_matches(p,l));
+            auto sized=LensShape::fit(p.panel_width(),3,2880,l.headroom);
+            assert(sized.cx==l.art.width && sized.cy==l.art.height);
+            const int r=LensShape::radiusFor(sized.cx);
+            const auto base=LensShape::face(sized.cx/2,LensShape::Hex::height(r),r);
+            std::printf("Dock %d px, 3x edge %d px, surface %ld x %ld\n",p.panel_width(),
+                        base.right-base.left+1,sized.cx,sized.cy);
+            cycle();
+            assert(!l.shown() && !feed.wanted && !l.bitmap && m.shown());
+            cycle();
+            assert(l.shown() && l.scale==1 && feed.wanted && position_matches(p,l));
+            p.toggle_compact();
+        }
+        p.toggle_strip(1);
+        assert(!l.shown() && !feed.wanted && m.shown());
+        p.toggle_strip(2);
+        check(false);
+        p.toggle_strip(1);
+        assert(l.shown() && feed.wanted && !m.shown());
+        p.toggle_strip(2);
+        check(true);
+        p.set_mini_mode(true);
+        check(false);
+        p.set_mini_mode(false);
+        check(true);
+        assert(!l.has_frame);
+        p.toggle_strip(1);
+        p.show(false);
+        check(false);
+        p.show(true);
+        check(true);
+        p.fold_for_effect();
+        assert(!l.shown() && !feed.wanted && m.shown());
+        p.show(false);
+        check(false);
+        auto original=p.hooks_.get_enabled;
+        auto set=p.hooks_.set_enabled;
+        bool full=true;
+        p.hooks_.get_enabled=[&]{return full;};
+        p.hooks_.set_enabled=[&](bool v){full=v;};
+        p.show(true);
+        assert(!l.shown() && !feed.wanted && m.shown());
+        p.toggle_strip(1);
+        check(true);
+        assert(!full);
+        p.show(false);
+        p.hooks_.get_enabled=original;
+        p.hooks_.set_enabled=set;
+    }
+    static void strips(OverlayControlPanel& p,LensFeed& feed,const std::filesystem::path& root) {
+        auto& l=p.lens_;
+        auto& m=p.marquee_;
+        assert(l.window && m.window && p.folded_==0);
+        auto position=[](HWND win) { RECT r{}; GetWindowRect(win,&r); return r; };
+        l.place(); m.place();
+        auto body=position(p.hwnd());
+        geometry();
+        for(int x:{12,160,280}) {
+            LPARAM xy=MAKELPARAM(body.left+x,body.top+45);
+            assert(SendMessageW(p.hwnd(),WM_NCHITTEST,0,xy)==HTCAPTION);
+        }
+        for(HWND win:{l.window,m.window}) {
+            assert(GetWindowLongPtrW(win,GWL_EXSTYLE)&WS_EX_NOACTIVATE);
+            assert(SendMessageW(win,WM_MOUSEACTIVATE,0,0)==MA_NOACTIVATE);
+        }
+        // The test stays off screen. Paint both owned windows to one synthetic DIB.
+        auto render=[&](const char* file) {
+            if(root.empty()) return;
+            const auto size=LensShape::fit(p.panel_width(),l.scale,2880,1142);
+            int w=size.cx,glass_h=size.cy,h=p.panel_height()+glass_h+PanelStrip::tape_h;
+            HDC dc=CreateCompatibleDC(nullptr);
+            BITMAPINFO bi{};
+            bi.bmiHeader={sizeof(BITMAPINFOHEADER),w,-h,1,32,BI_RGB};
+            void* pixels=nullptr;
+            auto bmp=CreateDIBSection(dc,&bi,DIB_RGB_COLORS,&pixels,nullptr,0);
+            assert(bmp && pixels);
+            auto prev=SelectObject(dc,bmp);
+            std::fill_n(static_cast<uint32_t*>(pixels),w*h,0x121b2a);
+            const int inset=LensShape::anchor(w)-p.panel_width()/2;
+            auto* pix=static_cast<uint32_t*>(pixels);
+            l.art.draw(pix,w,glass_h,l.has_frame?&l.frame:nullptr);
+            assert(l.art.artwork);
+            for(int i=0;i<w*glass_h;++i) {
+                unsigned inv=255-(pix[i]>>24);
+                pix[i]+=((18*inv/255)<<16)|((27*inv/255)<<8)|(42*inv/255);
+            }
+            SetViewportOrgEx(dc,inset,glass_h,nullptr);
+            p.paint(dc);
+            SetViewportOrgEx(dc,inset,glass_h+p.panel_height(),nullptr);
+            m.paint(dc,p.panel_width(),PanelStrip::tape_h);
+            GdiFlush();
+            for(int i=0;i<w*h;++i) pix[i]|=0xff000000;
+            assert(overlay_extras::write_bgra_png_wic(root/file,static_cast<uint8_t*>(pixels),w,h,w*4));
+            SelectObject(dc,prev);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+        };
+        auto t=p.hooks_.get_telemetry();
+        l.update(t,true);
+        m.update(t,true);
+        render("Logo.png");
+        feed.request({-310,40,-310+base_w,40+base_h});
+        auto landscape=[](int i,int j) {
+            // Synthetic landscape in display coordinates.
+            const int x=(i-50)/6+42, y=(j-20)/6+21;
+            const uint32_t sky[]={0x191b4c,0x37346d,0x644082,0xad4c80,0xee706e,0xff9958,0xffc066};
+            uint32_t c=sky[std::clamp((y-32)/3,0,6)];
+            if((x*43+y*29)%89==0 && y<40) c=0xffe1cb;
+            const int sun=(x-110)*(x-110)+(y-45)*(y-45);
+            if(sun<43 && (y<46 || y%2)) c=0xfff6ae;
+            const int ridge=38+std::min(std::abs(84-x),4+std::abs(70-x))*2/3;
+            if(y>=ridge) c=y<ridge+2?0xffbea1:0x633363;
+            if(y>49+int(4*std::sin(x*.17))) c=0x361e53;
+            if(y>=54) c=std::abs(x-110)<(x+y*13)%8?0xff9b67:((x/5+y*13)%3?0x273362:0x50538a);
+            for(int pine:{78,81,90,122,126}) {
+                int dy=y-42-pine%9;
+                if(dy>=0 && dy<16 && std::abs(x-pine)<=dy/4+(dy%4)/2) c=0x101832;
+            }
+            return c;
+        };
+        std::vector<uint32_t> rgb(768*384);
+        for(int j=0;j<384;++j) for(int i=0;i<768;++i) rgb[j*768+i]=landscape(i,j);
+        std::vector<uint8_t> bgra(rgb.size()*4);
+        std::memcpy(bgra.data(),rgb.data(),bgra.size());
+        feed.publish(bgra,768,384,-360,20,2,1.75f);
+        l.tick(1000);
+        const int center_x=base_w/2,center_y=base_h/2;
+        const int center=(center_y+20)*768+center_x+50;
+        assert(l.has_frame && l.frame.at(center_x,center_y)==(0xff000000|rgb[center]));
+        render("Live.png");
+        const auto enabled=p.hooks_.get_enabled;
+        p.hooks_.get_enabled=[] { return false; };
+        l.visible=true;
+        p.update_strips();
+        m.select_message();
+        assert(m.message.find("Lens only")!=std::string::npos);
+        render("LensOnly.png");
+        if(!root.empty()) {
+            const auto saved=l.frame;
+            l.scale=3;
+            const auto size=LensShape::fit(p.panel_width(),l.scale,2880,1142);
+            auto large=std::make_shared<std::vector<uint8_t>>(size_t(size.cx)*size.cy*4);
+            for(int y=0;y<size.cy;++y) for(int x=0;x<size.cx;++x) {
+                const auto color=landscape(x-size.cx/2+center_x+50,y-size.cy/2+center_y+20);
+                std::memcpy(large->data()+4*(y*size.cx+x),&color,4);
+            }
+            l.frame.pixels=large;
+            l.frame.area={0,0,size.cx,size.cy};
+            l.frame.pitch=size.cx;
+            l.frame.origin=0;
+            assert(l.frame.at(size.cx/2,size.cy/2)==saved.at(center_x,center_y));
+            render("LensOnly3x.png");
+            l.frame=saved;
+            l.scale=1;
+        }
+        l.visible=false;
+        p.hooks_.get_enabled=enabled;
+        m.update(t,true);
+        m.advance();
+        assert(m.slot==1);
+        m.length=320;
+        m.elapsed=2000;
+        m.hovering=true;
+        m.tick(2010);
+        assert(m.scroll==0);
+        m.hovering=false;
+        m.tick(2050);
+        assert(m.scroll>0);
+        m.scroll=0;
+        render("Lens.png");
+        for(int pw:{284,396}) {
+            const auto size=LensShape::fit(pw,1,2880,1200);
+            int sw=size.cx,sh=size.cy;
+            std::vector<uint32_t> buf(sw*sh+2,0x7ab00a);
+            l.art.draw(buf.data()+1,sw,sh,&l.frame);
+            const int cx=sw/2,cy=sh/2,row_center=cy*sw+cx;
+            std::vector<uint32_t> reused(sw*sh);
+            l.art.draw(reused.data(),sw,sh,nullptr);
+            l.art.draw(reused.data(),sw,sh,&l.frame,false);
+            assert(std::equal(reused.begin(),reused.end(),buf.begin()+1));
+            std::vector<uint32_t> reflective(sw*sh);
+            l.art.draw(reflective.data(),sw,sh,nullptr);
+            l.art.draw(reused.data(),sw,sh,nullptr,false);
+            assert(reused==reflective);
+            assert(reflective[row_center]==0 && !l.art.bands.empty());
+            int glints=0;
+            for(auto px:reflective) if((px&0xffffff)==0xffffff) ++glints;
+            assert(glints>=2);
+            assert(buf.front()==0x7ab00a && buf.back()==0x7ab00a);
+            // Only the aperture may change when a live frame arrives.
+            for(int y=0;y<sh;++y) {
+                auto aperture=LensArt::face(cx,y-cy,LensArt::radiusFor(sw));
+                for(int x=0;x<sw;++x)
+                    if(!aperture.contains(x)) assert(buf[1+y*sw+x]==reflective[y*sw+x]);
+                    else assert(buf[1+y*sw+x]==LensArt::over(reflective[y*sw+x],l.frame.at(x,y)));
+            }
+            for(int x=cx-40;x<=cx+40;x++)
+                assert(buf[1+cy*sw+x]==(0xff000000|rgb[(cy+20)*768+x+50]));
+            assert(buf[1+cy*sw+cx+80]!=0);
+        }
+        l.tick(3000);
+        assert(l.has_frame); // static capture has no time-based expiry
+        auto prior=l.frame.sequence;
+        l.tick(3010);
+        assert(l.frame.sequence==prior);
+        feed.request({-302,40,-302+base_w,40+base_h});
+        l.tick(3020);
+        assert(l.frame.at(center_x,center_y)==(0xff000000|rgb[center+8]));
+        // Newly exposed pixels, including a jump with no overlap, are ready
+        // without another frame. Out-of-capture pixels remain transparent.
+        assert(l.frame.at(665,center_y)==(0xff000000|rgb[(center_y+20)*768+723]));
+        feed.request({-360,20,-260,120});
+        l.tick(3030);
+        feed.request({40,126,140,226});
+        l.tick(3040);
+        assert(l.frame.at(0,0)==(0xff000000|rgb[106*768+400]));
+        feed.request({-400,20,-300,120});
+        l.tick(3050);
+        assert(!l.frame.at(39,0) && l.frame.at(40,0)==(0xff000000|rgb[0]));
+        feed.publish(bgra,768,384,-360,20,2,1.75f);
+        l.tick(3055);
+        assert(l.frame.at(40,0)==0xff000000);
+        feed.invalidate();
+        l.tick(3060);
+        assert(!l.has_frame);
+        SendMessageW(m.window,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(20,12));
+        SendMessageW(m.window,WM_LBUTTONUP,0,MAKELPARAM(20,12));
+        assert(m.slot==2);
+        for(auto* part:{&l,&m}) {
+            auto win=part->window;
+            SendMessageW(win,WM_RBUTTONDOWN,0,0);
+            assert(p.folded_==(part==&l?1:2));
+            p.toggle_strip(p.folded_);
+        }
+        feed.clear();
+        LensFeed::Sample sample;
+        assert(!feed.read(sample));
+    }
+
+    static void check(OverlayControlPanel& p,const std::filesystem::path& file) {
+        assert(p.shows_power()==(p.mini_mode_ || p.marquee_.shown() || (!p.compact_ && p.page_==OverlayControlPanel::BtnKind::Tools)));
+        for(size_t i=0;i<p.buttons_.size();++i) {
+            auto r=p.buttons_[i].rc;
+            assert(r.left>=0 && r.top>=0 && r.right>r.left && r.bottom>r.top);
+            assert(r.right<=p.panel_width() && r.bottom<=p.panel_height());
+            for(size_t j=0;j<i;++j) {
+                RECT overlap;
+                if(IntersectRect(&overlap,&r,&p.buttons_[j].rc))
+                    std::fprintf(stderr,"Overlap %s/%s at %ld,%ld\n",p.buttons_[i].text.c_str(),p.buttons_[j].text.c_str(),overlap.left,overlap.top);
+                assert(!IntersectRect(&overlap,&r,&p.buttons_[j].rc));
+            }
+        }
+        const int w=p.panel_width(), h=p.panel_height();
+        HDC dc=CreateCompatibleDC(nullptr);
+        BITMAPINFO info{};
+        info.bmiHeader={sizeof(BITMAPINFOHEADER),w,-h,1,32,BI_RGB};
+        void* pixels=nullptr;
+        HBITMAP bmp=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&pixels,nullptr,0);
+        assert(bmp && pixels);
+        auto previous=SelectObject(dc,bmp);
+        p.paint(dc);
+        GdiFlush();
+        if(!file.empty()) assert(overlay_extras::write_bgra_png_wic(file,
+            static_cast<const uint8_t*>(pixels),w,h,w*4));
+        SelectObject(dc,previous);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+    }
+};
+}
+
+int wmain(int argc,wchar_t** argv) {
+    using namespace unified_panel;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+    if(argc==2 && std::wstring(argv[1])==L"--bench") {
+        PanelProbe::benchmark();
+        CoUninitialize();
+        return 0;
+    }
+    OverlayControlPanel p;
+    LensFeed feed;
+    PanelHooks hooks;
+    assert(hooks.folded_strips==0);
+    for(int saved=0;saved<4;++saved) {
+        assert(startup_folds(saved)==(saved&2));
+        assert(startup_folds(saved,true)==(saved|1));
+    }
+    hooks.lens_feed=&feed;
+    int folds=0;
+    hooks.save_folds=[&](int mask){folds=mask;};
+    PanelTelemetry t;
+    t.fresh_hz=53; t.suppressed_pct=0.8; t.fps=117; t.npu_ms=16.7; t.total_ms=7.1; t.npu_hz=52; t.active_tops=37.5;
+    t.sustained_tops=31.5; t.npu_watts=4.3; t.soc_watts=38.7; t.ac=1; t.battery=80;
+    t.width=2880; t.height=1800; t.zero_copy_ion=true;
+    t.capture_status="Window WGC - live"; t.capture_detail="Window WGC   frame 3 ms   present 5 ms   1 ms min";
+    t.capture_target="Display 1"; t.current_app_exe="Example.exe";
+    t.foveated_preset=9; t.pair_grids="384>512"; t.pair_center="448";
+    hooks.get_telemetry=[&]{return t;};
+    hooks.get_local_motion=[] {return true;}; hooks.set_local_motion=[](bool){};
+    hooks.get_deadline=[] {return 0;}; hooks.set_deadline=[](int){};
+    hooks.get_enabled=[] {return false;}; hooks.get_native=[] {return true;};
+    hooks.get_strength=[] {return 80;}; hooks.get_boost=[] {return 1.35f;};
+    bool single=false;
+    hooks.get_sync=[&] {return single;};
+    hooks.get_family=[&] {return single ? 1 : 0;};
+    hooks.get_preset=[&] {return single ? 3 : 9;};
+    foveated::Settings focus{true};
+    focus.pair=foveated::Pair::Balanced;
+    hooks.get_foveation=[&] {return focus;};
+    hooks.set_foveation=[&](auto s) {focus=s;};
+    auto saved=overlay_extras::foveation_json(focus);
+    for (const auto* value:{"step","invalid"}) {
+        saved["single"]=value;
+        assert(overlay_extras::read_foveation({{"foveation",saved}}).single==foveated::Single::Step);
+    }
+    saved.erase("single");
+    assert(overlay_extras::read_foveation({{"foveation",saved}})==focus);
+    std::vector<LadderPreset> presets;
+    for (auto [a,b]:std::vector<std::pair<int,int>>{{320,0},{384,0},{448,0},{512,0},{640,0},
+            {320,320},{320,384},{384,384},{384,512},{512,512},{384,640},{512,640}}) {
+        auto index=[](int w){return w==640?4:(w-320)/64;};
+        LadderPreset item;
+        item.is_2x=b!=0; item.pass1_idx=index(a); item.pass2_idx=b?index(b):-1;
+        item.grid={a,a==320?192:a==384?224:a==448?256:a==512?288:360};
+        item.res_label=std::to_string(item.grid.w)+"x"+std::to_string(item.grid.h);
+        item.label=item.short_label=(b?"2x ":"1x ")+std::to_string(a)+(b && a!=b?">"+std::to_string(b):"");
+        presets.push_back(item);
+    }
+    const int preview[]={5,7,7,9,10,5,6,7,8,9,10,11};
+    for(int i=0;i<int(presets.size());++i) assert(lens_preset(presets,i)==preview[i]);
+    p.create(GetModuleHandleW(nullptr),presets,{{"b","Preset B"},{"a","Preset A"},
+           {"b4k","Preset B 4K"},{"a4k","Preset A 4K"}},std::move(hooks),false);
+    assert(p.hwnd());
+    if(argc==3 && std::wstring(argv[2])==L"--live") PanelProbe::visible_strips(p,feed);
+    auto click=[&](const char* name) {
+        RECT r{};
+        assert(p.find_button(name,r));
+        auto pt=MAKELPARAM((r.left+r.right)/2,(r.top+r.bottom)/2);
+        SendMessageW(p.hwnd(),WM_LBUTTONDOWN,MK_LBUTTON,pt);
+        SendMessageW(p.hwnd(),WM_LBUTTONUP,0,pt);
+    };
+    auto render=[&](std::string name) {
+        std::filesystem::path file;
+        if(argc==2) file=std::filesystem::path(argv[1])/(name+".png");
+        PanelProbe::check(p,file);
+    };
+    const int height=p.panel_height();
+    RECT sync{};
+    assert(p.find_sync_checkbox_rect(sync));
+    for(auto name:{"Presets","Image","Fovea","Tools","Capture","Models"}) {
+        click(name);
+        RECT same{};
+        assert(p.find_sync_checkbox_rect(same) && EqualRect(&sync,&same));
+        assert(p.panel_height()==height && height<=542);
+        if (std::string(name)=="Fovea") {
+            click("1x 320");
+            click("Reset center and views");
+            assert(focus.single==foveated::Single::Grid320 && focus.pair==foveated::Pair::Balanced);
+            auto config=overlay_extras::foveation_json(focus);
+            assert(overlay_extras::read_foveation({{"foveation",config}})==focus);
+            const auto previous=t;
+            single=true;
+            t.foveated_preset=0;
+            t.pair_grids.clear();
+            t.pair_center.clear();
+            t.protected_center="51% x 46%";
+            render("Single");
+            PanelProbe::strips(p,feed,argc==2?std::filesystem::path(argv[1]):std::filesystem::path{});
+            single=false;
+            t=previous;
+            click("1x 384");
+            assert(focus.single==foveated::Single::Grid384);
+            click("1x Step");
+        }
+        if (std::string(name)=="Tools") {
+            const auto before=p.debug_paint_signature();
+            t.sustained_tops=0;
+            assert(before!=p.debug_paint_signature());
+            render("IdlePower");
+            t.sustained_tops=31.5;
+        }
+        render(name);
+        if(std::string(name)!="Models") {
+            auto before=p.debug_paint_signature();
+            click(name);
+            assert(before==p.debug_paint_signature());
+        }
+    }
+    click("Preset B");
+    RECT tile{};
+    assert(p.find_button("512",tile));
+    click("Lens"); assert(folds==0);
+    click("Float"); assert(p.find_button("Dock",tile));
+    click("Dock"); assert(p.find_button("Float",tile));
+    click("Lens"); assert(folds==1);
+    click("Ticker"); assert(folds==3);
+    render("Folded");
+    click("Compact"); render("Compact");
+    click("Lens"); assert(folds==2);
+    click("Ticker"); assert(folds==0);
+    p.set_mini_mode(true); render("Pill");
+    p.set_mini_mode(false);
+    click("Capture");
+    assert(!p.is_compact() && p.find_button("Retry capture",tile));
+    p.destroy();
+    std::vector<ModelFamilyTab> list;
+    for(int i=0;i<21;++i) list.push_back({"bundle","Model "+std::to_string(i)});
+    PanelHooks many;
+    many.folded_strips=3;
+    int chosen=9;
+    many.get_family=[&] {return chosen;};
+    many.set_family=[&](int i) {chosen=i;};
+    p.create(GetModuleHandleW(nullptr),presets,list,std::move(many),false);
+    assert(PanelProbe::folds(p)==3);
+    click("Models");
+    assert(p.find_button("Model 9",tile) && !p.find_button("Model 0",tile));
+    click("Previous"); click("Previous");
+    assert(p.find_button("Model 0",tile));
+    for(int i=0;i<6;++i) {
+        click("Next");
+        assert(p.panel_height()==height);
+        PanelProbe::check(p,{});
+    }
+    click("Model 20");
+    assert(chosen==20 && p.find_button("512",tile));
+    p.destroy();
+    CoUninitialize();
+}

@@ -7,7 +7,7 @@ work fits the budget. Energy savings have not been measured.
 
 ## In-game controls
 
-Press **Insert** and use the **NPU deadline** checkbox. Click the Hz button
+Press **Insert** and use **Tools → NPU deadline** (on the main panel in r8). Click the Hz button
 to cycle through common source rates. Clicking the rate also enables the
 guard. Set the actual game rate, which can differ from the display refresh
 rate. The overlay saves changes with its preferences and pinned profiles.
@@ -145,6 +145,8 @@ requires the full qualification window.
 
 ## Idle during repeated frames
 
+In the source panel, **Effect off** still permits a [lens-only preview](../QUICKSTART.md#dockable-lens-and-ticker). The preview can request two passes while the glass covers a captured pixel. Dragging over a static frame reuses the latest output. Only the glass counts for overlap. The ticker, flames and transparent corners do not keep inference active. For a bypass baseline, right-click the glass to hide it or close the panel.
+
 At 500 ms without a new inference, the overlay can request an idle vote and
 drop FastRPC polling to zero even if capture is still busy. The cache check
 now precedes the wakeup. Both full misses and partial mixed-pair hits restore
@@ -167,7 +169,7 @@ The panel checks Windows Energy Meter first. For missing rails, it checks the re
 
 - A star after NPU or SoC means HWiNFO supplied that reading. The reader accepts W and mW, checks the timestamp and refuses ambiguous labels. It uses original English labels and ignores renamed display labels.
 - For an unfamiliar sensor, verify the group and rail in HWiNFO. Set `$env:HEXEN_HWINFO_NPU` or `$env:HEXEN_HWINFO_SOC` to the quoted sensor-instance-reading ID printed by `--power-info`, then repeat the diagnostic. An override selects a fallback reading only. Never assign battery, CPU package or system draw to the NPU.
-- Normal play samples at most about once a second while the panel is visible. A closed or busy HWiNFO mapping cannot block rendering. Cached watts expire on a failed read.
+- Normal play samples at most about once a second when **Tools** or the mini pill is visible. The source build skips these polls on pages without power readouts. Separately requested session logging keeps its own sampler. A closed or busy HWiNFO mapping cannot block rendering. Cached watts expire on a failed read.
 - `0x80070005` means Windows denied capture. Check the unlocked session, Windows screen capture permissions and the desktop hosting the game. Auto mode tries window WGC and then monitor WGC for a window target. `--capture dxgi` explicitly selects Desktop Duplication. Windows may restrict both. Replay tests do not validate live capture.
 
 To use the same PDH and HWiNFO sources during a timed session, add `--native-power` to `--measure-energy`. This selects a low-frequency native sampler for NPU, SoC, system and battery measurements in place of CIM system and thermal collection. Per-correction energy uses the sensor's own poll time when available. Duplicate timestamps are counted once and a change of provider invalidates the affected rail for that run.

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HexEn • Performance lab</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#090f18;color:#e8f0fc;font:15px/1.5 "Segoe UI",system-ui,sans-serif;font-variant-numeric:tabular-nums;--mint:#59e6ce;--blue:#81b8ff;--gold:#ffc677;--dim:#a0b2ca;--line:#263447;--card:#101a29}
+main{max-width:1210px;margin:auto;padding:23px 30px 50px}header,nav,.row,.legend,.switch{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{margin-bottom:12px}small,.eyebrow,th{text-transform:uppercase;letter-spacing:1.5px;font-size:11px;font-weight:700;color:var(--dim)}
+b.brand{color:var(--mint);font-size:18px;margin-right:15px;letter-spacing:2px}h1{font-size:clamp(28px,4vw,43px);letter-spacing:-1.4px;line-height:1.2;margin:12px 0 8px}
+h2{font-size:20px;line-height:1.3;letter-spacing:-.3px;margin:0 0 6px}p{color:var(--dim);margin:4px 0 14px}h3{font-size:14px;margin:12px 0 8px}
+button,select{font:inherit;font-size:14px;color:#c1d2e8;cursor:pointer;padding:8px 13px;border-radius:7px;border:1px solid #34465f;background:#172437}
+button:hover,select:hover{background:#253b54;color:white}button[aria-pressed=true]{color:#081820;background:var(--mint);border-color:transparent;font-weight:650}
+button:focus-visible,summary:focus-visible,select:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
+nav{border-bottom:1px solid var(--line);padding-bottom:14px;margin-bottom:18px}.tabs,.switch{display:flex;gap:6px;flex-wrap:wrap}
+.tabs button{background:transparent;border:0;border-radius:0;padding:10px 12px}.tabs button[aria-pressed=true]{border-bottom:2px solid var(--mint);color:var(--mint)}
+.grid{display:grid;grid-template-columns:1.12fr 1fr;gap:16px;align-items:start}.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:20px;min-width:0}
+.right{display:grid;gap:16px}.desc{font-size:13px;color:var(--dim);margin:6px 0 0}.row small{letter-spacing:1px}.good{color:var(--mint)}.gold{color:var(--gold)}.blue{color:var(--blue)}
+.ranking{margin-top:14px;display:grid;gap:2px}.bar{display:grid;grid-template-columns:115px 1fr 59px;gap:8px;align-items:center;padding:8px;min-height:35px;color:#dce9f8;background:none;border:1px solid transparent;border-radius:6px;text-align:left}
+.bar[aria-pressed=true]{background:#213447;color:white;border-color:#46647c}.bar span:last-child{text-align:right;font-weight:650}.bar:hover{background:#203044}.bar i,.rail{background:#213247;display:block;position:relative;height:9px;border-radius:2px}
+.bar em,.rail em{display:block;height:100%;border-radius:2px;background:var(--mint)}.bar em.late{background:#7595c7}.bar i:after{content:'';height:19px;position:absolute;left:var(--target);width:1px;top:-5px;background:var(--gold)}
+.big{font-size:30px;letter-spacing:-.8px;line-height:1.25;font-weight:650}.tiles{display:flex;gap:18px;justify-content:space-between;flex-wrap:wrap;margin:18px 0 4px}
+svg{display:block;width:100%;height:auto}svg text{fill:var(--dim);font-size:12px}svg .value{fill:white;font-weight:600;font-size:13px}
+.study{border-top:1px solid var(--line);padding:8px 0}.study b{font-size:14px}.study .rail{margin-top:5px;height:6px}.study .rail:first-of-type em{background:var(--blue)}
+.scroller{overflow:auto}table{border-collapse:collapse;width:100%;font-size:14px;white-space:nowrap}th,td{text-align:right;border-bottom:1px solid var(--line);padding:10px}th:first-child,td:first-child,.left{text-align:left}
+tbody tr:hover{background:#1b293a}.cell{display:flex;gap:10px;align-items:center;justify-content:end}.cell .rail{width:clamp(50px,15vw,210px)}.cell span{min-width:56px}
+details{margin-top:16px;border:1px solid var(--line);border-radius:10px;padding:15px 20px;color:var(--dim);font-size:14px}summary{cursor:pointer;color:#dce9f8;font-weight:600}details p{margin:12px 0 4px}
+footer{font-size:12px;margin-top:20px;color:var(--dim)}[hidden]{display:none!important}
+@media(max-width:880px){main{padding:20px 12px}.grid{grid-template-columns:minmax(0,1fr)}.card{padding:14px}.bar{grid-template-columns:103px 1fr 53px}.big{font-size:22px}.tiles{gap:12px}.tiles small{font-size:10px;letter-spacing:.3px}.tabs{gap:0}.tabs button{padding:8px}td,th{padding:8px}.right{grid-row:1;min-width:0}.study{padding:6px 0}}
+</style>
+<main>
+<header><div><div class="eyebrow"><b class="brand">HEXEN</b> Snapdragon X2 Elite Extreme &nbsp; / &nbsp; Hexagon V81</div>
+<h1>How fast is each mode?</h1><p>On-device replay &nbsp; · &nbsp; 16 December 2026 &nbsp; · &nbsp; eight CPU threads</p></div>
+<div class="switch" id="families" aria-label="Model family"></div></header>
+<nav><div class="tabs" id="views"></div><div class="switch" id="options">
+<select id="metric" aria-label="Timing"><option value="3">Processing</option><option value="1">NPU only</option></select>
+<select id="percentile" aria-label="Statistic"><option value="0">Median</option><option value="1">95th percentile</option></select></div></nav>
+<div id="display"></div>
+<details><summary>How to read these results</summary>
+<p><b>Release history.</b> r4 was the baseline. r5 kept its inference code. r6 added single-pass foveation. r7 added two-pass foveation. r8 changed capture pacing. Source includes NEON packing changes and the new docks. Each player loaded the same installed model for its family. This isolates player changes. The benchmark runs without the panel, capture, game or presentation. It cannot measure their overhead.</p>
+<p><b>Sync.</b> 2880 × 1800, native composition, boost 1, temporal 0.30 and reprojection enabled where supported. Each point pools two opposite-order runs of twelve frames after four warm-ups each. All timed frames ran the expected number of neural passes. The uniform frame checksums match across the five players. Processing includes input packing, QNN, decode, bridge and composition. r4 and r6 omitted the processing timer. Small differences may reflect run variation.</p>
+<p><b>Schedule changes.</b> Each before and after pair comes from its own controlled experiment. Native ladder times include the benchmark bridge for two passes. The private A player study measures QNN alone. A640 and B512 first used four paired rounds of 24 calls each. Centered B512 used six rounds of 60. The private player used four rounds of 24 timed frames per arm. Each figure is a median of the round statistics.</p>
+<p><b>Foveated.</b> Sync with 60% requested on each axis. Edges get fewer samples and the image can change. The actual protected span may shrink. The 30 ms marker is a processing budget, independent of display refresh.</p>
+<p><b>Async.</b> A synthetic pan and moving foreground at 60 Hz, one warm-up second then three seconds per setting. No NPU rate cap. Reprojection on. Fresh counts new accepted corrections. Age measures time since the source frame of the displayed correction. A short replay cannot predict game FPS, power or long-term throttling.</p>
+<p><b>Studio.</b> Separate local reference bundles. Static 3840 × 2160 synthetic images, one warm-up then four renders with reset history. The table uses medians because tail estimates would be unreliable.</p></details>
+<footer>HexEn • Local measurements on one device. All times in milliseconds unless otherwise stated.</footer>
+</main>
+<script>
+const data=__METRICS__;
+const $=s=>document.getElementById(s), titles=['Sync history','Foveated','Async','Studio 4K'];
+let family='B',page=0,mode='1x_512';
+function fmt(n){return n==null?'—':n.toFixed(2)}
+function label(id){
+ if(id.includes('4k'))return id[0]+'× tiled 4K';
+ let [p,a,b]=id.split('_');return p[0]+'×  '+a+(b?' → '+b:'')
+}
+function buttons(id,names,current,callback){
+ $(id).replaceChildren(...names.map((name,i)=>{
+   const b=document.createElement('button'); b.textContent=name;
+   b.setAttribute('aria-pressed',current===i); b.onclick=()=>{callback(i);render();$(id).children[i].focus({preventScroll:true})};return b
+ }))
+}
+function chart(d,m){
+ let keys=['r4','r6','r7','r8','source'], vals=keys.map(k=>d[k][mode][m]), set=vals.filter(v=>v!=null);
+ const min=Math.min(...set),max=Math.max(...set),pad=Math.max(max*.03,(max-min)*.35);
+ const low=min-pad,high=max+pad;
+ const x=i=>46+i*98,y=v=>34+94*(high-v)/(high-low);
+ let svg='<svg viewBox="0 0 484 174" role="img" aria-label="Release history in milliseconds">';
+ for(let j=0;j<3;j++)svg+='<path stroke="#2b3c53" d="M24 '+(34+j*47)+' H460"/>';
+ let points=vals.map((v,i)=>v==null?'':x(i)+','+y(v)).join(' ');
+ svg+='<polyline fill="none" points="'+points+'" stroke="#59e6ce" stroke-width="2.5"/>';
+ vals.forEach((v,i)=>{
+  if(v!=null)svg+='<circle cx="'+x(i)+'" cy="'+y(v)+'" r="5" fill="#59e6ce" stroke="#101a29" stroke-width="2"/>';
+  svg+='<text text-anchor="middle" class="value" x="'+x(i)+'" y="'+(v==null?92:y(v)-12)+'">'+fmt(v)+'</text><text text-anchor="middle" x="'+x(i)+'" y="156">'+(i===4?'Source':keys[i])+'</text>'
+ });
+ return svg+'</svg><p class="desc">Zoomed scale · '+fmt(low)+' to '+fmt(high)+' ms. '+(m>2?'Earlier players omitted this timer.':'The same model ran in each release.')+'</p>'
+}
+function rail(v,top,color){return '<i class="rail"><em style="width:'+100*v/top+'%;background:'+color+'"></em></i>'}
+function studies(d,p){
+ return d.studies.map(s=>{
+  const a=s.rows[mode][p], b=s.rows[mode][p+2], top=Math.max(a,b),delta=100*(b-a)/a;
+  return '<div class="study"><div class="row"><b>'+s.title+'</b><strong class="'+(b<a?'good':'gold')+'">'+(delta>0?'+':'')+delta.toFixed(2)+'%</strong></div><div class="row desc"><span>'+s.kind+'</span><span><span class="blue">'+fmt(a)+'</span> → <span class="good">'+fmt(b)+' ms</span></span></div>'+rail(a,top,'#81b8ff')+rail(b,top,'#59e6ce')+'</div>'
+ }).join('')
+}
+function table(title,desc,heads,rows){
+ return '<section class="card"><h2>'+title+'</h2><p>'+desc+'</p><div class="scroller"><table><thead><tr>'+heads.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(s=>'<td>'+s+'</td>').join('')+'</tr>').join('')+'</tbody></table></div></section>'
+}
+function render(){
+ const d=data[family],p=+$('percentile').value,m=+$('metric').value+p;
+ const desc=(p?'p95 ':'Median ')+(m>2?'processing':'NPU time');
+ const now=d.source,keys=Object.keys(now),out=$('display');
+ buttons('families',['Preset A','Preset B'],family==='A'?0:1,i=>family='AB'[i]);
+ buttons('views',titles,page,i=>page=i);
+ $('options').hidden=page===2;
+ $('percentile').hidden=page===3;
+ const cell=(v,top,ink)=>'<div class="cell">'+rail(v,top,ink)+'<span>'+fmt(v)+'</span></div>';
+ if(page===0){
+  const top=Math.max(32,...keys.map(k=>now[k][m]))*1.03,count=keys.filter(k=>now[k][m]<30).length;
+  out.innerHTML='<div class="grid"><section class="card"><div class="row"><h2>'+desc+' · ms</h2><small class="gold">│ 30 ms budget</small></div><p class="desc">Select a row to explore its history. '+count+' of 12 finish under 30 ms.</p><div class="ranking" id="ranking" style="--target:'+3000/top+'%"></div></section><div class="right"><section class="card"><div class="row"><h2>Preset '+family+' history</h2><select aria-label="Mode history" id="chooser">'+keys.map(k=>'<option '+(k===mode?'selected':'')+' value="'+k+'">'+label(k)+'</option>').join('')+'</select></div><div class="desc">'+desc+' · ms</div><div class="tiles">'+['NPU median','NPU p95','Total median','Total p95'].map((s,i)=>'<div><small>'+s+'</small><div class="big '+(i===m-1?'good':'')+'">'+fmt(now[mode][i+1])+'</div></div>').join('')+'</div>'+chart(d,m)+'</section><section class="card"><div class="row"><h2>Schedule changes</h2><small>'+(p?'p95':'Median')+' · ms</small></div>'+studies(d,p)+'<p class="desc">Each pair compares its own control and optimized run. Negative means faster. A schedule may affect other presets in the same bundle.</p></section></div></div>';
+  $('chooser').onchange=()=>{mode=$('chooser').value;render();$('chooser').focus({preventScroll:true})};
+  keys.forEach((k,i)=>{
+   let b=document.createElement('button'),v=now[k][m];
+   b.className='bar';b.setAttribute('aria-pressed',k===mode);
+   b.innerHTML='<span>'+label(k)+'</span><i><em class="'+(v<30?'':'late')+'" style="width:'+100*v/top+'%"></em></i><span>'+fmt(v)+'</span>';
+   b.onclick=()=>{mode=k;render();$('ranking').children[i].focus({preventScroll:true})};
+   $('ranking').append(b)
+  });
+ }else if(page===1){
+  const names={step:'Step',first:'First · Step',balanced:'First · Balanced',dense:'First · Dense',both:'Both · Step',mixed:'Both · Mixed',fast:'Both · Fast'};
+  const rows=Object.entries(d.focus).map(([key,row])=>{
+   const [id,policy]=key.split('/'),base=now[id][m],v=row[m];
+   return [label(id),names[policy]||'Grid '+policy,label(row[0]),fmt(base),cell(v,base,v<30?'#59e6ce':'#81b8ff'),(100*(base-v)/base).toFixed(1)+'%']
+  });
+  out.innerHTML=table('Foveated Sync · '+family,desc+' in ms. Each bar shows the share of uniform time still spent. Mint finishes under 30 ms. Image sampling changes.',['Selected','Policy','Running','Uniform','Foveated','Saved'],rows)
+ }else if(page===2){
+  const rows=keys.map(k=>{
+    const g=d.async[k+'/global'],l=d.async[k+'/local'];
+    return [label(k),cell(g[0],Math.max(60,g[0]),'#81b8ff'),cell(l[0],Math.max(60,l[0]),'#59e6ce'),fmt(g[1]),fmt(l[1]),fmt(g[2])+'%',fmt(l[2])+'%']
+  });
+  out.innerHTML=table('Async · '+family+' · 60 Hz source','Global reprojection compared with Local Motion Compensation. Higher fresh rates and lower correction age are better. Suppression leaves the source unchanged.',['Mode','Global /s','Local /s','Global p95 ms','Local p95 ms','Global skip','Local skip'],rows)
+ }else{
+  const idx=+$('metric').value;
+  const top=tiled=>Math.max(...Object.values(d.studio).filter(row=>(row[5]>2)===tiled).map(row=>row[idx]));
+  const rows=Object.entries(d.studio).map(([k,v])=>[label(k),v[5],fmt(v[1]),fmt(v[3]),cell(v[idx],top(v[5]>2),v[5]>2?'#ffc677':'#81b8ff')]);
+  out.innerHTML=table('Studio · '+family+' · 3840 × 2160','Still-image reference bundle. Each row is the median of four renders in milliseconds. Amber tiled modes have a separate scale.',['Preset','Calls','NPU','Processing',idx===3?'Processing · ms':'NPU · ms'],rows)
+ }
+}
+$('metric').onchange=$('percentile').onchange=render;
+render()
+</script>
+</html>

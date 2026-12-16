@@ -3,12 +3,13 @@
 // Lightweight, Windows-header-free ARM64 NEON L1-Hot Post-Compose Visual Effects for HexEn:
 //   - Highlight / HUD White Text Protection Roll-Off (hud_guard)
 //   - Live Neural Relighting X-Ray Views (xray_mode: 1 = 4x Signed Delta, 2 = AO Cyan / Bounce Amber Heatmap)
-//   - Cursor-Tracking Split Wipe (split_mode = 4) & 360x360 Cursor Neural Loupe (split_mode = 5)
+//   - Cursor-Tracking Split Wipe (split_mode = 4) & sheared hexagonal Cursor Neural Loupe (split_mode = 5)
 // When all visual toggles are at their defaults (0 / false), has_post_pass() is false -> 0 extra instructions!
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <cstdlib>
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
@@ -26,13 +27,34 @@ struct ImageTuning {
 };
 static_assert(sizeof(ImageTuning) == 4);
 
+// The wordmark's six vertices, normalized to a horizontal radius of 36.
+// The leading point is above the midline, the trailing point below it.
+// Inclusive spans are left unclipped until the row is composited.
+struct SpeedHex {
+    struct Span {
+        int left=1,right=0;
+        bool contains(int x) const { return x>=left && x<=right; }
+    };
+    static constexpr int height(int radius) { return std::max(1,(radius*17+18)/36); }
+    static constexpr Span row(int cx,int dy,int radius) {
+        const int h=height(radius);
+        if(radius<1 || dy < -h || dy>h) return {};
+        const int kink=h/3;
+        auto cut=[&](int y) {
+            return y<kink ? ((kink-y)*radius+3*h/2)/(3*h) :
+                            ((y-kink)*radius+2*h)/(4*h);
+        };
+        return {cx-radius+cut(dy),cx+radius-cut(-dy)};
+    }
+};
+
 struct OverlayPostView {
     ImageTuning image{};
     int split_mode = 0;   // 0=Off, 1=50%, 2=25%, 3=75%, 4=Cursor Wipe, 5=Cursor Loupe
     int split_x = 0;      // resolved vertical divider x for split_mode 1..4
     int cursor_x = 0;     // client-space cursor X for split_mode 4, 5
     int cursor_y = 0;     // client-space cursor Y for split_mode 5
-    int loupe_half = 180; // half-size of square Neural Loupe (360x360 default)
+    int loupe_half = 180; // horizontal radius of the logo aperture
     int xray_mode = 0;    // 0=Off, 1=Signed Relighting Delta (4x), 2=AO Cyan / Bounce Amber Heatmap
     bool hud_guard = false;
 
@@ -221,40 +243,42 @@ struct OverlayPostView {
             apply_hud_guard_row(w, sp, dp);
         }
         if (split_mode == 5) {
-            const int ly0 = cursor_y - loupe_half;
-            const int ly1 = cursor_y + loupe_half;
-            const int lx0 = std::clamp(cursor_x - loupe_half, 0, w);
-            const int lx1 = std::clamp(cursor_x + loupe_half + 1, 0, w);
-            const bool y_in = (y >= ly0 && y <= ly1);
-            if (xray_mode == 0) {
-                if (!y_in) {
-                    copy_raw_opaque_span(sp, dp, 0, w);
+            const int dy=y-cursor_y;
+            const auto mask=SpeedHex::row(cursor_x,dy,loupe_half);
+            const int left=std::clamp(mask.left,0,w);
+            const int end=std::clamp(mask.right+1,0,w);
+            if (xray_mode==0) {
+                if (left>=end) copy_raw_opaque_span(sp,dp,0,w);
+                else {
+                    copy_raw_opaque_span(sp,dp,0,left);
+                    copy_raw_opaque_span(sp,dp,end,w);
+                }
+            } else if (left<end) {
+                // Match the full-row heatmap's FP16 groups and its FP32 tail.
+                // Restore the up to seven extra pixels at either end of the span.
+                const int a=left&~7, b=std::max(end,std::min(w,(end+7)&~7));
+                uint8_t before[32],after[32];
+                std::memcpy(before,dp+4*a,(left-a)*4);
+                std::memcpy(after,dp+4*end,(b-end)*4);
+                render_xray_span(xray_mode,sp,dp,a,b);
+                std::memcpy(dp+4*a,before,(left-a)*4);
+                std::memcpy(dp+4*end,after,(b-end)*4);
+            }
+            // Two concentric one-pixel contours. Clipping at the viewport
+            // must never introduce a vertical edge through the aperture.
+            auto* pixels=reinterpret_cast<uint32_t*>(dp);
+            auto contour=[&](int r,uint32_t color) {
+                const auto edge=SpeedHex::row(cursor_x,dy,r);
+                if (edge.right<edge.left) return;
+                if (std::abs(dy)==SpeedHex::height(r)) {
+                    std::fill(pixels+std::clamp(edge.left,0,w),pixels+std::clamp(edge.right+1,0,w),color);
                 } else {
-                    copy_raw_opaque_span(sp, dp, 0, lx0);
-                    copy_raw_opaque_span(sp, dp, lx1, w);
+                    if (edge.left>=0 && edge.left<w) pixels[edge.left]=color;
+                    if (edge.right>=0 && edge.right<w) pixels[edge.right]=color;
                 }
-            } else {
-                // X-Ray Magnifying Loupe: normal enhanced game outside, live X-Ray inside Loupe!
-                if (y_in && lx0 < lx1) {
-                    render_xray_span(xray_mode, sp, dp, lx0, lx1);
-                }
-            }
-            // Crisp 2px cyan + dark outline border around the cursor Loupe
-            uint32_t* d32 = reinterpret_cast<uint32_t*>(dp);
-            const int bx0 = std::clamp(cursor_x - loupe_half - 1, 0, w - 1);
-            const int bx1 = std::clamp(cursor_x + loupe_half + 1, 0, w - 1);
-            if (y == ly0 - 1 || y == ly1 + 1) {
-                for (int x = bx0; x <= bx1; ++x) d32[x] = 0xFF52DAFFu;
-            } else if (y == ly0 || y == ly1) {
-                for (int x = bx0; x <= bx1; ++x) d32[x] = 0xFF141820u;
-                if (bx0 >= 0 && bx0 < w) d32[bx0] = 0xFF52DAFFu;
-                if (bx1 >= 0 && bx1 < w) d32[bx1] = 0xFF52DAFFu;
-            } else if (y_in) {
-                if (cursor_x - loupe_half - 1 >= 0 && cursor_x - loupe_half - 1 < w) d32[cursor_x - loupe_half - 1] = 0xFF52DAFFu;
-                if (cursor_x - loupe_half >= 0 && cursor_x - loupe_half < w)         d32[cursor_x - loupe_half]     = 0xFF141820u;
-                if (cursor_x + loupe_half >= 0 && cursor_x + loupe_half < w)         d32[cursor_x + loupe_half]     = 0xFF141820u;
-                if (cursor_x + loupe_half + 1 >= 0 && cursor_x + loupe_half + 1 < w) d32[cursor_x + loupe_half + 1] = 0xFF52DAFFu;
-            }
+            };
+            contour(loupe_half+2,0xFF52DAFFu);
+            contour(loupe_half,0xFF141820u);
             return;
         }
 

@@ -23,7 +23,7 @@
 
 **HexEn adds neural lighting and detail to the game you're already playing on Snapdragon X2.** Look for the red X in a hexagonal loupe by the Windows clock. That's your ignition switch.
 
-**New on the starting grid** · [Portable r8](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261215-r8) brings faster Async window capture, a [two-pass inspector](QUICKSTART.md#pass-inspector) and [a stopwatch for Auto](QUICKSTART.md#calibrated-auto). Your existing models are ready to race.
+**New on the starting grid** · [Portable r9 Glass](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261216-r9) brings a [dockable two-pass lens](QUICKSTART.md#dockable-lens-and-ticker), a scrolling pit board and [offline lap charts](docs/PERFORMANCE.md). Your existing models are ready to race.
 
 > [!IMPORTANT]
 > **Before you download** · Windows 11 ARM64 on Snapdragon X2 Elite or Elite Extreme, updated Hexagon V81 and Adreno drivers, Python 3.11+ and Qualcomm QAIRT 2.51.40+ (tested with 2.53).
@@ -69,6 +69,8 @@ Still frames show changes to lighting and detail. For motion, FPS, frame times a
 If you dismissed setup, look under the **^** beside the clock. **Import weights...** is always in the X's right-click menu. If you've added a second preset to a running overlay, exit and reopen the tray to refresh the model list.
 
 ## Stage 2 · Know your controls
+
+**In the garage · Source build.** The [new panel](QUICKSTART.md#panel-guide) keeps the gearshift in reach. Change tabs without chasing Effect, Sync, Auto or Split around the screen. Right-click a slider to reset it.
 
 **Your first mission** is to find a torchlit doorway. Open **Split**, stand half in shadow and toggle **Ctrl+Alt+F8**. Watch the light on the stone. Now whip the camera around. Congratulations, you've found the hard part.
 
@@ -120,6 +122,8 @@ Press **Insert**, click **Expand** if you're in Compact, turn on **Sync** and pi
 | 512 × 288 | **13.87 ms** | 47.23 ms |
 | 640 × 360 | 21.41 ms | 122.42 ms |
 
+**Lap charts unlocked.** [Open the timing guide](docs/PERFORMANCE.md) for every 1× and 2× preset. Download the [offline dashboard](docs/PERFORMANCE.html) and open it in a browser to replay the player history, inspect the schedule changes and see which modes beat 30 ms. Open the r9 panel with **Effect** off and take the [inspection glass](QUICKSTART.md#dockable-lens-and-ticker) for a spin. Two neural passes, 1.75× Boost. Tap **Lens** for 1×, 3× or off. Drag the glass free, then double-click to dock it. Hit **Effect** to put your own tune on the big screen. The scrolling pit board keeps score below.
+
 **Photo finish.** We mixed two-row and five-row strips in the B512 decoder. The centered layout beat the previous layout in all six rounds, **14.033 → 13.874 ms** at 1×. All 240 rendered frames matched byte for byte. Fresh stock Preset B unified imports get it automatically. Already built yours? See [how to validate, upgrade or roll back](docs/NPU_STRIP_TUNING.md#validate-a-complete-stock-ladder).
 
 **Time trial · Tune your ride.** Give [the pipeline tuner](docs/PIPELINE_TUNING.md) a moving target and a power meter. It counts fresh corrections, watches the edges for image damage and teaches Auto which settings earn a spot on your machine. No pit crew required.
@@ -132,7 +136,7 @@ The battery did. HexEn's energy-aware optimizations give the chip three chances 
 
 1. **Skip a lap.** A menu icon blinks off. Oryon recognizes the earlier scene, checks the neural inputs byte for byte and blends the cached result into the current frame. In an [eight-second B384 replay with controlled repeats](docs/PRESET_B_NPU_KERNELS.md#returning-to-a-repeated-scene), 360 NPU calls delivered **480 updates**. With every frame different, we saved zero calls.
 2. **Lift off the throttle.** The [Sync deadline guard](docs/NPU_DEADLINES.md#in-game-controls) starts at full power. With time to spare it can request duty cycling. If timing slips it goes back to BURST. Set **NPU deadline** to your game's actual frame rate.
-3. **Let it idle.** After [500 ms without fresh inference](docs/NPU_DEADLINES.md#idle-during-repeated-frames), HexEn can relax the NPU power request and stop polling. It checks the cache before waking Hexagon again.
+3. **Let it idle.** The tray starts parked. Opening the panel with **Effect** off fires up the [flame-rimmed glass](QUICKSTART.md#panel-guide). Right-click the glass or hide the panel to pause the preview. After [500 ms without fresh inference](docs/NPU_DEADLINES.md#idle-during-repeated-frames), HexEn can relax the NPU power request and stop polling. It checks the cache before waking Hexagon again.
 
 **Read the fuel gauge.** We track [energy per fresh correction](docs/NPU_DEADLINES.md#measuring-energy-in-a-game) when reliable counters are available. In the centered B512 single-pass replay, NPU energy per correction fell 0.92% while whole-SoC energy per correction rose 4.15%. That's a speed win. Battery life still needs a road test.
 

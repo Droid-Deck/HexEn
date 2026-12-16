@@ -1,6 +1,6 @@
 # HexEn — Build, Onboarding, Key Findings, & Public Publishing Guide
 
-This guide covers clean Windows ARM64 builds, local model import, verification and publishing. [Portable r8](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261215-r8) includes [window timing](QUICKSTART.md#window-capture-timing), [pass inspection](QUICKSTART.md#pass-inspector) and [calibrated Auto](QUICKSTART.md#calibrated-auto) in the prebuilt overlay.
+This guide covers clean Windows ARM64 builds, local model import, verification and publishing. [Portable r9 Glass](https://github.com/Wildbiftek/HexEn/releases/tag/portable-20261216-r9) includes the [dockable lens and ticker](QUICKSTART.md#dockable-lens-and-ticker), [pass inspection](QUICKSTART.md#pass-inspector) and [calibrated Auto](QUICKSTART.md#calibrated-auto) in the prebuilt overlay.
 
 ---
 
@@ -51,6 +51,7 @@ HexEn/
 ├── native/                            # Self-contained ARM64 NEON + QNN HTP V81 + DirectComposition C++17 engine
 │   ├── universal_hexagon_overlay.cpp  # Self-healing WGC/DXGI capture + Hexagon V81 + w×(h+2) DComp overlay
 │   ├── unified_overlay_panel.hpp      # Insert panel, preset ladder, Fovea controls and diagnostics
+│   ├── panel_strips.hpp               # Dockable glass, shared preview surfaces and ticker
 │   ├── foveated_nr.hpp                # Grid selection and invertible per-axis sampling maps
 │   ├── universal_teacher_engine.hpp   # Oryon ARM64 FP16 NEON W_lift, vld4q_u16 decoder, Surface-Match & 4-Tap JBU
 │   ├── teacher_v35_unified_bench.cpp  # Multi-graph QNN HTP V81 compiler, latency bencher, & live PSNR verifier
@@ -214,6 +215,22 @@ Run these checks from the repository root (your local `HexEn` directory) **befor
 # 4. Run live Hexagon V81 + DirectComposition self-test (if a local bundle is compiled)
 .\.venv\Scripts\python.exe -m scripts.run_universal_overlay --sync --threads 8 --self-test
 ```
+
+#### Check the dockable lens
+
+Build the [synthetic panel test](tests/panel_layout.cpp) with the same ARM64 LLVM-MinGW installation as the player. Run from the repository root. The first run draws the real controls off screen. The second compares the two CPU drawing paths. The last briefly opens a non-activating panel and checks real movement, snapping, 1× and 3× geometry, Compact and capture exclusion. No models are needed.
+
+```powershell
+$compiler = .\.venv\Scripts\python.exe -c "from scripts.run_universal_overlay import COMPILER; print(COMPILER)"
+New-Item -ItemType Directory -Force -Path results\panel | Out-Null
+& $compiler -std=c++17 -O3 -static -Inative -Inative/third_party tests/panel_layout.cpp -o results/panel/check.exe -municode -luser32 -lgdi32 -lole32 -lwindowscodecs -luuid -lshlwapi -lshell32
+if ($LASTEXITCODE) { throw "Panel test compilation failed" }
+.\results\panel\check.exe results/panel
+.\results\panel\check.exe --bench
+.\results\panel\check.exe results/panel --live
+```
+
+For a full installed ladder, run the player self-test in Sync and again with `--async --local-motion`. Check `open_start_ok`, `lens_only_ok`, `lens_large_ok`, `lens_corner_idle_ok`, `lens_parked_ok`, `lens_reopen_ok`, `lens_settings_ok` and `auto_fold_ok`. Expect two passes, Boost 1.75 and zero lens and full-screen stacking repairs. Before publishing, try dragging the glass in a moving borderless game and check that **Effect** restores the chosen preset. Keep test output local.
 
 #### Check the Fovea tab
 

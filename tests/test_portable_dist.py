@@ -123,6 +123,9 @@ class TestPortableDistribution(unittest.TestCase):
                 "native/third_party/json.hpp",
                 "native/local_motion.hpp",
                 "native/correction_cadence.hpp",
+                "native/panel_strips.hpp",
+                "scripts/mode_history.html",
+                "docs/PERFORMANCE.html",
             ):
                 self.assertTrue((out_dir / rel).is_file(), f"Missing staged file: {rel}")
 
@@ -253,8 +256,7 @@ class TestPortableDistribution(unittest.TestCase):
             # ZIP extractors can write bin/ first and give native/ later mtimes.
             native = out_dir / "native"
             info = {
-                "source_sha256": {p.relative_to(out_dir).as_posix(): dist_mod._sha256_file(p)
-                                  for p in native.rglob("*") if p.is_file()},
+                "source_sha256": dist_mod._build_input_hashes(out_dir),
                 "binaries": {p.relative_to(out_dir).as_posix(): {"sha256": dist_mod._sha256_file(p)}
                              for p in (ov_exe, bn_exe)},
             }
@@ -279,6 +281,10 @@ class TestPortableDistribution(unittest.TestCase):
 
             from nrprobe.dependency_check import matches_portable_build
             self.assertTrue(matches_portable_build(ov_exe, [shared_header]))
+            wordmark = out_dir / "docs" / "images" / "hexen_logo_wordmark.png"
+            self.assertTrue(matches_portable_build(ov_exe, [wordmark]))
+            wordmark.write_bytes(b"changed resource in test staging directory")
+            self.assertFalse(matches_portable_build(ov_exe, [wordmark]))
             bn_exe.write_bytes(b"changed")
             self.assertFalse(matches_portable_build(bn_exe, [shared_header]))
             shared_header.write_text("// edited header", encoding="utf-8")

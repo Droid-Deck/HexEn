@@ -1,8 +1,35 @@
 # HexEn overlay plan
 
-**Current implementation** — Portable r5 includes the preset panel, Compact, Image, Tools, Capture and the status pill. Portable r6 adds [Foveated NR](../QUICKSTART.md#foveated-nr-experimental) in the full panel. Portable r7 adds [two-pass modes and Async with Local motion](../QUICKSTART.md#two-pass-foveation). Portable r8 adds [window timing](../QUICKSTART.md#window-capture-timing), [the pass inspector](../QUICKSTART.md#pass-inspector) and [calibrated Auto](../QUICKSTART.md#calibrated-auto). See [using the controls](../QUICKSTART.md#tuning-the-picture), the [DX11 regression test](GAME_COMPATIBILITY_DLSS45_AND_HOOK_PATTERNS.md#dx11-regression-test) and [CPU results](COMPOSITOR.md#independent-image-controls).
+**Source panel.** The full and Compact views own two capture-excluded windows. The [lens and ticker](../QUICKSTART.md#dockable-lens-and-ticker) both hide in mini mode. Each time the panel opens with full-screen enhancement off, the lens starts docked above the controls at 1×. Only the ticker restores its saved visibility. Use `--start-on` to enable full-screen output at launch.
 
-The [original layout study](overlay-preview.html) is an illustrative design proposal. Actual navigation retains the ladder and Tools. History controls, held comparisons, semantic controls, automatic per-monitor scaling and advanced sharpening remain design ideas. Store A and Swap A/B currently exchange the four new edit sliders only.
+The preview requests a real-time pair at 100% strength and 1.75× Boost. It uses the selected pair or the closest available output width, preferring a smaller output on ties and a uniform pair at a given width. A bundle without a real-time pair keeps its available preset. Turning on full-screen enhancement folds the glass. Opening the lens switches to preview mode.
+
+## Lens rendering and verification
+
+At 1× the bottom facet matches the panel width. Both sizes center the entire sheared glass on the panel. The translucent V-cut curves through the six corners. Cool and warm reflections blend continuously across the rim without radial seams. The renderer blends them over each new frame, leaving the center unchanged. Full view uses a 396-pixel edge and Compact uses 284 pixels. The 3× sizes target 1,188 and 852 pixels respectively. The panel reserves space for the ticker and fits the glass to the Windows work area. Floating frees that space and the glass can move independently. Neither size changes image scale. The preview follows the chosen capture target.
+
+HexEn filters the flame texture in premultiplied color and uses continuous distance to all six faces for antialiasing. The renderer caches the filtered flame texture independently of lens size. It writes the final pixels directly into the layered bitmap, blending just the tinted spans in eight-pixel NEON groups with a scalar tail. Opaque center pixels are copied directly. On a new frame the UI compares the aperture rows against the last preview outside the capture lock. Changes elsewhere skip the repaint while the latest frame remains available for dragging. Moving within the same capture target also avoids a window rescan.
+
+The worker publishes a completed surface and posts a frame-ready message. The UI holds a read-only reference until it has the next frame. The worker can reuse a spare allocation while the UI is drawing. The UI keeps the layered bitmap, updates just the aperture and reflections, and supplies the new destination and pixels together. Dragging on a static frame exposes new pixels without another inference. The lens has no polling timer. When the glass misses the capture target, even if the outer rectangle overlaps it, preview capture can park. Folding releases the preview surfaces.
+
+On Snapdragon X2 Elite Extreme, a synthetic 2880 × 1800 drag test compared copying each crop and repainting the entire bitmap with sharing the frame and updating the aperture. Each size used four warm-ups and 64 alternating paired measurements per run. The table reports medians across four runs. All live and cleared pixel buffers matched. The numbers cover CPU rendering only. Capture, NPU work, Windows presentation and input latency are outside this timing.
+
+| Full panel | Surface | Copy median / p95 | Shared median / p95 |
+| --- | --- | --- | --- |
+| 1× | 666 × 338 | 0.056 / 0.070 ms | 0.020 / 0.029 ms |
+| 3× | 1806 × 976 | 0.618 / 0.824 ms | 0.291 / 0.373 ms |
+
+Two more paired tests isolated the changes to the glass. With the same artwork and shared surface, writing each pixel once reduced median 3× redraw time from 0.348 to 0.281 ms. Reusing the filtered texture and limiting shading to the frame cut 3× preparation after a 1× view from 22.09 to 14.28 ms. Each comparison used four runs in alternating order. The full and clipped apertures matched scalar blending pixel for pixel.
+
+In a separate synthetic check, all 64 changes outside the glass skipped redrawing at each size. The exact comparison averaged 0.013 ms at 1× and 0.164 ms at 3×. The first differing row ends the comparison. These are host measurements and do not establish a battery-life change.
+
+[Run the panel checks](../BUILD_AND_PUBLISHING.md#check-the-dockable-lens). The live self-test verifies preview intensity, switching sizes, automatic folding, saved settings and idle behavior. The control panel and ticker are opaque. Only the lens uses per-pixel alpha. The tracking loop skips HexEn’s owner chain and unrelated windows outside the tracked rectangle. Ten repeated checks should require zero stacking repairs in each mode.
+
+## Panel history
+
+Portable r5 includes the preset panel, Compact, Image, Tools, Capture and the status pill. Portable r6 adds [Foveated NR](../QUICKSTART.md#foveated-nr-experimental) in the full panel. Portable r7 adds [two-pass modes and Async with Local motion](../QUICKSTART.md#two-pass-foveation). Portable r8 adds [window timing](../QUICKSTART.md#window-capture-timing), [the pass inspector](../QUICKSTART.md#pass-inspector) and [calibrated Auto](../QUICKSTART.md#calibrated-auto). See [using the controls](../QUICKSTART.md#tuning-the-picture), the [DX11 regression test](GAME_COMPATIBILITY_DLSS45_AND_HOOK_PATTERNS.md#dx11-regression-test) and [CPU results](COMPOSITOR.md#independent-image-controls).
+
+The [original layout study](overlay-preview.html) is an illustrative design proposal. The [source panel](../QUICKSTART.md#panel-guide) has a header model picker and one active tab. Its stable control strip keeps Effect, Sync, Auto and Split above the page content. History controls, held comparisons, semantic controls, automatic per-monitor scaling and advanced sharpening remain design ideas. Store A and Swap A/B currently exchange the four new edit sliders only.
 
 ## 1. Diagnose the missing picture
 

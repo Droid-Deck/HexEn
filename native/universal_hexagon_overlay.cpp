@@ -11,7 +11,7 @@
 //   - Exact client-area crop relative to DWMWA_EXTENDED_FRAME_BOUNDS (titlebar stays native!)
 //   - Seamless live window move, resize, minimize, and focus tracking (0% NPU/CPU in bypass or minimized)
 //   - Global hotkeys:
-//       Ctrl+Alt+F8  : Toggle Enhancement ON / Bypass (hides overlay & pauses NPU)
+//       Ctrl+Alt+F8  : Toggle full-screen enhancement (visible lens stays active)
 //       Ctrl+Alt+F9  : Strength -10% (10%..100%)
 //       Ctrl+Alt+F10 : Strength +10% (10%..100%)
 //       Ctrl+Alt+F7  : Toggle Fast 640x360-upscale (~11 ms / 85+ FPS) <-> Native Full-Res JBU
@@ -54,6 +54,7 @@
 #include "HTP/QnnHtpPerfInfrastructure.h"
 #include "HTP/QnnHtpSystemContext.h"
 #include "qnn_ion_shm.hpp"
+#include "qnn_partition.hpp"
 #include "qnn_dep_check.hpp"
 
 #include "json.hpp"
@@ -477,6 +478,7 @@ struct HexagonSession {
         std::string name;
         std::string res_key;
         bool short_320 = false;
+        std::unique_ptr<QnnPartition> partition;
         int valid_w = 0, valid_h = 0, field_w = 0, field_h = 0;
         double gop = 0.0;
         fs::path weights_path;
@@ -551,6 +553,11 @@ public:
             for (const auto& gm : um.at("graphs")) {
                 UnifiedGraphSlot slot;
                 slot.name = gm.at("name").get<std::string>();
+                if (gm.contains("partition_graphs")) {
+                    if (unified_preset_tag != "preset-a" || slot.name != "g_640")
+                        throw std::runtime_error("Partition profile requires Preset A 640");
+                    slot.partition = std::make_unique<QnnPartition>(gm.at("partition_graphs").get<std::vector<std::string>>());
+                }
                 slot.res_key = gm.value("res_key", slot.name);
                 slot.short_320 = unified_preset_tag == "preset-b" && slot.res_key == "320" &&
                                  gm.value("full_res_strip_rows", 0) == 2;
@@ -701,6 +708,8 @@ public:
                         gins = gs[gi].graphInfoV1.graphInputs; nins = gs[gi].graphInfoV1.numGraphInputs;
                         gouts = gs[gi].graphInfoV1.graphOutputs; nouts = gs[gi].graphInfoV1.numGraphOutputs;
                     }
+                    for (auto& slot : unified_graphs)
+                        if (slot.partition) slot.partition->inspect(gnm,gins,nins,gouts,nouts);
                     if (gnm && gname_to_idx.count(gnm)) {
                         auto& slot = unified_graphs[size_t(gname_to_idx[gnm])];
                         bind_one(gins, nins, slot.in_name, slot.q_in);
@@ -712,7 +721,8 @@ public:
             qcheck(api.contextCreateFromBinary(backend, nullptr, nullptr, bin.data(), bin.size(), &context, nullptr),
                    "contextCreateFromBinary(unified)");
             for (auto& slot : unified_graphs) {
-                qcheck(api.graphRetrieve(context, slot.name.c_str(), &slot.handle), ("graphRetrieve:" + slot.name).c_str());
+                if (slot.partition) slot.handle = slot.partition->retrieve(api,context);
+                else qcheck(api.graphRetrieve(context, slot.name.c_str(), &slot.handle), ("graphRetrieve:" + slot.name).c_str());
             }
             graph = unified_graphs[0].handle;
             init_perf(opts, override_rpc_polling_us, override_rpc_control_latency_us);
@@ -726,6 +736,12 @@ public:
                         ion_mgr.register_tensor(slot.q_out, slot.out_dims.data(), 4, QNN_DATATYPE_UFIXED_POINT_16, slot.out_bytes));
                 }
                 zero_copy_ion_active = (ion_mgr.registered_count() > 0);
+            }
+            for (auto& slot : unified_graphs) {
+                if (!slot.partition) continue;
+                if (!slot.ion_in_u16 || !slot.ion_out_u16)
+                    throw std::runtime_error("Partitioned A640 requires registered ION input and output");
+                slot.partition->bind(ion_mgr,slot.q_in,slot.q_out);
             }
             qnn_dep_check::audit_runtime_once(sdk / "QnnHtp.dll", zero_copy_ion_active);
             load_ms = now_ms() - t0;
@@ -992,7 +1008,8 @@ public:
             tout.v1.clientBuf = {out_u16, out_bytes};
         }
         const double start_ms = measured_graph_us ? now_ms() : 0.0;
-        const auto rc = api.graphExecute(slot.handle, &tin, 1, &tout, 1, nullptr, nullptr);
+        const auto rc = slot.partition ? slot.partition->execute(api)
+                                       : api.graphExecute(slot.handle, &tin, 1, &tout, 1, nullptr, nullptr);
         if (measured_graph_us) {
             const double us = (now_ms() - start_ms) * 1000.0;
             measured_graph_us->fetch_add(uint64_t(us + 0.5), std::memory_order_relaxed);
@@ -1009,7 +1026,7 @@ public:
         out_enqueue_ms = 0.0;
         out_total_ms = 0.0;
         out_rc = QNN_GRAPH_ERROR_UNSUPPORTED_FEATURE;
-        if (!api.graphExecuteAsync) return false;
+        if (!api.graphExecuteAsync || unified_graphs.at(size_t(gidx)).partition) return false;
         ++execution_serial;
         const auto& slot = unified_graphs.at(size_t(gidx));
         Qnn_Tensor_t tin = slot.q_in;
@@ -1468,6 +1485,13 @@ struct AnyStudentEngine {
     foveated::Plan focus_plan{};
     unified_panel::LadderPreset working_pair{};
     std::string working_label, density_label;
+    std::string protected_center() const {
+        if (!focus_plan.active() || focus_plan.second.graph>=0) return {};
+        auto span=[](const foveated::Axis& a) {
+            return std::to_string(std::lround(100*(a.right-a.left)/a.reference))+"%";
+        };
+        return span(focus_plan.first.map.x)+" x "+span(focus_plan.first.map.y);
+    }
 
     const unified_panel::LadderPreset& working(int idx) const {
         return idx==foveated_preset && focus_plan.second.graph>=0
@@ -2756,6 +2780,9 @@ struct OverlayState {
     std::atomic<int> capture_mode{int(CaptureBackend::Auto)};
     std::atomic<int> split_mode{0}; // 0=Off, 1=50%, 2=25%, 3=75%, 4=Cursor Wipe, 5=Cursor Loupe
     std::atomic<bool> mini_panel{false}, compact_panel{false};
+    std::atomic<int> folded_strips{unified_panel::startup_folds(0)};
+    bool startup_bypass=false; // UI thread, until the user enables full-screen output
+    uint64_t stacking_repairs=0;
     std::atomic<bool> auto_preset{false};
     std::atomic<bool> hud_guard{false};
     std::atomic<bool> local_motion{false};
@@ -2764,7 +2791,7 @@ struct OverlayState {
     std::atomic<foveated::Settings> foveation{foveated::Settings{}};
     std::atomic<int> foveated_preset{-1};
     // Written at a mapping change and read with the rest of the model under lock.
-    std::string pair_id, pair_grids, pair_center;
+    std::string pair_id, pair_grids, pair_center, protected_center;
     double pair_gop = 0;
     int focus_width=0,focus_height=0;
     std::atomic<int> xray_mode{0}; // 0=Off, 1=4x Signed Delta, 2=AO Cyan / Bounce Amber Heatmap
@@ -2837,8 +2864,10 @@ struct OverlayState {
     std::atomic<bool> family_switching{false};
     std::atomic<bool> show_panel{true};
     std::atomic<double> live_fps{0.0};
+    std::atomic<double> live_fresh_hz{0.0}, live_suppressed_pct{0.0};
     std::atomic<double> live_npu_ms{0.0};
     std::atomic<double> live_npu_hz{0.0};
+    std::atomic<double> live_sync_gop{0.0};
     std::atomic<double> live_total_ms{0.0};
     std::atomic<int> live_hwinfo_sources{0};
     std::atomic<double> live_npu_watts{-1.0};
@@ -2861,6 +2890,10 @@ struct OverlayState {
     std::string panel_header_title = "HexEn · Hexagon V81";
     std::vector<unified_panel::LadderPreset> presets;
     std::vector<ModelFamilyEntry> families;
+    unified_panel::LensFeed lens_feed;
+    bool needs_frames() const {
+        return enabled.load(std::memory_order_acquire) || lens_feed.wanted.load(std::memory_order_acquire);
+    }
     unified_panel::OverlayControlPanel* panel_ptr = nullptr;
     overlay_extras::NpuPowerMeter power_meter;
     std::unordered_map<std::string, overlay_extras::AppProfileEntry> app_profiles;
@@ -2961,13 +2994,14 @@ struct OverlayState {
         capture_route.clear();
     }
     std::string capture_status(bool detailed = false) {
-        if (!enabled.load()) return "Bypass";
+        if (!needs_frames()) return "Bypass";
         if (waiting_focus.load()) return "Hidden - focus the game";
         if (!should_capture.load()) return "Waiting for target";
         std::lock_guard<std::mutex> g(sample_lock);
         if (capture_denied.load()) return "Capture denied - check desktop access";
         if (capture_route.empty()) return last_attach_error.empty() ? "Connecting..." : "Retrying - " + last_attach_error;
         if (first_frame_ms.load() < 0) return capture_route + " - waiting for first frame";
+        if (!enabled.load()) return capture_route + " - lens only";
         if (!dcomp_ready.load()) return capture_route + " - waiting for present";
         if (!detailed) return capture_route + (now_ms()-last_frame_at.load() > 1000 ? " - no new frame" : " - live");
         auto age = [](double t) { return t > 0 ? std::to_string(int(std::max(0., now_ms()-t))) + " ms" : "-"; };
@@ -3002,7 +3036,7 @@ VOID CALLBACK overlay_winevent_proc(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWOR
 void update_track_timer_interval(OverlayState& st, HWND ov, bool mon_mode, HWND target,
                                  const std::string& title_needle, bool should_show) {
     if (!ov || !st.park_bypass.load(std::memory_order_relaxed)) return;
-    const bool en = st.enabled.load(std::memory_order_acquire);
+    const bool en = st.needs_frames();
     uint32_t want_ms = 16u;
     if (en && should_show) {
         want_ms = 16u;
@@ -3063,7 +3097,8 @@ overlay_extras::AppProfileEntry capture_current_app_profile(OverlayState& st) {
 void apply_app_profile(OverlayState& st, const std::string& exe, const overlay_extras::AppProfileEntry& prof) {
     const bool prev_en = st.enabled.load(std::memory_order_relaxed);
     const int prev_fam = st.active_family_idx.load(std::memory_order_relaxed);
-    st.enabled.store(prof.enabled, std::memory_order_release);
+    const bool enable=prof.enabled && !st.startup_bypass;
+    st.enabled.store(enable, std::memory_order_release);
     st.strength_pct.store(std::clamp(prof.strength_pct, 10, 100), std::memory_order_release);
     const int bidx = std::clamp(prof.boost_idx, 0, int(kBoostCycle.size()) - 1);
     st.boost_idx.store(bidx, std::memory_order_release);
@@ -3102,10 +3137,10 @@ void apply_app_profile(OverlayState& st, const std::string& exe, const overlay_e
     if (new_fam != prev_fam) {
         st.active_family_idx.store(new_fam, std::memory_order_release);
     }
-    if (prev_en != prof.enabled || new_fam != prev_fam) {
+    if (prev_en != enable || new_fam != prev_fam) {
         st.notify_worker();
     }
-    st.set_toast(prof.enabled ? ("Profile: " + exe) : ("Auto-Bypass: " + exe));
+    st.set_toast(enable ? ("Profile: " + exe) : ("Auto-Bypass: " + exe));
 }
 
 void save_overlay_prefs(OverlayState& st) {
@@ -3117,6 +3152,8 @@ void save_overlay_prefs(OverlayState& st) {
             std::lock_guard<std::mutex> g(st.lock);
             if (!st.current_app_exe.empty() &&
                 (st.current_app_pinned || !st.monitor_mode.load(std::memory_order_relaxed))) {
+                if (st.startup_bypass && st.current_app_pinned)
+                    cur_prof.enabled = st.app_profiles.at(st.current_app_exe).enabled;
                 if (st.deadline_override)
                     cur_prof.deadline_hz = st.app_profiles[st.current_app_exe].deadline_hz;
                 if (st.explicit_family) {
@@ -3145,6 +3182,7 @@ void save_overlay_prefs(OverlayState& st) {
             {"split_mode", st.split_mode.load(std::memory_order_relaxed)},
             {"mini_panel", st.mini_panel.load(std::memory_order_relaxed)},
             {"compact_panel", st.compact_panel.load()},
+            {"folded_strips", unified_panel::startup_folds(st.folded_strips.load())},
             {"image", overlay_extras::image_json(st.image.load())},
             {"foveation", overlay_extras::foveation_json(st.foveation.load())},
             {"hud_guard", st.hud_guard.load(std::memory_order_relaxed)},
@@ -3452,14 +3490,20 @@ bool is_hwnd_above(HWND upper, HWND lower) {
 }
 
 bool needs_topmost_raise(HWND ov, HWND panel_hw) {
+    RECT bounds{};
+    if (!GetWindowRect(ov,&bounds)) return false;
     for (HWND prev = GetWindow(ov, GW_HWNDPREV); prev != nullptr; prev = GetWindow(prev, GW_HWNDPREV)) {
-        if (prev == panel_hw) continue;
+        // Owned popups (lens and ticker) must sit above their owner. Trying
+        // to overtake them every tracking tick makes DWM restack the panel.
+        const HWND root=GetAncestor(prev,GA_ROOTOWNER);
+        if (root==ov || (panel_hw && root==panel_hw)) continue;
         if (!IsWindowVisible(prev) || IsIconic(prev)) continue;
         DWORD cloaked = 0;
         if (SUCCEEDED(DwmGetWindowAttribute(prev, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) continue;
         RECT r{};
         if (!GetWindowRect(prev, &r) || (r.right - r.left) <= 1 || (r.bottom - r.top) <= 1) continue;
-        if ((GetWindowLongPtrW(prev, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) return true;
+        RECT hit{};
+        if (IntersectRect(&hit,&bounds,&r) && (GetWindowLongPtrW(prev, GWL_EXSTYLE) & WS_EX_TOPMOST)) return true;
     }
     return false;
 }
@@ -3564,7 +3608,10 @@ void sync_overlay_window(OverlayState& st) {
         if (st.tracked_display && st.tracked_display != display) st.invalidate_capture();
         st.tracked_display = display;
     }
-    bool should_show = st.enabled.load(std::memory_order_acquire) && tr.valid;
+    const bool screen=st.enabled.load(std::memory_order_acquire);
+    if(screen && st.panel_ptr) st.panel_ptr->fold_for_effect();
+    const bool lens=tr.valid && st.lens_feed.overlaps(tr.screen_x,tr.screen_y,tr.width,tr.height);
+    bool should_show = (screen || lens) && tr.valid;
     if (should_show && !mon_mode && !st.always_visible.load(std::memory_order_acquire)) {
         HWND fg = GetForegroundWindow();
         bool same_pid = false;
@@ -3583,22 +3630,26 @@ void sync_overlay_window(OverlayState& st) {
         std::lock_guard<std::mutex> g(st.lock);
         st.rect = tr;
     }
-    st.waiting_focus.store(tr.valid && st.enabled.load() && !should_show);
+    st.waiting_focus.store(tr.valid && (screen || lens) && !should_show);
+    if (!screen) st.dcomp_ready.store(false);
+    if (!should_show && st.lens_feed.wanted.load()) st.lens_feed.invalidate();
     const bool prev_sc = st.should_capture.exchange(should_show, std::memory_order_acq_rel);
     if (prev_sc != should_show) {
         st.notify_worker();
     }
     update_track_timer_interval(st, ov, mon_mode, target, title_needle, should_show);
 
-    const bool want_visible = should_show && st.dcomp_ready.load(std::memory_order_acquire) &&
+    const bool want_visible = screen && should_show && st.dcomp_ready.load(std::memory_order_acquire) &&
         st.presented_generation.load() == st.target_generation.load();
     if (!want_visible) {
         if (st.overlay_visible.exchange(false, std::memory_order_acq_rel) || IsWindowVisible(ov)) {
             ShowWindow(ov, SW_HIDE);
         }
         // The independent controls must remain reachable even before the first frame.
-        if (st.panel_ptr && st.panel_ptr->is_visible() && needs_topmost_raise(st.panel_ptr->hwnd(), ov))
+        if (st.panel_ptr && st.panel_ptr->is_visible() && needs_topmost_raise(st.panel_ptr->hwnd(), ov)) {
+            ++st.stacking_repairs;
             SetWindowPos(st.panel_ptr->hwnd(), HWND_TOPMOST, 0,0,0,0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+        }
         return;
     }
 
@@ -3619,12 +3670,13 @@ void sync_overlay_window(OverlayState& st) {
         SetWindowPos(ov, HWND_TOPMOST, tr.screen_x, tr.screen_y, tr.width, tr.height, flags);
         if (!was_vis) SetWindowDisplayAffinity(ov, WDA_EXCLUDEFROMCAPTURE);
     } else if (needs_topmost_raise(ov, panel_hw)) {
+        ++st.stacking_repairs;
         // Re-assert topmost ONLY when another external topmost window jumped above ov (avoids 60 Hz DWM/Z-order churn!)
         SetWindowPos(ov, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
     if (panel_hw && !is_hwnd_above(panel_hw, ov)) {
+        ++st.stacking_repairs;
         SetWindowPos(panel_hw, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        SetWindowDisplayAffinity(panel_hw, WDA_EXCLUDEFROMCAPTURE);
     }
     st.overlay_visible.store(true, std::memory_order_release);
 }
@@ -3646,7 +3698,7 @@ void log_status(OverlayState& st, const char* event) {
     std::fprintf(stderr,
                  "[overlay] %s | %s%s | %s | comp=%s | str=%d%% | boost=%.2fx | split=%s | hud=%s | auto=%s | xray=%s\n",
                  event,
-                 st.enabled.load() ? "ON" : "BYPASS",
+                 st.enabled.load() ? "ON" : st.lens_feed.wanted.load() ? "LENS" : "BYPASS",
                  plbl.c_str(),
                  st.sync_mode.load() ? "SYNC" : "ASYNC",
                  st.native_mode.load() ? "RGB-JBU" : "fast",
@@ -3758,11 +3810,12 @@ LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             switch (int(wp)) {
                 case HK_TOGGLE: {
                     const bool next = !st->enabled.load();
+                    st->startup_bypass=false;
                     st->enabled.store(next, std::memory_order_release);
                     st->tray.refresh();
                     sync_overlay_window(*st);
                     st->notify_worker();
-                    log_status(*st, next ? "Enabled (Ctrl+Alt+F8)" : "Bypassed - NPU paused (Ctrl+Alt+F8)");
+                    log_status(*st, next ? "Enabled (Ctrl+Alt+F8)" : "Full-screen effect off (Ctrl+Alt+F8)");
                     break;
                 }
                 case HK_STRENGTH_DOWN: {
@@ -4005,7 +4058,7 @@ static void cached_frame_idle(overlay_extras::NpuIdleTimer& idle, bool hit,
 struct DisplayAlignment {
     universal_teacher::LocalMotion field;
     hexen::RejectionHistory cuts;
-    bool pan_recovery=false;
+    pan::Mode pan_mode=pan::Mode::Off;
     std::atomic<bool> prefer_fresh{false};
     // Skipping alignment during a preset change must never carry scratch
     // rows from the previous grid into a new display tick.
@@ -4015,6 +4068,7 @@ struct DisplayAlignment {
         const universal_teacher::LocalMotion* motion = nullptr;
         double local_ms = 0;
         bool recovered=false;
+        float weight=1.f;
         enum class Reason { Grid, Invalid, Mismatch };
         Reason reason=Reason::Grid; // A grid switch skips align() altogether.
     };
@@ -4028,7 +4082,7 @@ struct DisplayAlignment {
                  universal_teacher::ProxyView cur, bool enabled,
                  returnal_fast::ThreadPool& pool, bool measure) {
         Result result;
-        result.accept = engine.align_display(ref, cur, result.dx, result.dy, enabled, pan_recovery, &result.recovered);
+        result.accept = engine.align_display(ref, cur, result.dx, result.dy, enabled, pan_mode, &result.recovered, &result.weight);
         if (!result.accept) {
             const size_t expected=size_t(engine.grid_w())*engine.grid_h()*3;
             result.reason=ref.size()!=expected || cur.size()!=expected
@@ -4384,14 +4438,16 @@ struct AsyncTeacherRunner {
                                         continue;
                                     }
                                 }
-                                const bool prefer_fresh = st.pair_policy == hexen::PairPolicy::Always ||
+                                const bool extended = st.pair_policy == hexen::PairPolicy::Cadence;
+                                const bool prefer_fresh = extended || st.pair_policy == hexen::PairPolicy::Always ||
                                     (st.pair_policy == hexen::PairPolicy::Auto &&
                                      alignment.prefer_fresh.load(std::memory_order_relaxed));
                                 if (prefer_fresh && cap_hz <= 0 && !st.legacy_async_copy.load() &&
                                     (st.temporal_reprojection || st.local_motion.load())) {
                                     const double start = now_ms();
-                                    const double delay = cadence.wait_ms(pending_seq, pending_capture_ms,
-                                                                         pending_preset, start);
+                                    const double delay = extended
+                                        ? cadence.fresh_wait_ms(pending_seq, pending_capture_ms, pending_preset, start)
+                                        : cadence.wait_ms(pending_seq, pending_capture_ms, pending_preset, start);
                                     if (delay > 0) {
                                         const auto old = pending_seq;
                                         cv_in.wait_for(lk, std::chrono::microseconds(int64_t(delay*1000)),
@@ -4421,7 +4477,7 @@ struct AsyncTeacherRunner {
                         temp_cur = temporal_val;
                     }
                     last_infer_start_ms = now_ms();
-                    cadence.submitted(consumed_seq, local_capture_ms, pidx);
+                    cadence.submitted(consumed_seq, local_capture_ms, pidx, st.pair_policy == hexen::PairPolicy::Cadence);
                     const bool legacy_br = st.legacy_bridge.load(std::memory_order_relaxed);
                     const bool legacy_cp = st.legacy_async_copy.load(std::memory_order_relaxed);
                     const bool reuse_hist = (!legacy_cp) && st.reuse_published_history.load(std::memory_order_relaxed);
@@ -4658,7 +4714,7 @@ struct AsyncTeacherRunner {
                         inputs.swap(ready_inputs);
                         ready_out_gidx = out_gidx;
                         finished_pending_seq = consumed_seq;
-                        cadence.work = pair && !repeat ? now_ms() - last_infer_start_ms : 0;
+                        cadence.work = (pair || st.pair_policy == hexen::PairPolicy::Cadence) && !repeat ? now_ms() - last_infer_start_ms : 0;
                         if (pickup_ms.size() < 20000 && !repeat && local_capture_ms > 0)
                             pickup_ms.push_back(last_infer_start_ms - local_capture_ms);
                         ready_capture_ms = local_capture_ms;
@@ -4981,10 +5037,15 @@ struct SessionTelemetry {
     uint64_t pace_changes=0, pace_limited=0, pace_fast=0, pace_failures=0, repeats_drained=0;
     uint64_t grid_rejects=0, mismatch_rejects=0, invalid_rejects=0, reused_rejects=0;
     uint64_t reject_streak=0, max_reject_streak=0;
-    uint64_t recovered_pans=0;
+    uint64_t recovered_pans=0, blended_pans=0;
+    double recovered_weight=0;
     void record_alignment(const DisplayAlignment::Result& result,bool new_result) {
         if (result.accept) {
-            if (result.recovered) ++recovered_pans;
+            if (result.recovered) {
+                ++recovered_pans;
+                recovered_weight+=result.weight;
+                if (result.weight<1.f) ++blended_pans;
+            }
             reject_streak=0;
             return;
         }
@@ -5017,7 +5078,8 @@ struct SessionTelemetry {
         report["pacing"]={{"changes",pace_changes},{"limited",pace_limited},{"fast",pace_fast},
                           {"failures",pace_failures},{"repeat_drains",repeats_drained}};
         report["rejections"]={{"grid",grid_rejects},{"mismatch",mismatch_rejects},{"invalid",invalid_rejects},
-                              {"reused",reused_rejects},{"longest_run",max_reject_streak},{"recovered",recovered_pans}};
+                              {"reused",reused_rejects},{"longest_run",max_reject_streak},{"recovered",recovered_pans},
+                              {"blended",blended_pans},{"weight_sum",recovered_weight}};
         report["interval_unit"]="100 ns";
         auto distribution=[](const std::vector<double>& values) {
             return Json{{"n",values.size()},{"p50",percentile(values,.50)},{"p95",percentile(values,.95)}};
@@ -5256,7 +5318,8 @@ struct SessionTelemetry {
                 {"fast_host_pipeline", st.fast_host_pipeline.load(std::memory_order_relaxed)},
                 {"temporal_reprojection", st.temporal_reprojection},
                 {"local_motion", st.local_motion.load()},
-                {"pair_policy", st.pair_policy == hexen::PairPolicy::Always ? "fresh" :
+                {"pair_policy", st.pair_policy == hexen::PairPolicy::Cadence ? "cadence" :
+                                st.pair_policy == hexen::PairPolicy::Always ? "fresh" :
                                 st.pair_policy == hexen::PairPolicy::Off ? "off" : "auto"},
                 {"image", overlay_extras::image_json(st.image.load())},
                 {"foveation", overlay_extras::foveation_json(st.live_focus())},
@@ -5663,12 +5726,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     bool native = false, sync = false, hud_guard = false, local_motion = false;
                     overlay_extras::ImageTuning image{};
                     foveated::Settings foveation{};
+                    bool lens_only=false,lens_open=false;
                     bool same_infer_cfg(const FrameConfigKey& o) const {
                         return w == o.w && h == o.h && preset == o.preset && family == o.family &&
                                passes == o.passes && sync == o.sync && foveation.same_geometry(o.foveation);
                     }
                     bool operator==(const FrameConfigKey& o) const {
-                        return same_infer_cfg(o) && foveation==o.foveation && strength == o.strength && boost_idx == o.boost_idx &&
+                        return same_infer_cfg(o) && lens_only==o.lens_only && lens_open==o.lens_open && foveation==o.foveation && strength == o.strength && boost_idx == o.boost_idx &&
                                split_x == o.split_x && split_mode == o.split_mode && xray_mode == o.xray_mode &&
                                cursor_qx == o.cursor_qx && cursor_qy == o.cursor_qy &&
                                native == o.native && hud_guard == o.hud_guard && local_motion == o.local_motion && image == o.image;
@@ -5683,9 +5747,28 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                 int identical_streak = 0;
                 int last_sync_out_gidx = -1;
 
+                hexen::DeliveryWindow rates;
+                hexen::SyncWork sync_work;
+                auto publish_rates=[&]() {
+                    st.live_fps.store(rates.fps,std::memory_order_relaxed);
+                    st.live_fresh_hz.store(rates.fresh_hz,std::memory_order_relaxed);
+                    st.live_suppressed_pct.store(rates.rejected_pct,std::memory_order_relaxed);
+                };
                 double last_log_ms = now_ms();
                 uint64_t log_frames = 0;
                 double sum_pack = 0, sum_qnn = 0, sum_dec = 0, sum_comp = 0, sum_pres = 0, sum_tot = 0;
+
+                auto reset_stats=[&](double now) {
+                    rates={};
+                    sync_work={};
+                    st.live_sync_gop.store(0,std::memory_order_relaxed);
+                    publish_rates();
+                    st.live_npu_hz.store(0,std::memory_order_relaxed);
+                    last_npu_hz_ms=last_log_ms=now;
+                    last_pub_effects=pipe.published_effects_atomic.load(std::memory_order_relaxed);
+                    log_frames=0;
+                    sum_pack=sum_qnn=sum_dec=sum_comp=sum_pres=sum_tot=0.;
+                };
 
                 // A static desktop can stop delivering frames altogether.
                 // Count capture timeouts, repeated frames, and CPU-only view
@@ -5708,10 +5791,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     note_npu_idle();
                     const double tnow = now_ms();
                     if ((tnow - last_present_wall_ms) >= 600.0 && st.live_fps.load(std::memory_order_relaxed) != 0.0) {
-                        st.live_fps.store(0.0, std::memory_order_relaxed);
-                        log_frames = 0;
-                        last_log_ms = tnow;
-                        sum_pack = sum_qnn = sum_dec = sum_comp = sum_pres = sum_tot = 0.0;
+                        reset_stats(tnow);
                     }
                 };
 
@@ -5795,9 +5875,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         idle_timer.reset();
                         st.deadline_state.store(overlay_extras::DeadlineState::Burst, std::memory_order_relaxed);
                         if (changed) log_hex_ready(model->hex, model->engine);
-                        last_log_ms = now_ms();
-                        log_frames = 0;
-                        sum_pack = sum_qnn = sum_dec = sum_comp = sum_pres = sum_tot = 0.0;
+                        reset_stats(now_ms());
                         prev_src_sig.clear();
                         identical_streak = 0;
                         last_sync_out_gidx = -1;
@@ -5807,6 +5885,17 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     auto& hex = model->hex;
                     auto& engine = model->engine;
 
+                    // Preview overrides never mutate the user's full-screen selection.
+                    auto requested_preset=[&](bool preview) {
+                        if(!hex.is_unified) return 0;
+                        const auto& ladder=hex.unified_presets;
+                        const int selected=std::clamp(st.live_preset(),0,int(ladder.size())-1);
+                        return preview ? unified_panel::lens_preset(ladder,selected) : selected;
+                    };
+                    auto requested_passes=[&](bool preview) {
+                        if(preview) return hex.is_unified ? 1 : 2; // unified pairs already run both passes
+                        return std::clamp(st.passes.load(std::memory_order_relaxed),1,4);
+                    };
                     const bool was_calibrated=st.calibrated_idx.load()>=0;
                     if (model->governor.loaded() || was_calibrated)
                         model->select_calibration(st,cur_w,cur_h,threads);
@@ -5819,7 +5908,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                          st.deadline_hz.load(std::memory_order_relaxed) != hex.deadline_rate ||
                          // The deadline tracks the dispatched grid. Compare UI
                          // changes against the previous request, not that grid.
-                         st.live_preset() != prev_cfg_key.preset ||
+                         requested_preset(!st.enabled.load()) != prev_cfg_key.preset ||
                          !st.live_focus().same_geometry(prev_cfg_key.foveation))) {
                         hex.select_deadline_preset(-1, 0);
                         st.deadline_state.store(overlay_extras::DeadlineState::Burst, std::memory_order_relaxed);
@@ -5832,10 +5921,11 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         break;
                     }
 
-                    const bool active = st.enabled.load(std::memory_order_acquire) &&
+                    const bool active = st.needs_frames() &&
                                         st.should_capture.load(std::memory_order_acquire);
                     if (!active) {
                         if (was_active) {
+                            st.lens_feed.invalidate();
                             st.dcomp_ready.store(false);
                             attached_gen = 0;
                         }
@@ -5846,6 +5936,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         identical_streak = 0;
                         last_sync_out_gidx = -1;
                         if (was_active) {
+                            reset_stats(now_ms());
                             engine.reset_temporal();
                             was_active = false;
                         }
@@ -5909,7 +6000,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             const uint64_t parked_gen = st.target_generation.load(std::memory_order_acquire);
                             auto wake_pred = [&]() {
                                 return st.stop.load(std::memory_order_acquire) ||
-                                       (st.enabled.load(std::memory_order_acquire) &&
+                                       (st.needs_frames() &&
                                         st.should_capture.load(std::memory_order_acquire)) ||
                                        (st.target_generation.load(std::memory_order_acquire) != parked_gen) ||
                                        (st.active_family_idx.load(std::memory_order_acquire) != loaded_family_idx);
@@ -5945,7 +6036,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         synth_w = st.test_synth_w;
                         synth_h = st.test_synth_h;
                         if (!synth_src_ptr || synth_w < 16 || synth_h < 16) continue;
-                        if (!st.enabled.load(std::memory_order_acquire) || !st.should_capture.load(std::memory_order_acquire)) continue;
+                        if (!st.needs_frames() || !st.should_capture.load(std::memory_order_acquire)) continue;
                     }
 
                     // Re-attach capture whenever target HWND / Monitor / capture_mode changes
@@ -5977,10 +6068,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         st.monitor_mode.load(),want_cap_mode==int(CaptureBackend::Dxgi));
                     if (!using_test_synth && (gen != attached_gen || want_cap_mode != attached_cap_mode ||
                                               fast_window!=wgc.fast_interval)) {
+                        reset_stats(now_ms());
                         wgc.fast_interval=fast_window;
                         st.wgc_interval.store(-1);
                         if (st.dcomp_ready.exchange(false)) PostMessageW(st.overlay_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0);
                         has_valid_staging = has_latched_staging = first_present_committed = false;
+                        st.lens_feed.invalidate();
                         st.first_frame_ms.store(-1);
                         st.last_frame_at.store(0);
                         st.last_present_at.store(0);
@@ -6082,14 +6175,16 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     double wait_begin=0, wait_end=0, copy_at=0, mapped_at=0, present_at=0;
                     auto check_static_view_dirty = [&]() -> bool {
                         if (!has_valid_staging || !staging || cur_w < 16 || cur_h < 16 || !first_present_committed) return false;
-                        const int sm_now = st.split_mode.load(std::memory_order_relaxed);
-                        const int xm_now = st.xray_mode.load(std::memory_order_relaxed);
+                        const bool lens_only=!st.enabled.load();
+                        if(lens_only!=prev_cfg_key.lens_only || st.lens_feed.wanted.load()!=prev_cfg_key.lens_open ||
+                           (st.lens_feed.wanted.load() && !st.lens_feed.available.load()) ||
+                           (!lens_only && !st.dcomp_ready.load())) return true;
+                        const int sm_now = lens_only ? 0 : st.split_mode.load(std::memory_order_relaxed);
+                        const int xm_now = lens_only ? 0 : st.xray_mode.load(std::memory_order_relaxed);
                         const bool hg_now = st.hud_guard.load(std::memory_order_relaxed);
-                        const int pr_now = hex.is_unified
-                            ? std::clamp(st.live_preset(), 0, int(hex.unified_presets.size()) - 1)
-                            : 0;
+                        const int pr_now=requested_preset(lens_only);
                         const bool sync_cur = st.sync_mode.load(std::memory_order_relaxed);
-                        const int passes_cur = std::clamp(st.passes.load(std::memory_order_relaxed), 1, 4);
+                        const int passes_cur=requested_passes(lens_only);
                         if (prev_src_sig.empty() ||
                             st.snapshot_requested.load(std::memory_order_relaxed) ||
                             pr_now != prev_cfg_key.preset ||
@@ -6102,8 +6197,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             !(st.image.load() == prev_cfg_key.image) ||
                             !(st.live_focus() == prev_cfg_key.foveation) ||
                             (!sync_cur && st.local_motion.load() != prev_cfg_key.local_motion) ||
-                            st.strength_pct.load(std::memory_order_relaxed) != prev_cfg_key.strength ||
-                            st.boost_idx.load(std::memory_order_relaxed) != prev_cfg_key.boost_idx ||
+                            (!lens_only && (st.strength_pct.load(std::memory_order_relaxed) != prev_cfg_key.strength ||
+                                            st.boost_idx.load(std::memory_order_relaxed) != prev_cfg_key.boost_idx)) ||
                             st.native_mode.load(std::memory_order_relaxed) != prev_cfg_key.native) {
                             return true;
                         }
@@ -6144,7 +6239,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             if (rc < 0) {
                                 throw std::runtime_error("DesktopDup AcquireNextFrame lost (display mode/fullscreen change)");
                             }
-                            if (!st.enabled.load(std::memory_order_acquire) || !st.should_capture.load(std::memory_order_acquire)) {
+                            if (!st.needs_frames() || !st.should_capture.load(std::memory_order_acquire)) {
                                 dxgi_dup.release_frame();
                                 continue;
                             }
@@ -6248,7 +6343,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 sess_tel.dropped_captures+=dropped;
                             }
                             if (!frame) continue;
-                            if (!st.enabled.load(std::memory_order_acquire) || !st.should_capture.load(std::memory_order_acquire)) {
+                            if (!st.needs_frames() || !st.should_capture.load(std::memory_order_acquire)) {
                                 close_winrt(frame);
                                 continue;
                             }
@@ -6423,18 +6518,21 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         stage.age=age;
                         sess_tel.stages.push_back(stage);
                     };
-                    const int passes = std::clamp(st.passes.load(std::memory_order_relaxed), 1, 4);
-                    const int strength_pct_cur = st.strength_pct.load(std::memory_order_relaxed);
+                    const bool lens_only=!st.enabled.load();
+                    const int passes=requested_passes(lens_only);
+                    const int strength_pct_cur=lens_only ? 100 : st.strength_pct.load(std::memory_order_relaxed);
                     const float strength = float(strength_pct_cur) * (255.0f / 100.0f);
-                    const int boost_idx_cur = st.boost_idx.load(std::memory_order_relaxed);
-                    const float boost = st.boost.load(std::memory_order_relaxed);
+                    constexpr int intense=2;
+                    const int boost_idx_cur=lens_only ? intense : st.boost_idx.load(std::memory_order_relaxed);
+                    const float boost=lens_only ? kBoostCycle[intense] : st.boost.load(std::memory_order_relaxed);
                     const float temporal = st.temporal.load(std::memory_order_relaxed);
                     const bool use_native = st.native_mode.load(std::memory_order_relaxed);
                     const bool sync_now = st.sync_mode.load(std::memory_order_relaxed);
                     const bool local_motion = !sync_now && st.local_motion.load(std::memory_order_relaxed);
                     const bool recording = st.record_samples.load(std::memory_order_relaxed);
-                    const int split_mode_cur = std::clamp(st.split_mode.load(std::memory_order_relaxed), 0, 5);
-                    const int xray_mode_cur = std::clamp(st.xray_mode.load(std::memory_order_relaxed), 0, 2);
+                    const bool lens_open=lens_only && st.lens_feed.wanted.load();
+                    const int split_mode_cur = lens_only ? 0 : std::clamp(st.split_mode.load(std::memory_order_relaxed), 0, 5);
+                    const int xray_mode_cur = lens_only ? 0 : std::clamp(st.xray_mode.load(std::memory_order_relaxed), 0, 2);
                     const bool hud_guard_cur = st.hud_guard.load(std::memory_order_relaxed);
                     int cur_client_x = cw / 2;
                     int cur_client_y = ch / 2;
@@ -6458,9 +6556,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     pv.hud_guard = hud_guard_cur;
                     pv.image = st.image.load();
                     const overlay_extras::OverlayPostView* pv_ptr = pv.has_post_pass() || pv.image.active() ? &pv : nullptr;
-                    const int active_preset_cur = hex.is_unified
-                        ? std::clamp(st.live_preset(), 0, int(hex.unified_presets.size()) - 1)
-                        : 0;
+                    const int active_preset_cur=requested_preset(lens_only);
                     std::string active_preset_tag =
                         (hex.is_unified && active_preset_cur >= 0 && active_preset_cur < int(hex.unified_presets.size()))
                             ? hex.unified_presets[size_t(active_preset_cur)].id
@@ -6477,7 +6573,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         boost_idx_cur, split_x, passes, split_mode_cur, xray_mode_cur,
                         (split_mode_cur >= 4 ? (cur_client_x / 2) : -1),
                         (split_mode_cur == 5 ? (cur_client_y / 2) : -1),
-                        use_native, sync_now, hud_guard_cur, local_motion, pv.image, st.live_focus()
+                        use_native, sync_now, hud_guard_cur, local_motion, pv.image, st.live_focus(),lens_only,lens_open
                     };
                     if (!cur_cfg_key.same_infer_cfg(prev_cfg_key) || prev_src_sig.empty()) {
                         if (hex.is_unified && (engine.foveated_preset>=0 ||
@@ -6491,6 +6587,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         st.focus_height=ch;
                         st.pair_grids=engine.working_label;
                         st.pair_center=engine.density_label;
+                        st.protected_center=engine.protected_center();
                         st.pair_id=st.pair_grids.empty() ? "" : engine.working_pair.id;
                         st.pair_gop=st.pair_grids.empty() ? 0. : engine.working_pair.gop;
                         st.foveated_preset.store(engine.foveated_preset);
@@ -6588,7 +6685,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     if (!sync_now && cur_cfg_key.foveation.preview && !prev_cfg_key.foveation.preview)
                         pixels_unchanged=false;
                     const bool snap_pending = st.snapshot_requested.load(std::memory_order_relaxed);
-                    const bool frame_is_still = pixels_unchanged && (cur_cfg_key == prev_cfg_key) && !snap_pending;
+                    const bool frame_is_still = pixels_unchanged && (cur_cfg_key == prev_cfg_key) && !snap_pending &&
+                        (!lens_open || st.lens_feed.available.load()) && (lens_only || st.dcomp_ready.load() || using_test_synth);
                     const bool view_only_recompose = pixels_unchanged && !frame_is_still && first_present_committed && !recording;
                     if (frame_is_still) {
                         if (identical_streak < 1000) ++identical_streak;
@@ -6624,11 +6722,18 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             continue;
                         }
                     }
+                    // Publish only completed frames, after snapshots and diagnostic reads.
+                    auto publish_lens=[&] {
+                        if(!lens_open || !tr.valid || gen!=st.target_generation.load() || st.enabled.load()) return;
+                        const int count=hex.is_unified ? (engine.working(dispatched_preset).is_2x ? 2 : 1) : passes;
+                        st.lens_feed.publish(dst_bgra,cw,ch,tr.screen_x,tr.screen_y,count,boost);
+                    };
                     const bool reuse_sync_edit = !is_async_path && hex.is_unified &&
                         view_only_recompose && last_sync_out_gidx != -1;
 
                     // Decoupled Async Hexagon V81 Producer || Unblocked Native-FPS Display Loop (unified OR single-graph teacher).
                     if (is_async_path) {
+                        if (sync_work.inferences) sync_work={};
                         int cur_preset = active_preset_cur;
                         int out_gidx_for_cur = 0;
                         const bool want_recompose_existing = view_only_recompose && (pipe.disp_seq > 0);
@@ -6886,7 +6991,8 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         } else if (!shift_precomputed && (st.temporal_reprojection || local_motion)) aligned.accept = false;
                         comp_eng.compose_edit(eff_edit, eff_proxy, src_ptr, src_pitch,
                                               dst_bgra.data(), dst_pitch,
-                                              strength, boost, use_native, aligned.dx, aligned.dy, pool, split_x, pv_ptr, aligned.accept, aligned.motion);
+                                              strength, boost, use_native, aligned.dx, aligned.dy, pool, split_x,
+                                              pv_ptr, aligned.accept, aligned.motion);
                         if (st.snapshot_requested.exchange(false, std::memory_order_acq_rel)) {
                             if (split_mode_cur > 0) {
                                 std::vector<uint8_t> snap_enh(size_t(ch) * size_t(dst_pitch));
@@ -6918,7 +7024,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                             st.resume_snap_dst_bgra = dst_bgra;
                         }
-                        engine.inspect_foveation(cur_cfg_key.foveation,dst_bgra.data(),dst_pitch,pool,&pipe.disp_inputs);
+                        if(!lens_only) engine.inspect_foveation(cur_cfg_key.foveation,dst_bgra.data(),dst_pitch,pool,&pipe.disp_inputs);
                         const double t4 = now_ms();
 
                         pack_ms = ds_ms + front_ms;
@@ -6949,7 +7055,13 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
 
                         const double tp0 = now_ms();
                         HRESULT phr = S_OK;
-                        if (using_test_synth) {
+                        if (lens_only) {
+                            publish_lens();
+                            first_present_committed=true; // static frame reuse, no full-screen upload
+                            consecutive_recoveries=0;
+                            last_present_wall_ms=tp0;
+                            if(sess_enabled) present_at=tp0;
+                        } else if (using_test_synth) {
                             st.presented_frames.fetch_add(1, std::memory_order_relaxed);
                             first_present_committed = true;
                         } else {
@@ -6982,7 +7094,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                             if (phr == S_OK && gen == st.target_generation.load()) {
                                 st.last_present_at.store(now_ms());
-                                if (!first_present_committed) {
+                                if (!first_present_committed || !st.dcomp_ready.load()) {
                                     hr_check(dcomp_dev->Commit(), "DComp Commit FirstPresent");
                                     first_present_committed = true;
                                     st.presented_generation.store(gen);
@@ -6996,6 +7108,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         const double total_ms = tp1 - t_frame0;
                         pipe.prev_present_ms = tp1;
                         const double age_ms = (pipe.disp_capture_ms > 0.0) ? std::max(0.0, tp1 - pipe.disp_capture_ms) : total_ms;
+                        if (rates.observe(tp1,true,phr==S_OK,!aligned.accept,pipe.disp_seq,qnn_ms>0)) publish_rates();
                         if (gap_refresh && drain_only && got_new_ready && phr==S_OK) ++pipe.gap_presents;
                         if (phr==S_OK && !view_only_recompose && st.calibrated_idx.load()>=0)
                             model->governor.observe(tp1,age_ms,!aligned.accept);
@@ -7028,14 +7141,14 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             const double inv_s = 1.0 / double(log_frames);
                             const double avg_qnn = sum_qnn * inv_s;
                             const double avg_tot = sum_tot * inv_s;
-                            st.live_fps.store(double(log_frames) * 1000.0 / (tp1 - last_log_ms), std::memory_order_relaxed);
                             st.live_npu_ms.store(avg_qnn, std::memory_order_relaxed);
                             st.live_total_ms.store(avg_tot, std::memory_order_relaxed);
                             st.live_is_dxgi.store(active_is_dxgi, std::memory_order_relaxed);
                             const uint64_t cur_pub = pipe.published_effects_atomic.load(std::memory_order_relaxed);
                             const double dt_hz = (tp1 - last_npu_hz_ms) * 0.001;
                             if (dt_hz >= 0.45) {
-                                st.live_npu_hz.store(double(cur_pub - last_pub_effects) / dt_hz, std::memory_order_relaxed);
+                                st.live_sync_gop.store(0,std::memory_order_relaxed);
+                                st.live_npu_hz.store(double(cur_pub>=last_pub_effects ? cur_pub-last_pub_effects : cur_pub) / dt_hz, std::memory_order_relaxed);
                                 last_pub_effects = cur_pub;
                                 last_npu_hz_ms = tp1;
                             }
@@ -7044,7 +7157,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 prev_auto_preset_state = auto_now;
                                 auto_gov.reset();
                             }
-                            if (auto_now && st.calibrated_idx.load()<0 && hex.is_unified && !recording && !view_only_recompose) {
+                            if (!lens_only && auto_now && st.calibrated_idx.load()<0 && hex.is_unified && !recording && !view_only_recompose) {
                                 const int nxt_p = auto_gov.evaluate(hex.unified_presets, active_preset_cur, false,
                                                                     avg_qnn, avg_tot, tp1);
                                 if (nxt_p >= 0 && nxt_p != active_preset_cur) {
@@ -7054,15 +7167,17 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 }
                             }
                         }
-                        if (!quiet_logs && (tp1 - last_log_ms) >= 2500.0 && log_frames > 0) {
-                            const double inv = 1.0 / double(log_frames);
-                            const double fps = double(log_frames) * 1000.0 / (tp1 - last_log_ms);
-                            std::fprintf(stderr,
-                                         "[overlay] %dx%d %s [ASYNC/%s] | %.1f FPS | disp=%.2f ms (comp=%.2f pres=%.2f | npu: front=%.2f hex=%.2f back=%.2f)\n",
-                                         cw, ch, use_native ? "native" : "fast", active_is_dxgi ? "DXGI" : "WGC", fps,
-                                         sum_tot * inv, sum_comp * inv, sum_pres * inv,
-                                         sum_pack * inv, sum_qnn * inv, sum_dec * inv);
-                            std::fflush(stderr);
+                        if ((tp1 - last_log_ms) >= 2500.0 && log_frames > 0) {
+                            if (!quiet_logs) {
+                                const double inv = 1.0 / double(log_frames);
+                                const double fps = double(log_frames) * 1000.0 / (tp1 - last_log_ms);
+                                std::fprintf(stderr,
+                                             "[overlay] %dx%d %s [ASYNC/%s] | %.1f FPS | disp=%.2f ms (comp=%.2f pres=%.2f | npu: front=%.2f hex=%.2f back=%.2f)\n",
+                                             cw, ch, use_native ? "native" : "fast", active_is_dxgi ? "DXGI" : "WGC", fps,
+                                             sum_tot * inv, sum_comp * inv, sum_pres * inv,
+                                             sum_pack * inv, sum_qnn * inv, sum_dec * inv);
+                                std::fflush(stderr);
+                            }
                             last_log_ms = tp1;
                             log_frames = 0;
                             sum_pack = sum_qnn = sum_dec = sum_comp = sum_pres = sum_tot = 0.0;
@@ -7126,7 +7241,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                                 launch_snapshot_trio(src_ptr, src_pitch, dst_bgra.data(), dst_pitch, cw, ch, active_preset_tag);
                             }
                         }
-                        engine.inspect_foveation(cur_cfg_key.foveation,dst_bgra.data(),dst_pitch,pool);
+                        if(!lens_only) engine.inspect_foveation(cur_cfg_key.foveation,dst_bgra.data(),dst_pitch,pool);
                     } else for (int p = 0; p < passes; ++p) {
                         const uint8_t* cur_src = (p == 0) ? src_ptr : pass_bgra.data();
                         const int cur_pitch = (p == 0) ? src_pitch : dst_pitch;
@@ -7183,18 +7298,23 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                         if (cnt > 0) mean_abs_delta = acc / double(cnt);
                     }
 
-                    ctx->Unmap(staging.Get(), 0);
+                    if(!using_test_synth) ctx->Unmap(staging.Get(), 0);
 
                     const double tp0 = now_ms();
-                    {
+                    if (!lens_only) {
                         ComPtr<ID3D11Texture2D> back;
                         hr_check(swapchain->GetBuffer(0, IID_PPV_ARGS(back.GetAddressOf())), "GetBuffer(0)");
                         ctx->UpdateSubresource(back.Get(), 0, nullptr, dst_bgra.data(), UINT(dst_pitch), 0);
                     }
                     if (sess_enabled) present_at=now_ms();
-                    const HRESULT phr = swapchain->Present1(recording ? 0u : 1u, 0, &present_params);
+                    const HRESULT phr = lens_only ? S_OK : swapchain->Present1(recording ? 0u : 1u, 0, &present_params);
                     const double tp1 = now_ms();
-                    if (phr == DXGI_ERROR_WAS_STILL_DRAWING) {
+                    if (lens_only) {
+                        publish_lens();
+                        first_present_committed=true;
+                        consecutive_recoveries=0;
+                        last_present_wall_ms=tp1;
+                    } else if (phr == DXGI_ERROR_WAS_STILL_DRAWING) {
                         st.present_busy.fetch_add(1, std::memory_order_relaxed);
                     } else if (phr == DXGI_STATUS_OCCLUDED) {
                         st.present_occluded.fetch_add(1, std::memory_order_relaxed);
@@ -7213,9 +7333,9 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             hr_check(dcomp_dev->Commit(), "DComp Commit Unocclude");
                         }
                     }
-                    if (phr == S_OK && gen == st.target_generation.load()) {
+                    if (!lens_only && phr == S_OK && gen == st.target_generation.load()) {
                         st.last_present_at.store(now_ms());
-                        if (!first_present_committed) {
+                        if (!first_present_committed || !st.dcomp_ready.load()) {
                             hr_check(dcomp_dev->Commit(), "DComp Commit FirstPresent");
                             first_present_committed = true;
                             st.presented_generation.store(gen);
@@ -7227,6 +7347,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     const double pres_ms = tp1 - tp0;
                     if (phr==S_OK && !view_only_recompose && st.calibrated_idx.load()>=0)
                         model->governor.observe(tp1,total_ms,false);
+                    if (rates.observe(tp1,false,phr==S_OK,false,0,!reuse_sync_edit && qnn_ms>0)) publish_rates();
                     if (frame_deadline && !reuse_sync_edit && !engine.reused_sync_first_only && qnn_ms > 0 && phr == S_OK)
                         st.deadline_state.store(hex.observe_deadline(frame_deadline, tp0 - t_frame0, qnn_ms),
                                                 std::memory_order_relaxed);
@@ -7247,6 +7368,15 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     ++log_frames;
                     sum_pack += pack_ms; sum_qnn += qnn_ms; sum_dec += dec_ms;
                     sum_comp += comp_ms; sum_pres += pres_ms; sum_tot += total_ms;
+                    if (qnn_ms>0 && !reuse_sync_edit) {
+                        double work=st.fallback_gop.load(std::memory_order_relaxed);
+                        if (hex.is_unified) {
+                            const auto& pr=engine.working(dispatched_preset);
+                            work=engine.reused_sync_first_only && pr.is_2x && !pr.is_tile_ref ?
+                                hex.unified_graphs[pr.pass2_idx].gop : pr.gop;
+                        }
+                        sync_work.add(qnn_ms,work);
+                    }
                     if (!view_only_recompose && (log_frames == 1 || force_sync_preset)) {
                         st.live_npu_ms.store(qnn_ms, std::memory_order_relaxed);
                         st.live_total_ms.store(total_ms, std::memory_order_relaxed);
@@ -7254,13 +7384,12 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                     }
                     if ((tp1 - last_log_ms) >= 500.0 && log_frames > 0) {
                         const double inv_s = 1.0 / double(log_frames);
-                        const double fps_now = double(log_frames) * 1000.0 / (tp1 - last_log_ms);
+                        st.live_sync_gop.store(sync_work.mean_gop(),std::memory_order_relaxed);
                         const double avg_qnn = sum_qnn * inv_s;
                         const double avg_tot = sum_tot * inv_s;
-                        st.live_fps.store(fps_now, std::memory_order_relaxed);
-                        st.live_npu_hz.store(fps_now, std::memory_order_relaxed);
+                        st.live_npu_hz.store(sync_work.hz(tp1-last_log_ms), std::memory_order_relaxed);
                         if (!view_only_recompose) {
-                            st.live_npu_ms.store(avg_qnn, std::memory_order_relaxed);
+                            st.live_npu_ms.store(sync_work.mean_ms(), std::memory_order_relaxed);
                             st.live_total_ms.store(avg_tot, std::memory_order_relaxed);
                         }
                         st.live_is_dxgi.store(active_is_dxgi, std::memory_order_relaxed);
@@ -7269,7 +7398,7 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             prev_auto_preset_state = auto_now;
                             auto_gov.reset();
                         }
-                        if (auto_now && st.calibrated_idx.load()<0 && hex.is_unified && !recording) {
+                        if (!lens_only && auto_now && st.calibrated_idx.load()<0 && hex.is_unified && !recording) {
                             const int nxt_p = auto_gov.evaluate(hex.unified_presets, active_preset_cur, true,
                                                                 avg_qnn, avg_tot, tp1);
                             if (nxt_p >= 0 && nxt_p != active_preset_cur) {
@@ -7279,16 +7408,19 @@ void run_worker(OverlayState& st, const fs::path& hexagon_dir, int threads, bool
                             }
                         }
                     }
-                    if (!quiet_logs && (tp1 - last_log_ms) >= 2500.0 && log_frames > 0) {
-                        const double inv = 1.0 / double(log_frames);
-                        const double fps = double(log_frames) * 1000.0 / (tp1 - last_log_ms);
-                        std::fprintf(stderr,
-                                     "[overlay] %dx%d %s [SYNC/%s] | %.1f FPS | total=%.2f ms (pack=%.2f qnn=%.2f dec=%.2f comp=%.2f pres=%.2f)\n",
-                                     cw, ch, use_native ? "native" : "fast640", active_is_dxgi ? "DXGI" : "WGC", fps,
-                                     sum_tot * inv, sum_pack * inv, sum_qnn * inv, sum_dec * inv, sum_comp * inv, sum_pres * inv);
-                        std::fflush(stderr);
+                    if ((tp1 - last_log_ms) >= 2500.0 && log_frames > 0) {
+                        if (!quiet_logs) {
+                            const double inv = 1.0 / double(log_frames);
+                            const double fps = double(log_frames) * 1000.0 / (tp1 - last_log_ms);
+                            std::fprintf(stderr,
+                                         "[overlay] %dx%d %s [SYNC/%s] | %.1f FPS | total=%.2f ms (pack=%.2f qnn=%.2f dec=%.2f comp=%.2f pres=%.2f)\n",
+                                         cw, ch, use_native ? "native" : "fast640", active_is_dxgi ? "DXGI" : "WGC", fps,
+                                         sum_tot * inv, sum_pack * inv, sum_qnn * inv, sum_dec * inv, sum_comp * inv, sum_pres * inv);
+                            std::fflush(stderr);
+                        }
                         last_log_ms = tp1;
                         log_frames = 0;
+                        sync_work={};
                         sum_pack = sum_qnn = sum_dec = sum_comp = sum_pres = sum_tot = 0.0;
                     }
                 }
@@ -8003,6 +8135,10 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
                     row[x * 4 + 3] = 255;
                 }
             }
+            // Seed the UI selection before the worker loads its context, as
+            // in the player. A slow load must not overwrite a preview test.
+            st.num_presets.store(int(hex.unified_presets.size()));
+            st.active_preset_idx.store(hex.default_preset_idx);
             Json preset_mat = Json::object();
             std::atomic<uint64_t> dummy_npu2{0};
             for (int pidx = 0; pidx < int(hex.unified_presets.size()); ++pidx) {
@@ -8323,7 +8459,17 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
     // Phase 2: Live Monitor-wide capture mode (WDA_EXCLUDEFROMCAPTURE, full display resolution)
     // Keep floating Control Panel visible across BOTH live monitor capture AND Phase 2b still-image quiescence!
     unified_panel::OverlayControlPanel test_panel;
-    test_panel.create(oc.hInstance, {}, {}, {}, true, 24, 24, nullptr);
+    unified_panel::PanelHooks lens_hooks;
+    lens_hooks.lens_feed=&st.lens_feed;
+    lens_hooks.get_enabled=[&st] { return st.enabled.load(); };
+    st.lens_feed.changed=[ov_hwnd] { PostMessageW(ov_hwnd, WM_OVERLAY_APPLY_STATE, 0, 0); };
+    // Start on the first (single-pass) rung. The preview must be a pair
+    // without rewriting the model, strength or Boost used by the screen.
+    const int requested_before=st.active_preset_idx.exchange(0);
+    const auto saved_boost=st.boost.load();
+    const auto saved_strength=st.strength_pct.load();
+    const auto initial_presents=st.presented_frames.load();
+    test_panel.create(oc.hInstance, {}, {}, std::move(lens_hooks), true, 24, 24, nullptr);
     st.panel_ptr = &test_panel;
     {
         std::lock_guard<std::mutex> g(st.lock);
@@ -8331,12 +8477,79 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
     }
     st.monitor_mode.store(true);
     st.native_mode.store(false);
-    st.enabled.store(true);
     st.target_generation.fetch_add(1);
+    sync_overlay_window(st);
+    const bool open_start_ok=!st.enabled.load() && st.lens_feed.wanted.load() &&
+        st.should_capture.load() && !IsWindowVisible(ov_hwnd);
+    // Exercise the actual lens button, including layout and capture wakeup.
+    auto toggle_lens=[&] {
+        RECT button{};
+        if (!test_panel.find_button("Lens",button)) return;
+        LPARAM pt=MAKELPARAM(button.left+5,button.top+5);
+        SendMessageW(test_panel.hwnd(),WM_LBUTTONDOWN,MK_LBUTTON,pt);
+        SendMessageW(test_panel.hwnd(),WM_LBUTTONUP,0,pt);
+        sync_overlay_window(st);
+    };
+    const auto lens_start=now_ms();
+    unified_panel::LensFeed::Sample lens_sample;
+    while (!st.stop.load() && (!st.lens_feed.read(lens_sample) || st.npu_calls.load()<npu_before_bypass+2) && now_ms()-lens_start<5000.)
+        pump_until(0,40);
+    const bool lens_only_ok=bool(lens_sample.pixels) && st.npu_calls.load()>=npu_before_bypass+2 &&
+        lens_sample.passes==2 && lens_sample.boost==1.75f &&
+        !IsWindowVisible(ov_hwnd) && !st.enabled.load() && !st.dcomp_ready.load() &&
+        initial_presents==st.presented_frames.load();
+    auto check_stacking=[&] {
+        const auto start=st.stacking_repairs;
+        for(int i=0;i<10;++i) sync_overlay_window(st);
+        return st.stacking_repairs-start;
+    };
+    const auto lens_repairs=check_stacking();
+    toggle_lens(); // 1x -> 3x
+    const auto before_large=lens_sample.sequence;
+    const auto large_start=now_ms();
+    while(!st.stop.load() && now_ms()-large_start<3000.) {
+        pump_until(0,40);
+        if(st.lens_feed.read(lens_sample) && lens_sample.sequence>before_large+1) break;
+    }
+    const bool lens_large_ok=st.lens_feed.wanted.load() && st.lens_feed.available.load() &&
+        lens_sample.sequence>before_large && !st.enabled.load() && !IsWindowVisible(ov_hwnd) &&
+        st.presented_frames.load()==initial_presents;
+
+    // Only the transparent corner of the bounding box touches the monitor.
+    // Keep the request active and verify the worker parks until glass returns.
+    TargetRect display{};
+    { std::lock_guard<std::mutex> g(st.lock); display=st.rect; }
+    const int corner_x=display.screen_x+display.width-8;
+    const int corner_y=display.screen_y+display.height-8;
+    st.lens_feed.request({corner_x,corner_y,corner_x+666,corner_y+338});
+    sync_overlay_window(st);
+    pump_until(0,350);
+    const auto corner_calls=st.npu_calls.load();
+    pump_until(0,250);
+    const bool lens_corner_idle_ok=st.lens_feed.wanted.load() && !st.should_capture.load() &&
+        !st.lens_feed.available.load() && st.npu_calls.load()==corner_calls;
+    toggle_lens(); // 3x -> off
+    pump_until(0,350);
+    const auto parked_calls=st.npu_calls.load();
+    pump_until(0,250);
+    const bool lens_parked_ok=!st.should_capture.load() && !st.lens_feed.wanted.load() &&
+        parked_calls==st.npu_calls.load();
+    toggle_lens();
+    const auto reopen_start=now_ms();
+    while (!st.stop.load() && !st.lens_feed.available.load() && now_ms()-reopen_start<5000.)
+        pump_until(0,40);
+    const bool lens_reopen_ok=st.lens_feed.available.load() && !st.enabled.load();
+    const bool lens_settings_ok=st.active_preset_idx.load()==0 && st.boost.load()==saved_boost &&
+        st.strength_pct.load()==saved_strength;
+    st.active_preset_idx.store(requested_before);
+    // Switch while a real preview is visible without resetting capture.
+    st.enabled.store(true);
     sync_overlay_window(st);
     st.notify_worker();
     auto ph_monitor_fast = collect_phase(5, 18, 8000.0);
 
+    const bool auto_fold_ok=!st.lens_feed.wanted.load() && !st.lens_feed.available.load();
+    const auto full_repairs=check_stacking();
     bool panel_zorder_ok = (IsWindowVisible(ov_hwnd) != FALSE);
     for (int zt = 0; zt < 10; ++zt) {
         sync_overlay_window(st);
@@ -8487,8 +8700,8 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
                     frame.focus==settings) return true;
             }
             matrix_results["switch_timeouts"].push_back({{"preset",preset},{"sync",sync},
-                {"pair",foveated::name(settings.pair)},{"expected",expected},{"preview",settings.preview},
-                {"outline",settings.outline},{"offset",settings.x}});
+                {"pair",foveated::name(settings.pair)},{"expected",expected},{"preview",int(settings.preview)},
+                {"outline",int(settings.outline)},{"offset",settings.x}});
             return false;
         };
         foveated::Settings f{true};
@@ -8616,6 +8829,18 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
         {"still_window_700ms_extra_npu_calls", still_window_extra_npu},
         {"still_monitor_700ms_extra_presents", still_extra_presents},
         {"still_monitor_700ms_extra_npu_calls", still_extra_npu},
+        {"open_start_ok",open_start_ok},
+        {"auto_fold_ok",auto_fold_ok},
+        {"lens_reopen_ok",lens_reopen_ok},
+        {"lens_settings_ok",lens_settings_ok},
+        {"lens_large_ok",lens_large_ok},
+        {"lens_corner_idle_ok",lens_corner_idle_ok},
+        {"lens_passes",lens_sample.passes},
+        {"lens_boost",lens_sample.boost},
+        {"lens_stack_repairs",lens_repairs},
+        {"full_stack_repairs",full_repairs},
+        {"lens_only_ok",lens_only_ok},
+        {"lens_parked_ok",lens_parked_ok},
         {"panel_zorder_above_effect_ok", panel_zorder_ok},
         {"clickthrough_styles_ok", clickthrough_ok},
         {"wda_exclude_from_capture_ok", exclude_ok},
@@ -8662,7 +8887,8 @@ int run_self_test(const fs::path& hexagon_dir, const fs::path& out_json, int thr
         deterministic_still_output_ok &&
         still_image_stable_ok &&
         image_recompose_ok && focus_roundtrip_ok &&
-        panel_zorder_ok &&
+        open_start_ok && lens_large_ok && lens_corner_idle_ok && lens_reopen_ok && lens_settings_ok && auto_fold_ok && lens_only_ok && lens_parked_ok && panel_zorder_ok &&
+        lens_repairs==0 && full_repairs==0 &&
         title_auto_attach_ok &&
         npu_during_bypass == 0 &&
         npu_re_bypass == 0 &&
@@ -9390,6 +9616,28 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
         const double async_cadence_fps = job.value("async_cadence_fps", 0.0);
         const double source_fps = job.value("source_fps", 60.0);
         const double npu_latency_ms = job.value("npu_latency_ms", 17.3);
+        // Matched comparison: all policies see exactly the same completed
+        // correction, original image, and delivery time. No image files emitted.
+        const auto pan_reference=job.value("pan_reference",std::string{});
+        const bool study=!pan_reference.empty();
+        struct Trial {
+            pan::Mode mode;
+            pipeline::Quality quality;
+            int rejected=0, recovered=0, blended=0;
+            double weights=0;
+        };
+        std::vector<Trial> trials;
+        if (study) {
+            if (W!=pipeline::Quality::width || H!=pipeline::Quality::height || !local_motion ||
+                !(async_cadence_fps>0 && source_fps>0 && npu_latency_ms>0) || job.at("frames").size()<2)
+                throw std::runtime_error("Pan comparison requires 2880x1800, fixed Async timing and Local motion");
+            const auto pixels=read_bytes(pan_reference);
+            for (auto mode:{pan::Mode::Off,pan::Mode::Legacy,pan::Mode::Scaled,pan::Mode::Blend,pan::Mode::Combined,pan::Mode::Guarded}) {
+                auto& trial=trials.emplace_back();
+                trial.mode=mode;
+                trial.quality.init(pixels,job.at("frames").size());
+            }
+        }
 
         const auto foveation = overlay_extras::read_foveation(job);
         engine.set_foveation(requested,async_cadence_fps<=0,1,foveation);
@@ -9416,7 +9664,7 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
         int fidx = 0;
         for (const auto& fj : job.at("frames")) {
             const fs::path in_p = fj.at("in_bgra").get<std::string>();
-            const fs::path out_p = fj.at("out_bgra").get<std::string>();
+            const fs::path out_p = study ? fs::path{} : fs::path(fj.at("out_bgra").get<std::string>());
             {
                 std::ifstream ifs(in_p, std::ios::binary | std::ios::ate);
                 if (!ifs || size_t(ifs.tellg()) != frame_bytes) {
@@ -9426,6 +9674,12 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
                 ifs.read(reinterpret_cast<char*>(src_buf.data()), std::streamsize(frame_bytes));
             }
             if (reset_per_frame) engine.reset_temporal();
+#ifdef HEXEN_FIDELITY
+            if (fj.contains("previous")) {
+                const auto prefix=fj.at("previous").get<std::string>();
+                eo.trace_previous(read_bytes(prefix+".proxy"),read_bytes(prefix+".edit"));
+            }
+#endif
 
             double p_ms = 0, q_ms = 0, d_ms = 0, c_ms = 0, bridge_ms = 0;
             std::atomic<uint64_t> npu_c{0};
@@ -9467,19 +9721,57 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
                 eo.downsample_proxy(src_buf.data(), pitch, cur_proxy, pool);
                 if (chosen) {
                     used_src_idx = chosen->src_idx;
-                    aligned = alignment.align(eo, chosen->proxy, chosen->edit, cur_proxy,
-                                              local_motion, pool, true);
-                    const double t0 = now_ms();
-                    eo.compose_edit(chosen->edit, chosen->proxy, src_buf.data(), pitch,
-                                    dst_buf.data(), pitch, strength, boost, use_native,
-                                    aligned.dx, aligned.dy, pool, 0, tuning, aligned.accept, aligned.motion);
-                    c_ms = now_ms() - t0;
+                    if (study) {
+                        for (auto& trial:trials) {
+                            alignment.pan_mode=trial.mode;
+                            auto a=alignment.align(eo,chosen->proxy,chosen->edit,cur_proxy,true,pool,false);
+                            eo.compose_edit(chosen->edit,chosen->proxy,src_buf.data(),pitch,dst_buf.data(),pitch,
+                                strength*a.weight,boost,use_native,a.dx,a.dy,pool,0,tuning,a.accept,a.motion);
+                            trial.quality.measure(dst_buf.data(),fidx);
+                            if (!a.accept) ++trial.rejected;
+                            if (a.recovered) { ++trial.recovered; trial.weights+=a.weight; }
+                            if (a.weight<1.f) ++trial.blended;
+                        }
+                    } else {
+                        aligned = alignment.align(eo, chosen->proxy, chosen->edit, cur_proxy,
+                                                  local_motion, pool, true);
+                        const double t0 = now_ms();
+                        eo.compose_edit(chosen->edit, chosen->proxy, src_buf.data(), pitch,
+                                        dst_buf.data(), pitch, strength, boost, use_native,
+                                        aligned.dx, aligned.dy, pool, 0, tuning, aligned.accept, aligned.motion);
+                        c_ms = now_ms() - t0;
+                    }
                     scheduled.erase(scheduled.begin(), scheduled.begin() + (chosen - scheduled.data()));
                 } else {
                     std::memcpy(dst_buf.data(), src_buf.data(), frame_bytes);
+                    for (auto& trial:trials) trial.quality.measure(dst_buf.data(),fidx);
                 }
             }
 
+#ifdef HEXEN_FIDELITY
+            if (fj.contains("trace")) {
+                if (pr.is_2x || async_cadence_fps>0 || study)
+                    throw std::runtime_error("Collect tensor traces only in synchronous 1x replay");
+                const auto prefix=fj.at("trace").get<std::string>();
+                auto write=[&](const char* suffix,const void* ptr,size_t size) {
+                    std::ofstream out(fs::path(prefix+suffix),std::ios::binary);
+                    if (!out.write(reinterpret_cast<const char*>(ptr),size))
+                        throw std::runtime_error("Trace write failed");
+                };
+                auto& slot=eo.slot(0);
+                write(".input",hex.unified_in_ptr(out_gidx,slot),eo.in_elems()*2);
+                write(".raw",hex.unified_out_ptr(out_gidx,slot),eo.out_elems()*2);
+                write(".proxy",slot.proxy.data(),slot.proxy.size()*4);
+                write(".edit",slot.edit_grid.data(),slot.edit_grid.size()*4);
+                write(".alpha",eo.trace_alpha.data(),eo.trace_alpha.size()*4);
+                write(".history",&eo.trace_history,1);
+            }
+#endif
+            if (study) {
+                job_frames.push_back({{"edit_src_idx",used_src_idx},{"npu_calls",npu_c.load()}});
+                ++fidx;
+                continue;
+            }
             if (out_p.has_parent_path()) fs::create_directories(out_p.parent_path());
             {
                 std::ofstream ofs(out_p, std::ios::binary);
@@ -9503,11 +9795,20 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
             });
             ++fidx;
         }
+        Json comparison=Json::object();
+        for (const auto& t:trials) {
+            const auto& q=t.quality;
+            comparison[pan::name(t.mode)]={{"samples",q.count},{"rejected",t.rejected},
+                {"recovered",t.recovered},{"blended",t.blended},{"weight_sum",t.weights},
+                {"center",double(q.center)/q.centers},{"rim",double(q.rim)/q.edges},
+                {"temporal",double(q.change)/((q.count-1)*pipeline::Quality::samples)}};
+        }
         results.push_back({
             {"name", jname},
             {"preset", hex.unified_presets[requested].id},
             {"working_preset", pr.id},
             {"center_grids",engine.density_label},
+            {"protected_center",engine.protected_center()},
             {"foveation", overlay_extras::foveation_json(foveation)},
             {"legacy_bridge", legacy_br},
             {"boost", boost},
@@ -9517,6 +9818,7 @@ int run_render_batch(const fs::path& hexagon_dir, const fs::path& spec_path, int
             {"async_cadence_fps", async_cadence_fps},
             {"frames", job_frames},
         });
+        if (study) results.back()["pan_comparison"]=std::move(comparison);
     }
     Json rep = {{"status", "ok"}, {"width", W}, {"height", H}, {"jobs", results}};
     const std::string out_rep = spec.value("report_json", std::string(""));
@@ -9544,7 +9846,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
                                bool use_preset_polling = false, bool sync_mode = false, int deadline_hz = 0,
                                bool temporal_reprojection = false, float temporal = 0.30f, bool local_motion = false,
                                hexen::PairPolicy pair_policy = hexen::PairPolicy::Auto,
-                               foveated::Settings focus = {}, const fs::path& reference = {}, bool pan_recovery=false) {
+                               foveated::Settings focus = {}, const fs::path& reference = {}, pan::Mode pan_mode=pan::Mode::Off) {
     const int W = 2880, H = 1800, pitch = W * 4;
     const size_t frame_bytes = size_t(H) * size_t(pitch);
     std::vector<std::vector<uint8_t>> frames;
@@ -9635,7 +9937,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
     if (deadline_hz) hex.select_deadline_preset(pidx, deadline_hz);
 
     AsyncTeacherRunner pipe;
-    pipe.alignment.pan_recovery=pan_recovery;
+    pipe.alignment.pan_mode=pan_mode;
     if (start_on && !sync_mode) {
         pipe.start_unified(hex, st, engine, 2);
     }
@@ -9915,7 +10217,7 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
                                                pipe.cur_proxy_copy, local_motion, pool, true);
             } else if (!shift_precomputed && (temporal_reprojection || local_motion)) aligned.accept = false;
             comp_eng.compose_edit(eff_edit, eff_proxy, src_ptr, pitch,
-                                  dst_bgra.data(), pitch, 255.0f, boost, native_mode,
+                                  dst_bgra.data(), pitch, 255.0f*aligned.weight, boost, native_mode,
                                   aligned.dx, aligned.dy, pool, 0, nullptr, aligned.accept, aligned.motion);
             comp_ms = now_ms() - tc0;
             const double tp1 = now_ms();
@@ -9934,7 +10236,8 @@ int run_bench_sustained_replay(const fs::path& hexagon_dir, const fs::path& fram
 
     if (h_wait_timer) CloseHandle(h_wait_timer);
     Json async_stats = pipe.telemetry_json();
-    async_stats["pan_recovery"]=pipe.alignment.pan_recovery;
+    async_stats["pan_recovery"]=pan_mode!=pan::Mode::Off;
+    async_stats["pan_mode"]=pan::name(pan_mode);
     pipe.shutdown();
     tel.write_report(out_json, st, hex, W, H, sync_mode ? nullptr : &async_stats);
     std::fprintf(stderr, "[overlay] Sustained replay benchmark done -> %s (%.1f s, npu_calls=%llu)\n",
@@ -11715,6 +12018,42 @@ int run_verify_energy_candidates(const fs::path& hexagon_dir, const std::string&
         return all_ok ? 0 : 1;
     }
 
+    if (mode == "lift_equiv") {
+        // Compare the actual U16 boundary on every installed grid. Neither
+        // tensor leaves the process, and the default inputs are synthetic.
+        std::vector<std::string> names;
+        const auto frames = load_bgra_frames_list(frames_list_path, raw_frame_path, W, H, names);
+        returnal_fast::ThreadPool pool(threads);
+        auto hex = std::make_unique<HexagonSession>(hexagon_dir, 1000, -1);
+        auto engine = std::make_unique<AnyStudentEngine>(*hex);
+        engine->configure(W,H);
+        if (!hex->is_unified || engine->unified_engines.empty() ||
+            engine->unified_engines.size()!=hex->unified_graphs.size())
+            throw std::runtime_error("lift_equiv requires a unified model");
+        Json grids=Json::array();
+        bool ok=true;
+        const auto count=std::min<size_t>(frames.size(),8);
+        for(size_t i=0;i<engine->unified_engines.size();++i) {
+            auto& grid=*engine->unified_engines[i];
+            std::vector<uint16_t> ref(grid.in_elems()), fast(grid.in_elems());
+            std::vector<float> proxy;
+            uint64_t diff=0;
+            for(size_t f=0;f<count;++f) {
+                grid.downsample_proxy(frames[f].data(),pitch,proxy,pool);
+                grid.set_fast_npu_lift(false);
+                grid.run_front_from_proxy(grid.slot(0),proxy,ref.data(),pool);
+                grid.set_fast_npu_lift(true);
+                grid.run_front_from_proxy_nocopy(grid.slot(0),proxy,fast.data(),pool);
+                for(size_t j=0;j<ref.size();++j) diff+=ref[j]!=fast[j];
+            }
+            ok = ok && count && !ref.empty() && !diff;
+            grids.push_back({{"graph",hex->unified_graphs[i].name},
+                             {"codes",count*ref.size()},{"different",diff}});
+        }
+        write_json_out(Json{{"mode",mode},{"frames",count},{"grids",grids},{"all_checks_passed",ok}});
+        return ok ? 0 : 1;
+    }
+
     if (mode == "e5_e6_equiv") {
         std::vector<std::string> fnames;
         auto frames = load_bgra_frames_list(frames_list_path, raw_frame_path, W, H, fnames);
@@ -12130,6 +12469,7 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
         st.hud_guard.store(true);
         st.auto_preset.store(false);
         st.deadline_hz.store(90);
+        st.folded_strips.store(3); // restart must restore only the ticker fold
         st.current_app_exe = "returnal-win64-shipping.exe";
         st.foveation.store(foveated::Settings{true,58,62,-4,6,true,true,foveated::Pair::Mixed});
         st.current_app_pinned = true;
@@ -12153,11 +12493,17 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
             const auto p_np = overlay_extras::AppProfileEntry::from_json(loaded_prefs["app_profiles"]["notepad.exe"]);
             apply_app_profile(st, "notepad.exe", p_np);
             const bool bypassed = !st.enabled.load() && st.deadline_hz.load() == 0;
+            st.startup_bypass=true;
+            apply_app_profile(st, "returnal-win64-shipping.exe", p_ret);
+            save_overlay_prefs(st);
+            const bool start_ok=!st.enabled.load() && loaded_prefs.value("folded_strips",0)==2 &&
+                st.app_profiles.at(st.current_app_exe).enabled;
+            st.startup_bypass=false;
             apply_app_profile(st, "returnal-win64-shipping.exe", p_ret);
             const bool restored = st.enabled.load() && st.hud_guard.load() &&
                                   (std::fabs(st.boost.load() - 1.75f) < 1e-3f) &&
                                   (st.active_preset_idx.load() == pidx);
-            roundtrip_ok = bypassed && restored && st.deadline_hz.load() == 90 &&
+            roundtrip_ok = start_ok && bypassed && restored && st.deadline_hz.load() == 90 &&
                 st.foveation.load()==foveated::Settings{true,58,62,-4,6,false,false,foveated::Pair::Mixed} && !p_np.foveation.enabled;
             // An explicit attention comparison must survive an app change
             // and leave the original model and ladder selection on disk.
@@ -12205,7 +12551,7 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
         GetWindowDisplayAffinity(pnl.hwnd(), &panel_affinity);
         const bool timer_stopped_hidden = !pnl.is_timer_active();
         pnl.toggle_compact();
-        const bool compact_ok = pnl.panel_width()==284 && pnl.panel_height()==224;
+        const bool compact_ok = pnl.panel_width()==284 && pnl.panel_height()==246;
         pnl.set_mini_mode(true);
         mini_w = pnl.panel_width();
         mini_h = pnl.panel_height();
@@ -12383,7 +12729,7 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
                        (x1_std > 4.0) && (x2_cyan_ao > 500) && (x2_amber_bounce > 500);
 
     // -------------------------------------------------------------------------
-    // Feature #7: Cursor-Tracking Split Wipe & 360x360 Neural Loupe (+ X-Ray Loupe)
+    // Feature #7: Cursor-Tracking Split Wipe & sheared hexagonal Neural Loupe (+ X-Ray Loupe)
     // -------------------------------------------------------------------------
     const int cx_w = 960;
     std::vector<uint8_t> out_cursor(frame_bytes, 0), out_loupe(frame_bytes, 0), out_xloupe(frame_bytes, 0);
@@ -12414,8 +12760,8 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
             } else if (x > sx_cur) {
                 if (dc[o] != ep[o] || dc[o + 1] != ep[o + 1] || dc[o + 2] != ep[o + 2]) ++cw_diff;
             }
-            const bool strictly_in = (x > 1440 - 180 + 2 && x < 1440 + 180 - 2 && y > 900 - 180 + 2 && y < 900 + 180 - 2);
-            const bool strictly_out = (x < 1440 - 180 - 2 || x > 1440 + 180 + 2 || y < 900 - 180 - 2 || y > 900 + 180 + 2);
+            const bool strictly_in = overlay_extras::SpeedHex::row(1440,y-900,176).contains(x);
+            const bool strictly_out = !overlay_extras::SpeedHex::row(1440,y-900,184).contains(x);
             if (strictly_in) {
                 if (dl[o] != ep[o] || dl[o + 1] != ep[o + 1] || dl[o + 2] != ep[o + 2]) ++loupe_in_diff;
                 if (dx[o] != hp[o] || dx[o + 1] != hp[o + 1] || dx[o + 2] != hp[o + 2]) ++xloupe_in_diff;
@@ -12515,19 +12861,6 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
             const std::string sig_off2 = pnl.debug_paint_signature();
             f9_checkbox_ok = after_first && !after_second && (sig_off != sig_on) && (sig_off == sig_off2);
         }
-        RECT rate_rc{}, toggle_rc{};
-        if (pnl.find_deadline_rect(rate_rc, true) && pnl.find_deadline_rect(toggle_rc, false)) {
-            auto click = [&](const RECT& rc) {
-                SendMessageW(pnl.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON,
-                             MAKELPARAM((rc.left + rc.right)/2, (rc.top + rc.bottom)/2));
-            };
-            click(rate_rc);
-            const bool changed = test_hz == 72 && pnl.debug_paint_signature() != sig_off;
-            click(toggle_rc);
-            const bool off = test_hz == 0;
-            click(toggle_rc);
-            deadline_controls_ok = changed && off && test_hz == 72 && !sync_state.load();
-        }
         auto press=[&](const char* label) {
             RECT r{};
             if (!pnl.find_button(label,r)) return false;
@@ -12536,8 +12869,25 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
             SendMessageW(pnl.hwnd(),WM_LBUTTONUP,0,pos);
             return true;
         };
+        if (!press("Tools")) throw std::runtime_error("Tools tab missing");
+        const auto before_rate=pnl.debug_paint_signature();
+        RECT rate_rc{}, toggle_rc{};
+        if (pnl.find_deadline_rect(rate_rc, true) && pnl.find_deadline_rect(toggle_rc, false)) {
+            auto click = [&](const RECT& rc) {
+                SendMessageW(pnl.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON,
+                             MAKELPARAM((rc.left + rc.right)/2, (rc.top + rc.bottom)/2));
+            };
+            click(rate_rc);
+            const bool changed = test_hz == 72 && pnl.debug_paint_signature() != before_rate;
+            click(toggle_rc);
+            const bool off = test_hz == 0;
+            click(toggle_rc);
+            deadline_controls_ok = changed && off && test_hz == 72 && !sync_state.load();
+        }
         if (!press("Fovea") || !press(">") || panel_preset!=1 || !press("<") || panel_preset!=0 ||
             !press("Foveated NR") || !focus.enabled ||
+            !press("1x 384") || focus.single!=foveated::Single::Grid384 ||
+            !press("1x 320") || focus.single!=foveated::Single::Grid320 ||
             !press("Balanced") || focus.pair!=foveated::Pair::Balanced ||
             !press("Local motion") || !motion_flag || !press("Mixed") ||
             focus.pair!=foveated::Pair::Balanced || !press("Sync") ||
@@ -12545,6 +12895,7 @@ int run_test_overlay_features(const fs::path& hexagon_dir, const fs::path& frame
             !press("Fast") || focus.pair!=foveated::Pair::Fast ||
             !press("Center width") || focus.width==60 || !press("Pass 1") || focus.preview!=1 ||
             !press("P1") || focus.outline!=1 || !press("Reset center and views") ||
+            focus.single!=foveated::Single::Grid320 || !press("1x Step") ||
             focus.pair!=foveated::Pair::Fast || !press("1x only") ||
             !(focus==foveated::Settings{true}) || !press("Foveated NR") || focus.enabled)
             throw std::runtime_error("Foveated NR panel controls failed");
@@ -12863,7 +13214,7 @@ int wmain(int argc, wchar_t** argv) {
     bool has_native_arg = false;
     bool sync_mode = false;
     bool has_sync_arg = false;
-    bool start_on = argc != 1;
+    bool start_on = false, explicit_start = false;
     bool always_visible = false;
     bool show_menu = argc != 1;
     bool tray_mode = argc == 1;
@@ -12882,7 +13233,7 @@ int wmain(int argc, wchar_t** argv) {
     std::string init_preset;
     foveated::Settings replay_focus{};
     fs::path replay_reference;
-    bool replay_pan_recovery=false;
+    auto replay_pan_recovery=pan::Mode::Off;
     int strength_pct = 100;
     bool has_strength_arg = false;
     float boost = 1.0f;
@@ -12997,7 +13348,8 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-fast-npu-lift") fast_npu_lift = false;
             else if (arg == L"--no-synth-pan") no_synth_pan = true;
             else if (arg == L"--replay-reference") replay_reference=need();
-            else if (arg == L"--replay-pan-recovery") replay_pan_recovery=true;
+            else if (arg == L"--replay-pan-recovery") replay_pan_recovery=pan::Mode::Legacy;
+            else if (arg == L"--replay-pan-mode") replay_pan_recovery=pan::parse(utf8_from_wide(need()));
             else if (arg == L"--replay-center") {
                 const int size=std::stoi(need());
                 if (size<20 || size>75) throw std::runtime_error("Center must be 20..75");
@@ -13020,13 +13372,12 @@ int wmain(int argc, wchar_t** argv) {
             else if (arg == L"--no-relax-idle-power") relax_idle_power = false;
             else if (arg == L"--session-log") session_log_path = need();
             else if (arg == L"--session-seconds") session_seconds = std::max(0, std::stoi(need()));
-            else if (arg == L"--start-off" || arg == L"--start-bypass") start_on = false;
+            else if (arg == L"--start-off" || arg == L"--start-bypass") { start_on = false; explicit_start = true; }
             else if (arg == L"--tray") {
                 tray_mode = true;
-                start_on = false;
                 show_menu = false;
             }
-            else if (arg == L"--start-on") start_on = true;
+            else if (arg == L"--start-on") { start_on = true; explicit_start = true; }
             else if (arg == L"--always-visible") always_visible = true;
             else if (arg == L"--hide-menu" || arg == L"--no-menu") show_menu = false;
             else if (arg == L"--show-menu") show_menu = true;
@@ -13043,6 +13394,7 @@ int wmain(int argc, wchar_t** argv) {
             }
             else if (arg == L"--early-refresh") early_refresh = true;
             else if (arg == L"--no-early-refresh") early_refresh = false;
+            else if (arg == L"--fresh-cadence") pair_policy = hexen::PairPolicy::Cadence;
             else if (arg == L"--fresh-pair") pair_policy = hexen::PairPolicy::Always;
             else if (arg == L"--no-fresh-pair") pair_policy = hexen::PairPolicy::Off;
             else if (arg == L"--local-motion" || arg == L"--no-local-motion") {
@@ -13197,13 +13549,13 @@ int wmain(int argc, wchar_t** argv) {
         if (!render_batch_spec.empty()) {
             return run_render_batch(hexagon_dir, render_batch_spec, threads);
         }
-        if (replay_pan_recovery && (bench_replay_list.empty() || !local_motion || sync_mode))
+        if (replay_pan_recovery!=pan::Mode::Off && (bench_replay_list.empty() || !local_motion || sync_mode))
             throw std::runtime_error("--replay-pan-recovery requires Async Local motion replay");
         if (!bench_replay_list.empty()) {
             const int secs = (session_seconds > 0) ? session_seconds : 60;
             return run_bench_sustained_replay(hexagon_dir, bench_replay_list, session_log_path,
                                               secs, threads, init_preset, boost, native_mode,
-                                              start_on, max_npu_hz, relax_idle_power, legacy_bridge,
+                                              !explicit_start || start_on, max_npu_hz, relax_idle_power, legacy_bridge,
                                               legacy_async_copy, rpc_polling_us, temporal_sigmoid_skip,
                                               reuse_published_history, park_bypass, no_synth_pan,
                                               replay_hz, warmup_seconds,
@@ -13275,6 +13627,7 @@ int wmain(int argc, wchar_t** argv) {
                 if (!has_split_arg) split_mode = std::clamp(pj.value("split_mode", 0), 0, 5);
                 if (!has_mini_arg) mini_panel = pj.value("mini_panel", mini_panel);
                 st.compact_panel.store(pj.value("compact_panel",false));
+                st.folded_strips.store(unified_panel::startup_folds(pj.value("folded_strips",0)));
                 st.image.store(overlay_extras::read_image(pj));
                 st.foveation.store(overlay_extras::read_foveation(pj));
                 if (!has_hud_arg) hud_guard = pj.value("hud_guard", hud_guard);
@@ -13290,6 +13643,9 @@ int wmain(int argc, wchar_t** argv) {
             } catch (...) {}
         }
 
+        // Timed measurements still exercise the effect unattended.
+        if (!explicit_start && !tray_mode && !session_log_path.empty() && session_seconds>0) start_on=true;
+        st.startup_bypass=!start_on;
         st.enabled.store(start_on);
         st.native_mode.store(native_mode);
         st.sync_mode.store(sync_mode);
@@ -13371,13 +13727,21 @@ int wmain(int argc, wchar_t** argv) {
             }
 
             unified_panel::PanelHooks hooks;
+            st.lens_feed.changed=[ov_hwnd] { PostMessageW(ov_hwnd,WM_OVERLAY_APPLY_STATE,0,0); };
+            hooks.lens_feed=&st.lens_feed;
+            hooks.folded_strips=st.folded_strips.load();
+            hooks.save_folds=[&st](int flags) {
+                st.folded_strips.store(flags);
+                save_overlay_prefs(st);
+            };
             hooks.get_enabled = [&st]() { return st.enabled.load(std::memory_order_relaxed); };
             hooks.set_enabled = [&st](bool v) {
+                st.startup_bypass=false;
                 st.enabled.store(v, std::memory_order_release);
                 st.tray.refresh();
                 sync_overlay_window(st);
                 st.notify_worker();
-                log_status(st, v ? "Enabled (UI)" : "Bypassed - NPU paused (UI)");
+                log_status(st, v ? "Enabled (UI)" : "Full-screen effect off (UI)");
             };
             hooks.get_sync = [&st]() { return st.sync_mode.load(std::memory_order_relaxed); };
             hooks.get_deadline = [&st]() { return st.deadline_hz.load(std::memory_order_relaxed); };
@@ -13508,12 +13872,10 @@ int wmain(int argc, wchar_t** argv) {
                 st.live_hwinfo_sources.store(st.power_meter.hwinfo_sources(), std::memory_order_relaxed);
                 st.live_npu_watts.store(nw, std::memory_order_relaxed);
                 st.live_soc_watts.store(sw, std::memory_order_relaxed);
-                if (nw < 0 && sw < 0) {
-                    SYSTEM_POWER_STATUS status{};
-                    const bool ok = GetSystemPowerStatus(&status) != FALSE;
-                    st.live_ac.store(ok && status.ACLineStatus <= 1 ? int(status.ACLineStatus) : -1);
-                    st.live_battery.store(ok && status.BatteryLifePercent <= 100 ? int(status.BatteryLifePercent) : -1);
-                }
+                SYSTEM_POWER_STATUS status{};
+                const bool ok = GetSystemPowerStatus(&status) != FALSE;
+                st.live_ac.store(ok && status.ACLineStatus <= 1 ? int(status.ACLineStatus) : -1);
+                st.live_battery.store(ok && status.BatteryLifePercent <= 100 ? int(status.BatteryLifePercent) : -1);
             };
             hooks.get_family = [&st]() { return st.active_family_idx.load(std::memory_order_relaxed); };
             hooks.set_family = [&st](int idx) {
@@ -13546,6 +13908,8 @@ int wmain(int argc, wchar_t** argv) {
             hooks.get_telemetry = [&st]() {
                 unified_panel::PanelTelemetry t;
                 t.fps = st.live_fps.load(std::memory_order_relaxed);
+                t.fresh_hz=st.live_fresh_hz.load(std::memory_order_relaxed);
+                t.suppressed_pct=st.live_suppressed_pct.load(std::memory_order_relaxed);
                 t.npu_ms = st.live_npu_ms.load(std::memory_order_relaxed);
                 t.npu_hz = st.live_npu_hz.load(std::memory_order_relaxed);
                 t.deadline_state = st.deadline_state.load(std::memory_order_relaxed);
@@ -13584,15 +13948,17 @@ int wmain(int argc, wchar_t** argv) {
                     t.height=st.focus_height;
                     t.pair_grids = st.pair_grids;
                     t.pair_center = st.pair_center;
+                    t.protected_center = st.protected_center;
                     const int pidx = t.foveated_preset>=0 ? t.foveated_preset : st.live_preset();
                     if (pidx >= 0 && pidx < int(st.presets.size()) && st.presets[size_t(pidx)].gop > 0.0) {
                         gop = t.pair_grids.empty() ? st.presets[size_t(pidx)].gop : st.pair_gop;
                     }
                 }
+                const double measured=st.live_sync_gop.load(std::memory_order_relaxed);
+                if (measured>0) gop=measured;
                 if (gop > 0.0) {
-                    if (t.npu_ms > 0.1) t.active_tops = gop / t.npu_ms;
-                    const double hz = (t.npu_hz > 0.1) ? t.npu_hz : t.fps;
-                    if (hz > 0.1) t.sustained_tops = gop * hz * 0.001;
+                    if (t.npu_ms > 0.1 && t.npu_hz>0.1) t.active_tops = gop / t.npu_ms;
+                    if (t.npu_hz > 0.1) t.sustained_tops = gop * t.npu_hz * 0.001;
                 }
                 t.toast_text = st.get_active_toast();
                 return t;

@@ -1,5 +1,22 @@
 # Preset B attention scheduling on Hexagon V81
 
+## Input quantization on Oryon
+
+The fast NEON lift for both model families still evaluates the scaled FP32 value with a fused multiply-add. It now converts to unsigned 32-bit with nearest-even rounding (`FCVTNU`) and narrows with unsigned saturation (`UQXTN`). This removes explicit rounding and two clamps per four lanes. Use `--no-fast-npu-lift` for the reference path.
+
+On ARM64, `tests/lift_quant.cpp` checks all 65,536 FP16 encodings at seven scale and zero-point combinations, including half-integer ties. All 458,752 codes matched. A synthetic 2880 × 1800 render comparison also matched all 204 candidate frame hashes on A and B, including repeat runs, first-pass foveation, Dense and mixed sampling.
+
+| Preset B working grids | CPU bridge before (ms) | After (ms) |
+| --- | ---: | ---: |
+| 320 → 384 | 0.566 | 0.502 |
+| 384 → 512 | 0.814 | 0.735 |
+| 384 → 640 | 1.116 | 1.024 |
+| 320 → 640, first pass foveated | 1.116 | 0.998 |
+
+Each row is the median of two run medians per executable, reversing order in the second round. Each run used 14 frames with the first timing discarded, Native, eight threads and boost 1.35. Other graphs were compiling during this test. These times cover CPU work between QNN calls. An independent trial of cached byte permutations did not consistently improve the 640 path and was dropped.
+
+To check the complete input tensor for each graph in a private bundle, run the native overlay with `--config <bundle> --threads 8 --verify-energy-candidates lift_equiv results/lift.json`. The built-in eight synthetic frames matched the independent reference lift on all five grids in each family, totaling 327,680,000 U16 codes with zero differences. The report contains per-grid counts only.
+
 ## Main build
 
 The default [sync deadline policy](NPU_DEADLINES.md) uses a

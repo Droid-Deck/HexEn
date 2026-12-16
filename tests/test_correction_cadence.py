@@ -15,7 +15,7 @@ class CorrectionCadenceTests(unittest.TestCase):
                       overall=dict(suppressed_edits=5), async_handoff=dict(local_motion_frames=1))
         with self.assertRaisesRegex(RuntimeError, "cadence"):
             verify_replay_mode("pair_auto",report)
-        for arm,policy in (("pair_auto","auto"),("pair_control","off"),("pair_fresh","fresh")):
+        for arm,policy in (("pair_cadence","cadence"),("pair_auto","auto"),("pair_control","off"),("pair_fresh","fresh")):
             report["config"]["pair_policy"] = policy
             verify_replay_mode(arm,report)
             with self.assertRaisesRegex(RuntimeError, "cadence"):
@@ -71,6 +71,28 @@ int main() {
         assert(!hexen::fast_capture(mode,false,true,false));
         assert(!hexen::fast_capture(mode,false,false,true));
     }
+    hexen::SyncWork work;
+    work.add(0,500);
+    assert(work.mean_ms()==0 && work.hz(500)==0 && work.mean_gop()==0);
+    work.add(30,600);  // both passes
+    work.add(20,400);  // pass one cached
+    work.add(0,600);   // both cached
+    assert(work.hz(500)==4 && work.mean_ms()==25 && work.mean_gop()==500);
+    hexen::DeliveryWindow rates;
+    assert(!rates.observe(1,true,true,true,1,true));    // stale publication
+    assert(!rates.observe(101,true,true,false,1,true)); // first accepted use
+    assert(!rates.observe(201,true,true,false,1,true)); // repeated display
+    assert(!rates.observe(301,true,false,false,2,true));// not presented
+    assert(!rates.observe(401,true,true,false,2,false));// cached computation
+    assert(rates.observe(501,true,true,false,3,true));
+    assert(rates.fps==10 && rates.fresh_hz==4 && rates.rejected_pct==20);
+    assert(rates.observe(1001,true,true,false,3,true));
+    assert(rates.fps==2 && rates.fresh_hz==0 && rates.rejected_pct==0);
+    assert(!rates.observe(1101,false,true,false,0,true)); // Sync restarts window
+    assert(rates.observe(1601,false,true,false,0,true));
+    assert(rates.fresh_hz==4);
+    assert(!rates.observe(2601,false,true,false,0,true));
+    assert(rates.fps==0 && rates.fresh_hz==0);
     hexen::SlowCapture slow;
     assert(slow.remaining(0)==0);
     for(int i=1;i<=25;++i) {
@@ -117,6 +139,26 @@ int main() {
     assert(!c.stable);
     c.submitted(8,196,8);
     assert(!c.stable);
+    // 30 ms service on a 120 Hz input. Just under four frame intervals.
+    hexen::CorrectionCadence slow_graph;
+    for (int i=1;i<=5;++i)
+        slow_graph.submitted(i*4,i*4*8.33,8,true);
+    slow_graph.work=30.1;
+    const double t=23*8.33;
+    assert(slow_graph.fresh_wait_ms(23,t,8,t+5.4)>3);
+    assert(slow_graph.fresh_wait_ms(23,t,8,t+5.4)<=5.5);
+    assert(slow_graph.fresh_wait_ms(23,t,8,t+9)==0);
+    assert(slow_graph.fresh_wait_ms(23,t,9,t+5)==0);
+    assert(slow_graph.fresh_wait_ms(23,t+2,8,t+6)==0);
+    assert(slow_graph.fresh_wait_ms(22,t,8,t+6)==0);
+    assert(slow_graph.fresh_wait_ms(23,t,8,t)==0);
+    slow_graph.work=26;
+    assert(slow_graph.fresh_wait_ms(23,t,8,t+5)==0);
+    slow_graph.work=30;
+    slow_graph.cooldown=2;
+    assert(slow_graph.fresh_wait_ms(23,t,8,t+5)==0);
+    slow_graph.submitted(29,29*8.33,8,true);
+    assert(!slow_graph.stable);
 }
 """)
             subprocess.run([compiler,"-std=c++17","-static" if os.name=="nt" else "-O2",

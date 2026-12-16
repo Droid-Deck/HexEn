@@ -155,7 +155,7 @@ Portable r6 keeps Async, 2× and tiled still-image presets on their usual grids.
 - **`Ctrl+Alt+F5`** (or click top **Model Family** tabs): Hot-swap live between **Preset B ↔ Preset A ↔ User `models\*` Bundles** without losing game window capture.
 - **`Ctrl+Alt+PgUp` / `Ctrl+Alt+PgDn`**: Step UP / DOWN through all `1×` and `2×` presets live (`0.0 ms` switch).
 - **`Ctrl+Alt+2`**: Quick toggle between **`1×` ↔ `2×`** pass look.
-- **Ctrl+Alt+C** cycles through Off, 50%, 25%, 75%, cursor wipe and loupe. Clear **Preview input** before comparing the original with the enhancement.
+- **Ctrl+Alt+C** cycles through Off, 50%, 25%, 75%, cursor wipe and loupe. Choose **Preview → Output** before comparing the original with the enhancement.
 - **Ctrl+Alt+S** switches between Sync and Async. Choose Async for Local motion. To combine it with foveation, use a 2× First pass mode in portable r8. Tiled 4K stills always run synchronously.
 - **`Ctrl+Alt+F8`**: Toggle Enhancement ON / Bypass (`0%` NPU when bypassed).
 - **`Ctrl+Alt+F7`**: Toggle Fast Surface-Match FP16 Bilinear ↔ Native 4-Tap 3-Channel FP16 RGB-JBU.

@@ -54,6 +54,25 @@ def trial(times, p95=12, spill=100, energy=None):
 
 
 class TestStripSearch(unittest.TestCase):
+    def test_compile_order_changes_only_finalization(self):
+        from scripts.verify_qnn_order import compile_order
+        session = dict(graphs=[dict(name=f"g_{w}", graph=f"graphs/g_{w}",
+                                    graph_options=dict(dlbc=w!=320, opt_level=3))
+                               for w in (320,384,448,512,640)],
+                       bench_chains=[["g_384","g_640"]])
+        original = copy.deepcopy(session)
+        changed = compile_order(session)
+        self.assertEqual(session, original)
+        self.assertEqual(changed["graphs"], session["graphs"][-1:]+session["graphs"][:-1])
+        self.assertEqual(changed["bench_chains"], session["bench_chains"])
+        for priority in [("g_384","g_640"), ("g_640","g_384")]:
+            order = compile_order(session,priority)
+            self.assertEqual([g["name"] for g in order["graphs"]], [*priority,"g_320","g_448","g_512"])
+            self.assertEqual(session,original)
+        for bad in [changed,dict(graphs=[]),dict(graphs=session["graphs"]*2)]:
+            with self.assertRaises(ValueError):
+                compile_order(bad)
+
     def test_repartition_preserves_encodings_and_tail(self):
         nodes, ts = fixture()
         with tempfile.TemporaryDirectory() as d:
@@ -99,6 +118,13 @@ class TestStripSearch(unittest.TestCase):
         self.assertEqual(tune.DEFAULT_TARGETS, ("b384", "a512"))
         self.assertEqual(tune.opt_level("a640"), 2)
         self.assertEqual(tune.opt_level("b640"), 3)
+        self.assertEqual(tune.opt_level("a384"), 3)
+        self.assertEqual(tune.plans("a384")["e7d4"], {"b00": 7, "b70": 4})
+        for target, decoder in [("a384","b70"), ("b640","b30")]:
+            schedules = tune.npu_ffn.schedules(target)
+            self.assertEqual(schedules["stock"], {})
+            for n in (16,32):
+                self.assertEqual(schedules[f"merge{n}"], {"ffn":{"tiles":{decoder:n},"merge":True}})
         self.assertEqual(tune.opt_level("b512"), 3)
         self.assertEqual(tune.opt_level("b448"), 3)
         self.assertEqual(tune.plans("b448")["e4d5"], {"b00": 4, "b30": 5})

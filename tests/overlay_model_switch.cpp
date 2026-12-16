@@ -320,6 +320,11 @@ static void check_display_controls(const fs::path& root) {
     require_switch(state.image.load()==T{},"reset failed");
     click("Swap A/B");
     require_switch(state.image.load()==selected,"stored tuning lost");
+    const auto guard=find("Highlight guard");
+    SendMessageW(panel.hwnd(),WM_RBUTTONDOWN,MK_RBUTTON,MAKELPARAM(guard.left+12,guard.top+9));
+    auto expected=selected;
+    expected.highlights=0;
+    require_switch(state.image.load()==expected,"single-slider reset changed unrelated controls");
     SendMessageW(panel.hwnd(),WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(r.left+2,r.top+2));
     apply_app_profile(state,"next.exe",overlay_extras::AppProfileEntry{});
     SendMessageW(panel.hwnd(),WM_LBUTTONUP,0,MAKELPARAM(r.right,r.top));
@@ -398,7 +403,7 @@ static void check_pan_recovery() {
     for (int n=0;n<24;++n) {
         for (auto& v:ref) v=noise();
         for (auto& v:cur) v=noise();
-        require_switch(!engine.align_display(ref,cur,dx,dy,true,true,&recovered) &&
+        require_switch(!engine.align_display(ref,cur,dx,dy,true,pan::Mode::Legacy,&recovered) &&
                        !recovered && !dx && !dy,"pan recovery accepted an unrelated scene");
         const int sx=n&1 ? 5 : -5, sy=n&2 ? -3 : 3;
         for (int y=4;y<h-4;++y) for (int x=6;x<w-6;++x)
@@ -409,13 +414,13 @@ static void check_pan_recovery() {
             for(int c=0;c<3;++c) cur[(y*w+x)*3+c]=noise();
         }
         if (engine.align_display(ref,cur,dx,dy,true)) continue;
-        require_switch(engine.align_display(ref,cur,dx,dy,true,true,&recovered) &&
+        require_switch(engine.align_display(ref,cur,dx,dy,true,pan::Mode::Legacy,&recovered) &&
                        recovered && dx==sx && dy==sy,"verified pan not recovered");
         ++recoveries;
     }
     require_switch(recoveries>0,"pan test did not exercise recovery");
     cur.clear();
-    require_switch(!engine.align_display(ref,cur,dx,dy,true,true,&recovered) && !recovered,
+    require_switch(!engine.align_display(ref,cur,dx,dy,true,pan::Mode::Legacy,&recovered) && !recovered,
                    "pan recovery accepted an incomplete proxy");
 }
 

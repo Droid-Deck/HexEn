@@ -8,6 +8,9 @@
 namespace foveated {
 
 // The pair policy is a separate opt-in. Existing 1x profiles stay uniform on 2x.
+enum class Single : uint8_t { Step, Grid384, Grid320 };
+inline constexpr const char* single_names[] = {"step","384","320"};
+inline const char* name(Single s) { return single_names[static_cast<unsigned>(s)]; }
 enum class Pair : uint8_t { Off, First, Balanced, Dense, Both, Mixed, Fast };
 inline constexpr const char* policies[] = {"off","first","balanced","dense","both","mixed","fast"};
 inline const char* name(Pair p) { return policies[static_cast<unsigned>(p)]; }
@@ -22,8 +25,13 @@ struct Settings {
     bool enabled = false;
     uint8_t width = 60, height = 60;
     int8_t x = 0, y = 0;
-    uint8_t preview = 0, outline = 0; // preview 0=output, 1/2=input. Outline uses pass bits.
-    Pair pair = Pair::Off;
+    uint8_t preview:4, outline:4; // preview 0=output, 1/2=input. Outline uses pass bits.
+    Single single;
+    Pair pair;
+
+    constexpr Settings(bool on=false,uint8_t w=60,uint8_t h=60,int8_t dx=0,int8_t dy=0,
+                       uint8_t view=0,uint8_t lines=0,Pair p=Pair::Off,Single grid=Single::Step)
+        : enabled(on),width(w),height(h),x(dx),y(dy),preview(view),outline(lines),single(grid),pair(p) {}
 
     static int limit(int size) { return (100 - size) / 2 - 2; }
     void normalize() {
@@ -34,7 +42,7 @@ struct Settings {
     }
     bool same_geometry(const Settings& b) const {
         return enabled == b.enabled && (!enabled ||
-            (width == b.width && height == b.height && x == b.x && y == b.y && pair == b.pair));
+            (width == b.width && height == b.height && x == b.x && y == b.y && pair == b.pair && single == b.single));
     }
     bool operator==(const Settings& b) const {
         return same_geometry(b) && preview == b.preview && outline == b.outline;
@@ -91,15 +99,27 @@ struct Axis {
     }
 };
 
+// Reserve at least 3/8 of the original samples outside the protected span.
+// With a 512 -> 320 reduction this limits the protected axis to 40%.
+// Compute each axis after aspect fitting, so unused padding costs no detail.
+inline int protected_span(int requested,int ref,int work) {
+    return std::min(requested, (8*work-3*ref)*100/(5*ref));
+}
+
 struct Layout {
     Axis x,y;
-    bool build(int w,int h,int rw,int rh,int gw,int gh,Settings s,bool dense=false) {
+    bool build(int w,int h,int rw,int rh,int gw,int gh,Settings s,bool dense=false,bool fixed_grid=false) {
         if (w<16 || h<16 || gw<16 || gh<16 || gw>=rw || gh>=rh ||
-            (dense ? (gw*4<rw*3 || gh*4<rh*3 || s.width>65 || s.height>65) :
+            (fixed_grid ? (gw*8<rw*5 || gh*8<rh*5) :
+             dense ? (gw*4<rw*3 || gh*4<rh*3 || s.width>65 || s.height>65) :
                      (gw*5<rw*4 || gh*5<rh*4))) return false;
         s.normalize();
         const int fw=std::min(rw,int(std::lround(double(w)*rh/h)));
         const int fh=std::min(rh,int(std::lround(double(h)*rw/w)));
+        if (fixed_grid) {
+            s.width=protected_span(s.width,fw,gw);
+            s.height=protected_span(s.height,fh,gh);
+        }
         return x.build(fw,gw,s.width,s.x) && y.build(fh,gh,s.height,s.y);
     }
 };
@@ -188,10 +208,24 @@ int resolve(const Presets& presets,const Engines& engines,int selected,bool sync
     const auto& ref=presets[selected];
     if (ref.is_tile_ref || ref.is_2x) return -1;
     auto size=[&](int i){return Grid{engines[i]->grid_w(),engines[i]->grid_h()};};
-    int best=smaller(presets,size,ref.pass1_idx);
+    const Grid large=size(ref.pass1_idx);
+    const bool fixed=s.single!=Single::Step;
+    int best=-1;
+    if (fixed) {
+        // Never approximate an explicit request with a different working grid.
+        if (large.w!=448 && large.w!=512) return -1;
+        const int target=s.single==Single::Grid384 ? 384 : 320;
+        for (int i=0;i<int(presets.size());++i) {
+            const auto& p=presets[i];
+            if (!p.is_2x && !p.is_tile_ref && size(p.pass1_idx).w==target) {
+                best=i;
+                break;
+            }
+        }
+    } else best=smaller(presets,size,ref.pass1_idx);
     if (best<0) return -1;
-    Grid large=size(ref.pass1_idx),small=size(presets[best].pass1_idx);
-    return layout.build(w,h,large.w,large.h,small.w,small.h,s) ? best : -1;
+    Grid small=size(presets[best].pass1_idx);
+    return layout.build(w,h,large.w,large.h,small.w,small.h,s,false,fixed) ? best : -1;
 }
 
 } // namespace foveated

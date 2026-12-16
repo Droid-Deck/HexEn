@@ -147,7 +147,7 @@ def prepare(folder, args, launch):
     return listing,reference
 
 
-def measure(arm, args, listing, reference, launch, sampler):
+def measure(arm, args, listing, reference, launch, sampler, pan_mode=None):
     from scripts.benchmark_sustained_session import correction_energy
     report = listing.parent/"session.json"
     cmd = ["--bench-sustained-replay",listing,"--replay-reference",reference,
@@ -157,7 +157,12 @@ def measure(arm, args, listing, reference, launch, sampler):
            "--warmup-seconds",str(args.warmup),"--replay-hz",str(args.hz),"--no-synth-pan",
            "--replay-foveation",arm.pair,"--replay-center",str(arm.center),
            "--max-npu-hz",str(arm.cap),"--local-motion" if arm.motion else "--no-local-motion"]
-    if args.pan_recovery:
+    cadence = pan_mode == "cadence"
+    if cadence:
+        cmd.append("--fresh-cadence")
+    elif pan_mode and pan_mode != "auto":
+        cmd.extend(["--replay-pan-mode", pan_mode])
+    elif args.pan_recovery:
         cmd.append("--replay-pan-recovery")
     if args.reproject:
         cmd.append("--temporal-reprojection")
@@ -175,18 +180,52 @@ def measure(arm, args, listing, reference, launch, sampler):
             or cfg["native_mode"]!=args.native or cfg["foveation"]["width"]!=arm.center
             or data["fidelity"]["samples"]!=metrics["overlay_presents_ok"]):
         raise ValueError("Replay settings or sample counts differed from request")
-    if bool((data.get("async_handoff") or {}).get("pan_recovery")) != args.pan_recovery:
+    expected = "off" if args.compare_cadence else pan_mode or ("legacy" if args.pan_recovery else "off")
+    handoff = data.get("async_handoff") or {}
+    if args.compare_cadence and cfg.get("pair_policy") != pan_mode:
+        raise ValueError("Requested cadence policy did not run")
+    actual = (data.get("async_handoff") or {}).get("pan_mode", "off")
+    if actual != expected:
         raise ValueError("Replay pan recovery setting changed")
     rails = correction_energy(data,sampler.snapshot_samples())["rails"]
     ac = (data.get("power_source") or {}).get("ac_line_status", 255)
     if any(r.get("ac") is not None and r["ac"] != ac for r in rails.values()):
         raise ValueError("Power source changed during measurement")
-    return dict(arm=asdict(arm), key=data["pipeline_key"], work=cfg["foveated_preset"] or arm.preset,
+    return dict(arm=asdict(arm), pan_mode=actual, cadence=cfg.get("pair_policy"),
+                fresh_age=metrics.get("fresh_age_p95_ms"), pickup=handoff.get("pickup_ms_p95"), waits=handoff.get("pair_waits"), hits=handoff.get("pair_hits"),
+                wait_ms=handoff.get("pair_wait_ms"), key=data["pipeline_key"], work=cfg["foveated_preset"] or arm.preset,
                 ac=ac, rejection_counts=data["live_stages_ms"]["rejections"],
                 fps=metrics["game_fps_avg"],fresh=metrics["fresh_corrections_per_s"],
-                age=metrics["correction_age_p95_ms"],qnn=metrics["qnn_ms_med"],
+                age=metrics["correction_age_p95_ms"],qnn=metrics["qnn_ms_med"],qnn_p95=metrics["qnn_ms_p95"],
                 reject=metrics["suppressed_edits"]/metrics["overlay_presents_ok"],
                 cpu=data["process_cpu"]["ms_per_fresh_effect"],rails=rails,**data["fidelity"])
+
+
+def comparable_rail(runs, requested):
+    """Use one sensor and one rail across every arm and round."""
+    for name in (["SOC", "NPU"] if requested == "auto" else [requested]):
+        readings = [(r.get("rails", {}).get(name) or {}) for r in runs]
+        sources = {v.get("source") for v in readings}
+        if len(sources) != 1 or not all(sources):
+            continue
+        costs = [v.get("gross_mj_per_fresh") for v in readings]
+        if all(isinstance(m, (float,int)) and math.isfinite(m) and m > 0 for m in costs):
+            return name
+    return None
+
+
+def delivery_limits(group, args):
+    """One slow round can disqualify an otherwise fast average."""
+    reasons = []
+    for k, label, limit, upper in (("age","age p95 (ms)",args.max_age,True),
+                                   ("fresh","fresh/s",args.min_fresh,False),
+                                   ("reject","suppression",args.max_reject,True),
+                                   ("fps","FPS",args.min_fps,False)):
+        worst = (max if upper else min)(r[k] for r in group)
+        if (worst>limit if upper else worst<limit):
+            fmt = ".2%" if k=="reject" else ".3f"
+            reasons.append(f"{label} {worst:{fmt}} {'>' if upper else '<'} {limit:{fmt}}")
+    return reasons
 
 
 def summarize(runs, args):
@@ -196,10 +235,7 @@ def summarize(runs, args):
         groups.setdefault(Arm(**run["arm"]),[]).append(run)
     if len({(r["key"],r["ac"]) for r in runs})!=1:
         raise ValueError("Model, runtime or AC state changed during calibration")
-    def comparable(rail):
-        src = {(r["rails"].get(rail) or {}).get("source") for r in runs}
-        return len(src)==1 and None not in src
-    rail = next((k for k in (["SOC","NPU"] if args.rail=="auto" else [args.rail]) if comparable(k)),None)
+    rail = comparable_rail(runs,args.rail)
     rows = []
     for arm,group in groups.items():
         keys = ["fps","age","fresh","reject","qnn","center","rim","temporal","cpu"]
@@ -212,14 +248,27 @@ def summarize(runs, args):
                    mj=statistics.median(r["rails"][rail]["gross_mj_per_fresh"] for r in group) if rail else None)
         # A fixed error region prevents a smaller protected area from gaming the metric.
         row["error"] = .50*row["center"] + .25*row["rim"] + .25*row["temporal"]
-        row["eligible"] = all(r["age"]<=args.max_age and r["fresh"]>=args.min_fresh
-                              and r["reject"]<=args.max_reject and r["fps"]>=args.min_fps for r in group)
+        # Apply the graph budget before ranking. A fast median must not hide
+        # a slow round, and reused corrections cannot prove an execution time.
+        tails = [r.get("qnn_p95") for r in group]
+        row["worst_qnn_p95"] = max(tails) if all(
+            isinstance(t, (int,float)) and math.isfinite(t) and t>0 for t in tails) else None
+        row["reasons"] = reasons = []
+        if args.max_qnn_ms is not None:
+            if row["worst_qnn_p95"] is None:
+                reasons.append("missing QNN p95")
+            elif row["worst_qnn_p95"] > args.max_qnn_ms:
+                reasons.append(f'QNN p95 {row["worst_qnn_p95"]:.2f} ms > {args.max_qnn_ms:g}')
+        reasons.extend(delivery_limits(group,args))
+        row["eligible"] = not reasons
         rows.append(row)
     good = [r for r in rows if r["eligible"]]
     if good:
         limit = min(r["error"] for r in good)+args.tolerance
         for r in rows:
-            r["eligible"] &= r["error"]<=limit
+            if r["eligible"] and r["error"]>limit:
+                r["reasons"].append(f'error {r["error"]:.4f} > {limit:.4f}')
+                r["eligible"] = False
         good = [r for r in rows if r["eligible"]]
     for r in rows:
         def relative(k):
@@ -255,13 +304,18 @@ def install(report, home=HOME):
     key, ac, settings = report["key"], report["ac"], report["settings"]
     if not (isinstance(key,str) and key.isascii() and key.isdigit() and len(key)<=20 and ac in (0,1)):
         raise ValueError("Missing calibration identity or power source")
-    if settings.get("pan_recovery"):
+    if settings.get("compare_cadence"):
+        raise ValueError("Cadence comparisons cannot be installed")
+    if settings.get("pan_recovery") or settings.get("compare_pans"):
         raise ValueError("Pan recovery is a replay experiment and cannot be installed")
     if settings["seconds"] < 6 or settings["rounds"] < 2:
         raise ValueError("Installation requires at least two rounds of six seconds or longer")
     rows = []
     for row in report["rows"]:
         if row["eligible"] and row["rounds"] == settings["rounds"]:
+            limit = settings.get("max_qnn_ms")
+            if limit is not None and not 0 < (row.get("worst_qnn_p95") or 0) <= limit <= 500:
+                raise ValueError("Missing or over-budget QNN p95")
             if not row["rail"]:
                 raise ValueError("No common power rail. Repeat with longer sampling windows")
             rows.append(dict(asdict(Arm(**row["arm"])), age=row["age"]))
@@ -279,7 +333,7 @@ def install(report, home=HOME):
             backup.write_bytes(destination.read_bytes())
             backup.replace(destination.with_suffix(".json.bak"))
         draft.replace(destination)
-    print(f"Installed {destination.name}. Restart HexEn and enable Auto in Tools.")
+    print(f"Installed {destination.name}. Restart HexEn and enable Auto.")
 
 
 def parser():
@@ -299,6 +353,10 @@ def parser():
     p.add_argument("--native",action="store_true")
     p.add_argument("--reproject",action="store_true")
     p.add_argument("--frames-list",type=Path)
+    p.add_argument("--compare-cadence", action="store_true",
+                   help="Compare automatic timing with --fresh-cadence on the same Async inputs. Never installs.")
+    p.add_argument("--compare-pans", action="store_true",
+                   help="Replay r8, scaled matching, confidence weighting and both together. Never installs.")
     p.add_argument("--pan-recovery", action="store_true", help="Replay-only pan verification experiment with Local motion")
     p.add_argument("--stress",action="store_true",help="Pan over hard random edges to exercise cut rejection")
     p.add_argument("--seed",type=int,default=25)
@@ -306,6 +364,7 @@ def parser():
     p.add_argument("--seconds",type=int,default=11)
     p.add_argument("--warmup",type=int,default=2)
     p.add_argument("--max-age",type=float,default=65.)
+    p.add_argument("--max-qnn-ms",type=float,help="Require total executed QNN p95 within this budget in every round")
     p.add_argument("--fallback-age", type=float, nargs="+", default=[],
                    help="Optional descending p95 age budgets. Rank lower fidelity tiers separately.")
     p.add_argument("--min-fresh",type=float,default=30.)
@@ -320,13 +379,126 @@ def parser():
     return p
 
 
+PAN_MODES = ("legacy", "scaled", "blend", "combined")
+CADENCE_MODES = ("auto", "cadence")
+
+
+def matched_groups(runs, args, policies, field):
+    if len({(r["key"], r["ac"]) for r in runs}) != 1:
+        raise ValueError("Model, runtime or AC state changed during the comparison")
+    by_arm = {}
+    for r in runs:
+        arm = Arm(**r["arm"])
+        by_arm.setdefault(arm, {}).setdefault(r[field], []).append(r)
+    rows = []
+    for arm, modes in by_arm.items():
+        if set(modes) != set(policies) or any(len(g) != args.rounds for g in modes.values()):
+            raise ValueError("Missing matched comparison results")
+        if len({r["work"] for group in modes.values() for r in group}) != 1:
+            raise ValueError("Working grids changed during comparison")
+        for mode in policies:
+            group = modes[mode]
+            if {r["round"] for r in group} != set(range(1, args.rounds + 1)):
+                raise ValueError("Missing or duplicate comparison rounds")
+            rows.append((arm, mode, group))
+    return rows
+
+
+def comparison_rows(runs, args):
+    rows = []
+    policies, field = (CADENCE_MODES, "cadence") if args.compare_cadence else (PAN_MODES, "pan_mode")
+    rail = comparable_rail(runs,args.rail) if args.compare_cadence else None
+    for arm, mode, group in matched_groups(runs, args, policies, field):
+        metrics = ("fps","age","fresh","reject","center","rim","temporal","qnn")
+        if args.compare_cadence:
+            metrics += ("pickup","fresh_age")
+        if any(r[k] is None or not math.isfinite(r[k]) or r[k]<0 for r in group for k in metrics):
+            raise ValueError("Invalid comparison metric")
+        row = {k: statistics.mean(r[k] for r in group) for k in metrics}
+        row.update(arm=asdict(arm), policy=mode, work=group[0]["work"],
+                   error=.5*row["center"]+.25*(row["rim"]+row["temporal"]),
+                   worst_rejection=max(r["reject"] for r in group))
+        if args.compare_cadence:
+            for k in ("waits","hits","wait_ms"):
+                row[k] = sum(r[k] for r in group)
+            if not 0 <= row["hits"] <= row["waits"]:
+                raise ValueError("Invalid producer wait counts")
+            row["worst_age"] = max(r["age"] for r in group)
+            row["delivery_limits"] = delivery_limits(group,args)
+            row["rail"] = rail
+            row["mj"] = statistics.median(
+                r["rails"][rail]["gross_mj_per_fresh"] for r in group) if rail else None
+        else:
+            recovered = sum(r["rejection_counts"]["recovered"] for r in group)
+            weighted = sum(r["rejection_counts"]["weight_sum"] for r in group)
+            if not 0 <= weighted <= recovered:
+                raise ValueError("Invalid recovery weight")
+            row.update(recovered=recovered, mean_weight=weighted/recovered if recovered else None)
+        rows.append(row)
+    return rows
+
+
+def cadence_table(report):
+    lines = ["# Async input timing", "",
+             "Each row averages per-run values. Age and pickup use p95 milliseconds. "
+             "First use measures p95 age at the first accepted presentation. "
+             "QNN uses median milliseconds. Hits count waits that obtained a newer input. "
+             "No settings were installed.", "",
+             "| Preset and options | Grids | Policy | QNN | Pickup | First use | Age | Worst age | Fresh/s | Suppressed | Error | Hits / waits |",
+             "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for r in report["comparison"]:
+        lines.append(f'| {Arm(**r["arm"]).label()} | {r["work"]} | {r["policy"]} | {r["qnn"]:.2f} | '
+                     f'{r["pickup"]:.2f} | {r["fresh_age"]:.2f} | {r["age"]:.2f} | {r["worst_age"]:.2f} | {r["fresh"]:.2f} | '
+                     f'{r["reject"]:.1%} | {r["error"]:.3f} | {r["hits"]} / {r["waits"]} |')
+    lines.extend(["", "## Delivery and energy", "",
+                  "Delivery checks age, fresh corrections, suppression and FPS in every round. "
+                  "Energy shows median gross millijoules per fresh correction from one common sensor. "
+                  "A dash indicates incomparable or missing readings. This comparison does not install a policy.", "",
+                  "| Preset and options | Policy | Rail | mJ / fresh | Delivery |",
+                  "|---|---|---|---:|---|"])
+    for r in report["comparison"]:
+        cost = "-" if r.get("mj") is None else f'{r["mj"]:.1f}'
+        verdict = ", ".join(r["delivery_limits"]) or "Pass"
+        lines.append(f'| {Arm(**r["arm"]).label()} | {r["policy"]} | {r["rail"] or "-"} | {cost} | {verdict} |')
+    return "\n".join(lines)+"\n"
+
+
+def pan_table(report):
+    settings = report["settings"]
+    header = (f'{settings["hz"]} Hz · {settings["rounds"]} rounds · '
+              f'{settings["seconds"]} s per run · {settings["reference"]} reference')
+    lines = ["# Pan recovery comparison", "", header, "",
+             "Each row averages per-run values. Age is the mean of p95 correction ages. "
+             "Weight is the fraction of the neural correction retained on recovered frames only. "
+             "A dash means no recoveries. Smaller error is better. These trials cannot install a profile.", "",
+             "| Preset and options | Grids | Policy | Fresh/s | Age ms | Suppressed | Worst run | Recovered | Weight | Error | Temporal |",
+             "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for r in report["comparison"]:
+        weight = "-" if r["mean_weight"] is None else f'{r["mean_weight"]:.1%}'
+        label = Arm(**r["arm"]).label()
+        lines.append(f'| {label} | {r["work"]} | {r["policy"]} | {r["fresh"]:.2f} | {r["age"]:.2f} | '
+                     f'{r["reject"]:.1%} | {r["worst_rejection"]:.1%} | {r["recovered"]} | {weight} | '
+                     f'{r["error"]:.3f} | {r["temporal"]:.3f} |')
+    lines += ["", "Legacy runs the r8 experiment. Scaled adjusts the search and sampling for the grid. "
+              "Blend weights verified r8 matches by confidence. Combined applies both changes. "
+              "Use the fixed-cadence comparison to isolate scheduling effects.", ""]
+    return "\n".join(lines)
+
+
 def main():
     args=parser().parse_args()
-    if args.pan_recovery and (args.install or args.install_report or args.mode!="async" or args.motion!="on"):
+    if args.compare_cadence and (args.pan_recovery or args.compare_pans or args.install or args.install_report
+                                 or args.mode!="async" or args.motion!="on" or any(args.caps)):
+        raise ValueError("Cadence comparison requires uncapped Async Local motion and cannot be installed")
+    if args.pan_recovery and args.compare_pans:
+        raise ValueError("Choose one pan experiment")
+    if (args.pan_recovery or args.compare_pans) and (args.install or args.install_report or args.mode!="async" or args.motion!="on"):
         raise ValueError("Pan recovery requires Async Local motion and cannot be installed")
     if args.install_report:
         install(json.loads(args.install_report.read_bytes()))
         return
+    if args.max_qnn_ms is not None and (not 0 < args.max_qnn_ms <= 500 or args.compare_cadence or args.compare_pans):
+        raise ValueError("Use a QNN budget in (0, 500] ms on a ranked calibration")
     if args.min_fps is None:
         args.min_fps=args.hz*.95
     if (not (0<args.max_age<=500 and 0<=args.max_reject<=1 and 0<args.min_fps<=args.hz
@@ -356,7 +528,9 @@ def main():
     env=sdk_htp_environment(sdk) if sdk else None
     HOME.mkdir(exist_ok=True,parents=True)
     folder=Path(tempfile.mkdtemp(prefix="run-",dir=HOME))
-    print(f"{folder.relative_to(ROOT)}: {len(arms)} candidates x {args.rounds} rounds",flush=True)
+    modes = CADENCE_MODES if args.compare_cadence else PAN_MODES if args.compare_pans else (None,)
+    per_round = len(arms)*len(modes)
+    print(f"{folder.relative_to(ROOT)}: {per_round} candidates x {args.rounds} rounds",flush=True)
     def launch(cmd):
         with (folder/"last.log").open("w") as log:
             subprocess.run([exe,"--config",args.bundle,*cmd],cwd=ROOT,check=True,env=env,
@@ -368,19 +542,39 @@ def main():
         sampler.start()
         try:
             sampler.wait_for_first_sample()
+            plan = list(itertools.product(arms, modes))
             for n in range(args.rounds):
-                for arm in (arms if n%2==0 else reversed(arms)):
-                    r=measure(arm,args,listing,ref,launch,sampler)
+                for arm,mode in (plan if n%2==0 else reversed(plan)):
+                    r=measure(arm,args,listing,ref,launch,sampler,mode)
+                    r["round"]=n+1
                     runs.append(r)
                     (folder/"runs.json").write_text(json.dumps(runs,indent=2,allow_nan=False))
-                    print(arm.label(),round(r["fresh"],2),round(r["age"],2),
+                    print(arm.label(),mode or r["pan_mode"],round(r["fresh"],2),round(r["age"],2),
+                          f'{r["reject"]:.1%} suppressed',
                           {k:int(v["gross_mj_per_fresh"]) for k,v in r["rails"].items()},flush=True)
         finally:
             sampler.stop()
+    if args.compare_pans or args.compare_cadence:
+        report=dict(key=runs[0]["key"], ac=runs[0]["ac"], comparison=comparison_rows(runs,args),
+                    settings={k:v for k,v in vars(args).items() if k not in ("bundle","frames_list")})
+        (folder/"comparison.json").write_text(json.dumps(report,indent=2,allow_nan=False))
+        (folder/"comparison.md").write_text(cadence_table(report) if args.compare_cadence else pan_table(report),encoding="utf8")
+        print("Measurement only. See comparison.md for results.")
+        return
     rows=tiered_rows(runs,args)
     report=dict(key=runs[0]["key"],ac=runs[0]["ac"],rows=rows,
                 settings={k:v for k,v in vars(args).items() if k not in ("bundle","frames_list")})
     (folder/"report.json").write_text(json.dumps(report,indent=2,allow_nan=False))
+    if args.max_qnn_ms is not None:
+        print(f"QNN p95 limit {args.max_qnn_ms:g} ms per round, including both passes")
+        for row in rows:
+            tail = row["worst_qnn_p95"]
+            timing = f"{tail:.2f} ms" if tail is not None else "unavailable"
+            print(Arm(**row["arm"]).label(), row["work"], "worst p95", timing,
+                  "within budget" if tail is not None and tail <= args.max_qnn_ms else "excluded")
+    for row in rows:
+        if row["reasons"]:
+            print(Arm(**row["arm"]).label(), "excluded by", ", ".join(row["reasons"]))
     if not rows or not rows[0]["eligible"]:
         print("No eligible result")
         return 2

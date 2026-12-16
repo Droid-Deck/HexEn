@@ -23,7 +23,7 @@ from scripts import npu_ffn
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TARGETS = ("b384", "a512")
 TARGETS = {"b384": ("preset-b", 384, "b30"), "a512": ("preset-a", 512, "b70"),
-           "a640": ("preset-a", 640, "b70"), "b512": ("preset-b", 512, "b30"),
+           "a384": ("preset-a", 384, "b70"), "a640": ("preset-a", 640, "b70"), "b512": ("preset-b", 512, "b30"),
            "b448": ("preset-b", 448, "b30"), "b640": ("preset-b", 640, "b30")}
 
 
@@ -216,7 +216,7 @@ def plans(target, rows=None):
     """Choose a small factorial search or a caller's list of encoder/decoder pairs."""
     decoder = TARGETS[target][2]
     defaults = {"b384": [(2, 3), (4, 2), (2, 2)], "a512": [(6, 4), (4, 5)],
-                "a640": [(3, 4), (4, 4), (4, 2)], "b512": [(3, 4), (4, 4), (4, 2), (3, 5)],
+                "a384": [(7, 4), (4, 6), (4, 4)], "a640": [(3, 4), (4, 4), (4, 2)], "b512": [(3, 4), (4, 4), (4, 2), (3, 5)],
                 "b448": [(4, 3), (2, 5), (4, 5), (4, 4), (2, 4), (3, 5)],
                 "b640": [(2, 4), (4, 4), (4, 2)]}
     result = {"stock": {}}
@@ -720,7 +720,7 @@ def tune(args, target, bundle):
     available = sample_system_telemetry_once().get("power_mw", {})
     sampler = TelemetrySampler() if any(k in available for k in ("NPU", "SOC")) else None
     # Make a default round long enough for the 1 Hz sampler when accessible.
-    runs = args.runs or ({"b384": 1600, "b448": 1200, "a512": 270, "a640": 100, "b512": 900, "b640": 600}[target] if sampler else 120)
+    runs = args.runs or ({"b384": 1600, "b448": 1200, "a384": 430, "a512": 270, "a640": 100, "b512": 900, "b640": 600}[target] if sampler else 120)
     report["runs"] = runs
     report["sampled_rails"] = [k for k in ("NPU", "SOC") if k in available]
     try:
@@ -811,8 +811,10 @@ def main():
         ap.error("--stage-winner requires a timing run")
     if args.decoder_bands and (args.target != "a512" or args.rows):
         ap.error("--decoder-bands requires --target a512 and cannot use --rows")
-    if (args.ffn or args.fusion) and args.target not in (*DEFAULT_TARGETS, "both"):
-        ap.error("FFN and fusion schedules require b384 or a512")
+    if args.ffn and args.target not in (*DEFAULT_TARGETS, "both", "a384", "b640"):
+        ap.error("FFN schedules require b384, b640, a384 or a512")
+    if args.fusion and args.target not in (*DEFAULT_TARGETS, "both"):
+        ap.error("Fusion schedules require b384 or a512")
     if (args.ffn or args.fusion) and args.rows:
         ap.error("--ffn and --fusion use fixed controls and cannot be combined with --rows")
     if args.target == "both" and (args.bundle or args.rows):

@@ -1,5 +1,26 @@
 # HexEn change log
 
+## December 16, 2026 · Portable r9 Glass
+
+- Added a [dockable lens](../QUICKSTART.md#dockable-lens-and-ticker) and a scrolling telemetry and tips display. **Lens** cycles through 1×, 3× and off. Drag the glass away or click **Float**. Double-click to dock it again. Both sizes show the scene at its original scale.
+- Centered the docked glass over the panel at both sizes. The translucent V-cut now curves around the corners with continuous highlights, soft reflections and a clear center.
+- The panel opens in lens-only mode when the full-screen effect is off. The preview uses a two-pass preset at 100% strength and 1.75× Boost. Switching on **Effect** folds the lens and uses the player's settings.
+- Smoothed the glass and flame boundary. Cached the filtered flame artwork across size changes and combined pixel copying and blending into a single pass. The ARM64 renderer blends only the tinted spans and skips redraws when the pixels under the glass stay unchanged.
+- Added per-round delivery checks and comparable energy readings to the [Async cadence comparison](PIPELINE_TUNING.md#async-input-timing).
+- Improved [drag rendering](OVERLAY_PLAN.md#lens-rendering-and-verification) by reusing the bitmap and reading the completed frame directly. The preview wakes on new frames or movement and pauses neural work when the glass misses the capture target.
+- Fixed repeated window reordering when the lens or ticker was visible. The panel and ticker stay opaque while the glass keeps its transparency and reflections.
+- Added the [performance dashboard](PERFORMANCE.md) for player history, schedule comparisons, foveated grids, Async correction delivery and 4K stills.
+- Added [fixed 1× grids](../QUICKSTART.md#which-grid-runs) for Sync 448 and 512. Choose 384 or 320 in Fovea, check the effective center in the footer and save the choice per game. Existing profiles use Step.
+- Corrected Sync work estimates for cached redraws and mixed pairs that reuse the first pass. Tools shows a dash for unavailable TOPS/W and no longer substitutes display FPS for missing inference rates.
+- Accelerated [NEON input packing](PRESET_B_NPU_KERNELS.md#input-quantization-on-oryon) for A and B. The new `lift_equiv` check compares every installed grid to the reference lift.
+- Added [optional Async timing](PIPELINE_TUNING.md#async-input-timing) for longer inference times. `--compare-cadence` measures the delay before inference, age on first use, age across presentations and fresh correction rate.
+- Added a [per-round QNN p95 budget](PIPELINE_TUNING.md#limit-qnn-execution-time), calibration rejection reasons and [additional A384 and B640 schedule searches](NPU_STRIP_TUNING.md#near-the-30-ms-budget).
+- Added [Preset B compiler-order trials](NPU_STRIP_TUNING.md#finalization-order-results). Finalizing 640 and 384 first improved 640 throughput in sustained replay but slowed smaller grids. The standard conversion order remains unchanged.
+- Unified the full panel around [five tabs](../QUICKSTART.md#panel-guide), a model picker, persistent controls, grouped presets, hover guidance and single-slider reset. Compact and the mini pill keep their dimensions.
+- Added live fresh-correction and suppression counters to Tools. The panel now polls power only when showing it. Timing averages reset periodically even when console logging is disabled.
+- Added [replay comparisons](PIPELINE_TUNING.md#matching-and-confidence) for resolution-aware matching and confidence weighting. Timed runs exercise the real NPU. A separate fixed-cadence comparison reuses the same correction for each policy. Neither experiment changes live motion or installs an Auto profile.
+- Documented [Preset A graph scheduling](PRESET_A_GRID_STUDY.md), [memory movement](PACKED_INTERIOR.md) and the [fidelity checks](FIDELITY_RESULTS.md). The combined A448 and A640 trial stays local. Standard conversions and bundled defaults are unchanged.
+
 ## December 15, 2026 · Portable r8
 
 - Added [window capture timing](../QUICKSTART.md#window-capture-timing). **Async only** requests a 1 ms minimum where supported. Sync defaults to Windows timing. Choose **System** to restore r7 timing.

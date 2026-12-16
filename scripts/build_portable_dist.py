@@ -138,6 +138,13 @@ def audit_public_source(rel: str, source: Path | bytes, *, repository: bool = Fa
         raise RuntimeError(f"Personal user-profile path in: {rel}")
 
 
+def _build_input_hashes(root: Path) -> dict[str, str]:
+    """Include the wordmark embedded as a Windows resource in the overlay."""
+    inputs = sorted(p for p in (root / "native").rglob("*") if p.is_file())
+    inputs.append(root / "docs" / "images" / "hexen_logo_wordmark.png")
+    return {p.relative_to(root).as_posix(): _sha256_file(p) for p in inputs}
+
+
 def _sha256_file(path: Path) -> str:
     h = sha256()
     with path.open("rb") as f:
@@ -253,6 +260,8 @@ def smoke_test_staged_package(out_dir: Path, *, expect_prebuilt_exes: bool) -> d
         ("run_universal_overlay", _smoke_command("-m", "scripts.run_universal_overlay", "--help")),
         ("qnn_session", _smoke_command("-m", "scripts.benchmark_sustained_session", "--qnn-session", "--help")),
         ("tune_pipeline", _smoke_command("-m", "scripts.tune_pipeline", "--help")),
+        ("compare_pan_fidelity", _smoke_command("-m", "scripts.compare_pan_fidelity", "--help")),
+        ("verify_qnn_order", _smoke_command("-m", "scripts.verify_qnn_order", "--help")),
         ("finish_qnn", _smoke_command("-m", "scripts.finish_qnn_ladders", "--help")),
         ("motion", _smoke_command("-m", "scripts.verify_qnn_motion", "--help")),
         ("local_motion", _smoke_command("-m", "scripts.verify_local_motion", "--help")),
@@ -382,6 +391,9 @@ def stage_portable_dist(
         if p.is_file() and p.suffix.lower() == ".py":
             _copy_file(p, out_dir / "scripts" / p.name)
 
+    _copy_file(ROOT / "scripts" / "mode_history.html", out_dir / "scripts" / "mode_history.html")
+    _copy_file(ROOT / "scripts" / "fidelity_v1.json", out_dir / "scripts" / "fidelity_v1.json")
+
     # 4. Clean nrprobe/*.py
     for p in sorted((ROOT / "nrprobe").iterdir()):
         if p.is_file() and p.suffix.lower() == ".py":
@@ -440,7 +452,8 @@ def stage_portable_dist(
         _copy_file(bench_exe, dst_bench)
 
         # Ensure bin/*.exe timestamps are >= copied native/* sources so portable launches never try to recompile
-        stamp = max(max_native_mtime, dst_overlay.stat().st_mtime, dst_bench.stat().st_mtime) + 2.0
+        stamp = max(max_native_mtime, dst_overlay.stat().st_mtime, dst_bench.stat().st_mtime,
+                    (out_dir / "docs" / "images" / "hexen_logo_wordmark.png").stat().st_mtime) + 2.0
         os.utime(dst_overlay, (stamp, stamp))
         os.utime(dst_bench, (stamp, stamp))
 
@@ -454,10 +467,7 @@ def stage_portable_dist(
             "compiler": f"llvm-mingw Clang {clang_ver or 'unknown'} (-std=c++17 -O3 -ffp-contract=off -static)",
             "qairt_headers_version": str(qairt_ver or "2.53.0+"),
             "zero_proprietary_assets": True,
-            "source_sha256": {
-                p.relative_to(out_dir).as_posix(): _sha256_file(p)
-                for p in sorted((out_dir / "native").rglob("*")) if p.is_file()
-            },
+            "source_sha256": _build_input_hashes(out_dir),
             "binaries": {
                 "bin/universal_hexagon_overlay.exe": {
                     "bytes": dst_overlay.stat().st_size,

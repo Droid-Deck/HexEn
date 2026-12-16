@@ -4,7 +4,7 @@
 #include <cstdint>
 
 namespace hexen {
-enum class PairPolicy { Off, Auto, Always };
+enum class PairPolicy { Off, Auto, Always, Cadence };
 
 // Window capture timing. Whole-display and duplication paths use system pacing.
 constexpr bool fast_capture(int policy,bool sync,bool monitor,bool duplication) {
@@ -50,6 +50,57 @@ struct WindowPacing {
     }
 };
 
+// Cached edits and display-only redraws consume no new inference. A mixed
+// pair with a cached first pass contributes only the second graph's work.
+struct SyncWork {
+    unsigned inferences=0;
+    double ms=0, gop=0;
+    void add(double elapsed,double executed_gop) {
+        if (elapsed<=0) return;
+        ++inferences;
+        ms+=elapsed;
+        gop+=executed_gop;
+    }
+    double hz(double window_ms) const { return window_ms>0 ? 1000.*inferences/window_ms : 0.; }
+    double mean_ms() const { return inferences ? ms/inferences : 0.; }
+    double mean_gop() const { return inferences ? gop/inferences : 0.; }
+};
+
+// Worker-owned live rates. A sequence can be presented repeatedly or rejected
+// first and accepted later. Preserve the last displayed ID across rate windows.
+struct DeliveryWindow {
+    double start=0, last=0;
+    uint64_t accepted_seq=0;
+    bool async=false;
+    unsigned delivered=0, fresh=0, rejected=0;
+    double fps=0, fresh_hz=0, rejected_pct=0;
+
+    bool observe(double now,bool asynchronous,bool success,bool suppressed,uint64_t seq,bool computed) {
+        if (!last || now<=last || now-last>=600 || async!=asynchronous) {
+            *this={};
+            start=last=now;
+            async=asynchronous;
+        }
+        last=now;
+        if (success) {
+            ++delivered;
+            if (suppressed) ++rejected;
+            else if (!async || (seq && seq!=accepted_seq)) {
+                accepted_seq=seq;
+                if (computed) ++fresh;
+            }
+        }
+        if (now-start<500) return false;
+        const double hz=1000./(now-start);
+        fps=delivered*hz;
+        fresh_hz=fresh*hz;
+        rejected_pct=delivered ? 100.*rejected/delivered : 0.;
+        start=now;
+        delivered=fresh=rejected=0;
+        return true;
+    }
+};
+
 // Count recent scene mismatches on the display side. A single rejected frame
 // shouldn't reduce inference throughput during a smooth pan.
 struct RejectionHistory {
@@ -71,10 +122,10 @@ struct CorrectionCadence {
     int preset = -1;
     unsigned stable = 0, cooldown = 0;
 
-    void submitted(uint64_t next, double stamp, int index) {
+    void submitted(uint64_t next, double stamp, int index, bool extended=false) {
         const double dt = next > seq ? (stamp - capture) / double(next - seq) : 0;
-        if (index != preset || !seq || next <= seq || next - seq > 3 ||
-            dt < 8 || dt > 25 || (period && std::abs(dt - period) > 1.5)) {
+        if (index != preset || !seq || next <= seq || next - seq > (extended ? 8u : 3u) ||
+            dt < (extended ? 6.5 : 8.) || dt > 25 || (period && std::abs(dt - period) > 1.5)) {
             period = 0;
             stable = 0;
         } else {
@@ -85,6 +136,22 @@ struct CorrectionCadence {
         seq = next;
         preset = index;
         if (cooldown) --cooldown;
+    }
+
+    // A slow graph can span several capture intervals. If the next input
+    // is nearly ready, take that one instead of starting with an old image.
+    // Bound the throughput cost and skip waits after a gap or a missed wake.
+    double fresh_wait_ms(uint64_t pending, double stamp, int index, double now) const {
+        if (cooldown || stable < 3 || index != preset || pending <= seq ||
+            pending - seq > 7 || !(period > 0 && work > 0 && now >= stamp)) return 0;
+        const auto elapsed = pending - seq;
+        const double goal = (elapsed + 1) * period;
+        const double budget = std::min({4.5, period * .48, goal * .125});
+        if (std::abs(stamp - capture - elapsed * period) > 1.25 ||
+            work < goal - budget || work > goal - .35) return 0;
+        const double left = stamp + period - now;
+        if (left < -.65 || left > budget) return 0;
+        return std::min(5.5, left + 1.1);
     }
 
     double wait_ms(uint64_t pending, double stamp, int index, double now) const {

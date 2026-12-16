@@ -58,6 +58,7 @@ ARMS: dict[str, list[str]] = {
     "async_local": ["--async", "--max-npu-hz", "0", "--temporal-reprojection", "--local-motion"],
     "pair_auto": ["--async", "--max-npu-hz", "0", "--temporal-reprojection", "--local-motion"],
     "pair_control": ["--async", "--max-npu-hz", "0", "--temporal-reprojection", "--local-motion", "--no-fresh-pair"],
+    "pair_cadence": ["--async", "--max-npu-hz", "0", "--temporal-reprojection", "--local-motion", "--fresh-cadence"],
     "pair_fresh": ["--async", "--max-npu-hz", "0", "--temporal-reprojection", "--local-motion", "--fresh-pair"],
     "async_45hz": ["--async", "--max-npu-hz", "45"],
     "bypass_relax_power": ["--start-off", "--async", "--relax-idle-power"],
@@ -127,7 +128,7 @@ def verify_replay_mode(arm: str, session: dict, *, compare_interval=False) -> No
             raise RuntimeError("No calibrated frames. Check installed profile, frame dimensions and controls")
     if "--temporal-reprojection" in ARMS[arm] and not session["config"].get("temporal_reprojection"):
         raise RuntimeError(f"Replay arm {arm} did not activate temporal reprojection")
-    policies = {"pair_control": "off", "pair_fresh": "fresh", "pair_auto": "auto"}
+    policies = {"pair_cadence": "cadence", "pair_control": "off", "pair_fresh": "fresh", "pair_auto": "auto"}
     pair_test = arm in policies
     if pair_test and session["config"].get("pair_policy") != policies[arm]:
         raise RuntimeError("Unexpected two-pass cadence setting")

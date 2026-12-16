@@ -4,7 +4,7 @@
 // Features:
 //   - Toggle Show/Hide anytime via Insert or Ctrl+Alt+M (WDA_EXCLUDEFROMCAPTURE so DLSS 5 never captures it!)
 //   - Draggable dark-translucent topmost bar (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED)
-//   - Live clickable Model Family tabs (Preset B <-> Preset A <-> User Bundles <-> Student V8, or Ctrl+Alt+F5)
+//   - Header model picker (Preset B <-> Preset A <-> User Bundles <-> Student V8, or Ctrl+Alt+F5)
 //   - Live clickable 1x Ladder (320 / 384 / 448 / 512 / 640) & 2x Ladder (320 / 320>384 / 384 / 384>512 / 512 / 384>640 / 512>640)
 //   - Live Split-Screen A/B Wipe (OFF / 50% / 25% / 75%, or Ctrl+Alt+C) + ON/Bypass, SYNC/ASYNC, Fast/JBU, Strength & Boost controls
 //   - Zero external UI dependencies (pure double-buffered Win32 GDI)
@@ -21,6 +21,7 @@
 #include "foveated_nr.hpp"
 #include "overlay_post_view.hpp"
 #include "overlay_tray.hpp"
+#include "panel_strips.hpp"
 
 namespace unified_panel {
 
@@ -53,7 +54,7 @@ struct PanelTelemetry {
     int foveated_preset = -1;
     std::string pair_grids,pair_center;
     overlay_extras::DeadlineState deadline_state = overlay_extras::DeadlineState::Burst;
-    double fps = 0.0;
+    double fps = 0.0, fresh_hz=0.0, suppressed_pct=0.0;
     double npu_ms = 0.0;
     double total_ms = 0.0;
     int width = 0;
@@ -71,6 +72,7 @@ struct PanelTelemetry {
     double active_tops = 0.0;
     double sustained_tops = 0.0;
     int hwinfo_sources = 0;
+    std::string protected_center;
     double npu_watts = -1.0;
     double soc_watts = -1.0;
     int ac = -1, battery = -1;
@@ -79,7 +81,31 @@ struct PanelTelemetry {
     std::string toast_text;
 };
 
+// The ticker is persistent. Opening the panel chooses preview or full screen.
+constexpr int startup_folds(int saved,bool full=false) { return (saved&2) | int(full); }
+
+// Prefer the selected pair, then a pair ending on the selected graph.
+// At a missing rung (e.g. 448) prefer the nearest smaller result on a tie.
+inline int lens_preset(const std::vector<LadderPreset>& presets,int selected) {
+    const auto& requested=presets[selected];
+    if(requested.is_2x && requested.pass2_idx>=0 && !requested.is_tile_ref) return selected;
+    int best=selected,score=INT_MAX;
+    for(int i=0;i<int(presets.size());++i) {
+        const auto& p=presets[i];
+        if(!p.is_2x || p.pass2_idx<0 || p.is_tile_ref) continue;
+        int width=p.grid.w;
+        for(const auto& graph:presets) if(graph.pass1_idx==p.pass2_idx) { width=graph.grid.w; break; }
+        const int delta=width-requested.grid.w;
+        const int cost=4*std::abs(delta)+2*(delta>0)+(p.pass1_idx!=p.pass2_idx);
+        if(cost<score) { best=i; score=cost; }
+    }
+    return best;
+}
+
 struct PanelHooks {
+    LensFeed* lens_feed=nullptr;
+    int folded_strips=startup_folds(0);
+    std::function<void(int)> save_folds;
     std::function<bool()> get_enabled;
     std::function<void(bool)> set_enabled;
     std::function<bool()> get_sync;
@@ -137,8 +163,10 @@ public:
                 HWND owner_hwnd = nullptr, bool stop_timer_when_hidden = true,
                 bool start_mini = false, bool start_compact = false) {
         presets_ = presets;
+        page_=BtnKind::Presets;
         families_ = families;
         hooks_ = std::move(hooks);
+        folded_=hooks_.folded_strips&3;
         stop_timer_when_hidden_ = stop_timer_when_hidden;
         mini_mode_ = start_mini;
         compact_ = start_compact;
@@ -159,7 +187,7 @@ public:
             owner_hwnd, nullptr, inst, this);
         if (!hwnd_) return;
 
-        SetLayeredWindowAttributes(hwnd_, 0, 238, LWA_ALPHA);
+        SetLayeredWindowAttributes(hwnd_, 0, 255, LWA_ALPHA);
         // Critical: exclude control panel from WGC/DXGI capture so DLSS 5 never processes it!
         SetWindowDisplayAffinity(hwnd_, WDA_EXCLUDEFROMCAPTURE);
 
@@ -172,10 +200,15 @@ public:
         font_bold_  = CreateFontW(-12, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        font_display_ = CreateFontW(-13,0,0,0,FW_BOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+                                   OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,
+                                   FIXED_PITCH|FF_MODERN,L"Consolas");
         font_small_ = CreateFontW(-11, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                   DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 
+        lens_.create(hwnd_,true,hooks_.lens_feed,font_bold_);
+        marquee_.create(hwnd_,false,nullptr,font_display_);
         if (!stop_timer_when_hidden_ || show_initially) {
             SetTimer(hwnd_, kRefreshTimerId, 250, nullptr);
             timer_active_ = true;
@@ -189,6 +222,8 @@ public:
     }
 
     void destroy() {
+        lens_.destroy();
+        marquee_.destroy();
         if (hwnd_) {
             if (timer_active_) {
                 KillTimer(hwnd_, kRefreshTimerId);
@@ -197,6 +232,7 @@ public:
             DestroyWindow(hwnd_);
             hwnd_ = nullptr;
         }
+        if(font_display_) { DeleteObject(font_display_); font_display_=nullptr; }
         if (font_title_) { DeleteObject(font_title_); font_title_ = nullptr; }
         if (font_body_)  { DeleteObject(font_body_);  font_body_ = nullptr; }
         if (font_bold_)  { DeleteObject(font_bold_);  font_bold_ = nullptr; }
@@ -205,15 +241,23 @@ public:
 
     void show(bool vis) {
         if (!hwnd_) return;
+        if (vis && !visible_) {
+            folded_=startup_folds(folded_,hooks_.get_enabled && hooks_.get_enabled());
+            lens_.scale=1;
+            lens_.set_docked(true);
+            reflow();
+        }
         if (!vis) finish_drag();
         visible_ = vis;
+        if(!vis) sync_strips();
         if (vis) {
             if (stop_timer_when_hidden_ && !timer_active_) {
                 SetTimer(hwnd_, kRefreshTimerId, 250, nullptr);
                 timer_active_ = true;
             }
             visible_tick_div_ = 1;
-            if (hooks_.on_visible_tick) hooks_.on_visible_tick();
+            sync_strips();
+            if (shows_power() && hooks_.on_visible_tick) hooks_.on_visible_tick();
             last_paint_sig_.clear();
             SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -228,6 +272,11 @@ public:
         }
     }
 
+    void fold_for_effect() {
+        if(folded_&1) return;
+        folded_|=1;
+        if(visible_) reflow();
+    }
     void toggle() { show(!visible_); }
     bool is_visible() const { return visible_; }
     bool is_mini_mode() const { return mini_mode_; }
@@ -297,14 +346,79 @@ public:
     }
 
 private:
-    bool compact_ = false, image_open_ = false, capture_open_ = false, fovea_open_ = false;
+#ifdef HEXEN_PANEL_TESTS
+    friend struct PanelProbe;
+#endif
+    bool compact_ = false;
     foveated::Settings pending_focus_{};
     int capture_width_=0,capture_height_=0;
     int drag_ = -1;
     overlay_extras::ImageTuning stored_image_{};
     bool have_stored_image_ = false;
-    bool models_open_ = false;
-    bool tools_open_ = false;
+    PanelStrip lens_,marquee_;
+    int folded_=0;
+    void toggle_strip(int bit,bool cycle=false) {
+        if(bit!=1 && bit!=2) return;
+        if(bit==1 && (folded_&1) && hooks_.get_enabled && hooks_.get_enabled()) {
+            if(!hooks_.set_enabled) return;
+            hooks_.set_enabled(false);
+        }
+        if(bit==1 && cycle && !(folded_&1) && lens_.scale==1) {
+            lens_.scale=3;
+            reflow();
+            return;
+        }
+        folded_^=bit;
+        if(bit==1) {
+            lens_.scale=1;
+            if(folded_&1) lens_.set_docked(true);
+        }
+        reflow();
+        if(hooks_.save_folds) hooks_.save_folds(folded_);
+    }
+    bool shows_power() const {
+        return mini_mode_ || marquee_.shown() || (!compact_ && page_==BtnKind::Tools);
+    }
+    void update_strips() {
+        if (!marquee_.shown() && !lens_.shown()) return;
+        auto tel=hooks_.get_telemetry ? hooks_.get_telemetry() : PanelTelemetry{};
+        const bool on=hooks_.get_enabled && hooks_.get_enabled();
+        lens_.update(tel,on);
+        marquee_.update(tel,on,!on && lens_.shown());
+    }
+    void sync_strips() {
+        const bool use=visible_ && !mini_mode_;
+        MONITORINFO mi{sizeof(mi)};
+        const bool have_area=GetMonitorInfoW(MonitorFromWindow(hwnd_,MONITOR_DEFAULTTONEAREST),&mi);
+        const auto space=have_area ? mi.rcWork.bottom-mi.rcWork.top-panel_h_ : 1000L;
+        const int tail=folded_&2 ? 0 : PanelStrip::tape_h;
+        lens_.headroom=int(space)-tail;
+        const bool room=!lens_.docked || LensShape::fit(panel_w_,lens_.scale,
+            have_area?int(mi.rcWork.right-mi.rcWork.left):4096,lens_.headroom).cy>0;
+        lens_.show(use && !(folded_&1) && room);
+        marquee_.show(use && !(folded_&2) && space>=tail);
+        if(use) {
+            lens_.place();
+            marquee_.place();
+            update_strips();
+        }
+    }
+    void fit_panel(RECT& r) const {
+        MONITORINFO mi{sizeof(mi)};
+        if (!GetMonitorInfoW(MonitorFromRect(&r,MONITOR_DEFAULTTONEAREST),&mi)) return;
+        const RECT& area=mi.rcWork;
+        int tail=mini_mode_ || (folded_&2) ? 0 : PanelStrip::tape_h;
+        const SIZE glass=mini_mode_ || (folded_&1) || !lens_.docked ? SIZE{} :
+            LensShape::fit(panel_w_,lens_.scale,area.right-area.left,area.bottom-area.top-panel_h_-tail);
+        const int head=glass.cy;
+        if (area.bottom-area.top<panel_h_+tail) tail=0;
+        const int overhang=glass.cx ? LensShape::anchor(glass.cx)-panel_w_/2 : 0;
+        const int right=glass.cx ? glass.cx-panel_w_-overhang : 0;
+        r.left=std::max(area.left+std::max(0,overhang),std::min(r.left,area.right-panel_w_-std::max(0,right)));
+        r.top=std::max(area.top+head,std::min(r.top,area.bottom-panel_h_-tail));
+        r.right=r.left+panel_w_;
+        r.bottom=r.top+panel_h_;
+    }
     void reflow() {
         finish_drag();
         last_paint_sig_.clear();
@@ -313,15 +427,15 @@ private:
         if (hwnd_) {
             RECT wr{};
             GetWindowRect(hwnd_, &wr);
-            MONITORINFO mi{sizeof(mi)};
-            if (GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &mi)) {
-                const RECT& area = mi.rcWork;
-                wr.left = std::max(area.left, std::min(wr.left, area.right - panel_w_));
-                wr.top = std::max(area.top, std::min(wr.top, area.bottom - panel_h_));
-            }
+            fit_panel(wr);
             SetWindowPos(hwnd_, HWND_TOPMOST, wr.left, wr.top, panel_w_, panel_h_,
                          SWP_NOACTIVATE | (visible_ ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+            sync_strips();
             if (visible_) {
+                if (shows_power() && hooks_.on_visible_tick) {
+                    hooks_.on_visible_tick();
+                    visible_tick_div_=1;
+                }
                 SetWindowDisplayAffinity(hwnd_, WDA_EXCLUDEFROMCAPTURE);
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
@@ -333,10 +447,10 @@ private:
     enum class BtnKind {
         Close,
         ToggleMini,
-        Compact, StepPreset, CurrentPreset, Image, Capture, CaptureAction, WindowInterval,
+        Compact, FoldStrip, DockLens, StepPreset, CurrentPreset, Presets, Image, Capture, CaptureAction, WindowInterval,
         Slider, ResetImage, StoreImage, RestoreImage,
-        Fovea, Foveation, PairMode, PreviewInput, Outline, ResetFocus,
-        Models,
+        Fovea, Foveation, SingleMode, PairMode, PreviewInput, Outline, ResetFocus,
+        Models, ModelPage,
         Tools,
         Family,
         Preset,
@@ -345,8 +459,6 @@ private:
         ToggleDeadline,
         DeadlineRate,
         ToggleNative,
-        StrengthDown,
-        StrengthUp,
         CycleBoost,
         CycleSplit,
         ToggleAuto,
@@ -357,6 +469,16 @@ private:
         PinApp,
     };
 
+    BtnKind page_=BtnKind::Presets;
+    static constexpr int models_per_page=5;
+    int model_page_=0;
+    std::vector<std::pair<int,const wchar_t*>> headings_;
+    int info_top_=0;
+    static bool tab(BtnKind k) {
+        return k==BtnKind::Presets || k==BtnKind::Image || k==BtnKind::Tools ||
+               k==BtnKind::Capture || k==BtnKind::Fovea;
+    }
+
     struct Button {
         RECT rc{};
         BtnKind kind = BtnKind::Preset;
@@ -365,8 +487,23 @@ private:
         std::string sub;
     };
 
+    static constexpr int grip_h=22;
     void layout_buttons() {
+        info_top_=0;
+        layout_controls();
+        if(mini_mode_) return;
+        for(auto& b:buttons_) if(b.rc.top>=33) OffsetRect(&b.rc,0,grip_h);
+        for(auto& h:headings_) h.first+=grip_h;
+        if(!IsRectEmpty(&rc_deadline_status_)) OffsetRect(&rc_deadline_status_,0,grip_h);
+        info_top_+=grip_h;
+        y_footer_+=grip_h;
+        panel_h_+=grip_h;
+        if(!(folded_&1)) buttons_.push_back({{panel_w_-68,37,panel_w_-10,55},BtnKind::DockLens,0,
+                                             lens_.docked?"Float":"Dock",""});
+    }
+    void layout_controls() {
         buttons_.clear();
+        headings_.clear();
         if (mini_mode_) {
             panel_w_ = 244;
             panel_h_ = 28;
@@ -375,18 +512,18 @@ private:
         }
 
         panel_w_ = compact_ ? 284 : 396;
-        y_1x_header_ = y_2x_header_ = y_ctrl_header_ = -1;
-        rc_strength_lbl_ = rc_deadline_status_ = {};
+        rc_deadline_status_ = {};
         const int pad = 12;
-        const int col_gap = 8;
         const int inner_w = panel_w_ - pad * 2;
-        const int col2_w = (inner_w - col_gap) / 2;
 
+        // The switches remain accessible when both sections are folded.
+        buttons_.push_back({{panel_w_-227,6,panel_w_-173,28},BtnKind::FoldStrip,1,"Lens",""});
+        buttons_.push_back({{panel_w_-170,6,panel_w_-126,28},BtnKind::FoldStrip,2,"Ticker",""});
         // Mini-collapse + Close buttons in header bar
         buttons_.push_back({{panel_w_ - 60, 6, panel_w_ - 36, 28}, BtnKind::ToggleMini, 0, "_", ""});
         buttons_.push_back({{panel_w_ - 32, 6, panel_w_ - 8, 28}, BtnKind::Close, 0, "X", ""});
 
-        buttons_.push_back({{panel_w_-130,6,panel_w_-65,28},BtnKind::Compact,0,
+        buttons_.push_back({{panel_w_-123,6,panel_w_-63,28},BtnKind::Compact,0,
                             compact_ ? "Expand" : "Compact",""});
         if (compact_) {
             buttons_.push_back({{10,40,106,66},BtnKind::ToggleEnabled,0,"Effect",""});
@@ -398,211 +535,204 @@ private:
             buttons_.push_back({{10,104,274,132},BtnKind::Slider,0,"Strength",""});
             buttons_.push_back({{10,138,165,164},BtnKind::ToggleLocalMotion,0,"Local motion",""});
             buttons_.push_back({{171,138,274,164},BtnKind::CycleSplit,0,"Split",""});
-            buttons_.push_back({{10,170,274,196},BtnKind::Capture,0,"Capture",""});
+            buttons_.push_back({{10,170,(folded_&1)?274:189,196},BtnKind::Capture,0,"Capture",""});
+            if(!(folded_&1)) buttons_.push_back({{195,170,274,196},BtnKind::DockLens,0,
+                                                 lens_.docked?"Float":"Dock",""});
             y_footer_=200;
             panel_h_=224;
             return;
         }
-        int y = 104;
-        const bool multi = families_.size() > 1;
-        const int count = multi ? 5 : 4;
-        int col = 0;
-        auto tab = [&](BtnKind kind, const char* name) {
-            const int x0=pad+col*(inner_w+6)/count;
-            const int x1=pad+(++col)*(inner_w+6)/count-6;
-            buttons_.push_back({{x0,y,x1,y+26},kind,0,name,""});
+        if (families_.size()>1)
+            buttons_.push_back({{64,6,166,28}, BtnKind::Models,0,"Models",""});
+
+        // A stable control strip and tab bar keep all primary actions in place.
+        int y=40;
+        auto add=[&](BtnKind kind,const std::string& name,int x,int width,int param=0,int h=27) {
+            buttons_.push_back({{pad+x,y,pad+x+width,y+h},kind,param,name,""});
         };
-        if (multi) tab(BtnKind::Models,"Models");
-        tab(BtnKind::Image,"Image");
-        tab(BtnKind::Fovea,"Fovea");
-        tab(BtnKind::Tools,"Tools");
-        tab(BtnKind::Capture,"Capture");
-        y += 34;
-        if (image_open_ || capture_open_ || fovea_open_) {
-            buttons_.push_back({{pad,y,pad+110,y+26},BtnKind::ToggleEnabled,0,"Effect",""});
-            buttons_.push_back({{pad+116,y,pad+206,y+26},BtnKind::ToggleSync,0,"Sync",""});
-            buttons_.push_back({{pad+212,y,pad+inner_w,y+26},BtnKind::CycleSplit,0,"Split",""});
-            y += 36;
-            if (fovea_open_) {
-                buttons_.push_back({{pad,y,pad+36,y+26},BtnKind::StepPreset,-1,"<",""});
-                buttons_.push_back({{pad+42,y,pad+inner_w-42,y+26},BtnKind::CurrentPreset,0,"Presets",""});
-                buttons_.push_back({{pad+inner_w-36,y,pad+inner_w,y+26},BtnKind::StepPreset,1,">",""});
-                y+=32;
-                buttons_.push_back({{pad,y,pad+inner_w-111,y+28},BtnKind::Foveation,0,"Foveated NR",""});
-                buttons_.push_back({{pad+inner_w-105,y,pad+inner_w,y+28},BtnKind::PairMode,0,"1x only",""});
-                y+=34;
-                if (hooks_.get_local_motion && hooks_.set_local_motion) {
-                    buttons_.push_back({{pad,y,pad+inner_w,y+26},BtnKind::ToggleLocalMotion,0,"Local motion",""});
-                    y+=32;
-                }
-                // Each row is a complete policy. Keep unavailable choices in place
-                // so switching presets never moves the sliders under the cursor.
-                const char* modes[]={"Step","Balanced","Dense","Step","Mixed","Fast"};
-                for (int row=0;row<2;++row) {
-                    for (int col=0;col<3;++col) {
-                        const int x=pad+96+col*94, index=row*3+col;
-                        buttons_.push_back({{x,y,x+88,y+26},BtnKind::PairMode,index+1,modes[index],""});
-                    }
-                    y+=31;
-                }
-                y+=3;
-                const char* labels[]={"Center width","Center height","X offset","Y offset"};
-                for (int i=0;i<4;++i) {
-                    buttons_.push_back({{pad,y,pad+inner_w,y+32},BtnKind::Slider,5+i,labels[i],""});
-                    y+=33;
-                }
-                auto views=[&](BtnKind kind,std::initializer_list<const char*> labels) {
-                    const int left=pad+90, span=inner_w-90, n=int(labels.size());
-                    int j=0;
-                    for (auto label:labels) {
-                        buttons_.push_back({{left+span*j/n,y,left+span*(j+1)/n-3,y+25},kind,j,label,""});
-                        ++j;
-                    }
-                    y+=28;
-                };
-                views(BtnKind::PreviewInput,{"Output","Pass 1","Pass 2"});
-                views(BtnKind::Outline,{"Off","P1","P2","Both"});
-                buttons_.push_back({{pad,y,pad+inner_w,y+26},BtnKind::ResetFocus,0,"Reset center and views",""});
-                y+=34;
-                buttons_.push_back({{pad,y,pad+inner_w,y+26},BtnKind::PinApp,0,"Pin App",""});
-                y+=32;
-            } else if (image_open_) {
-                const char* labels[]={"Strength","Lighting","Color","Detail","Highlight guard"};
-                for (int i=0;i<5;++i) {
-                    buttons_.push_back({{pad,y,pad+inner_w,y+32},BtnKind::Slider,i,labels[i],""});
-                    y+=38;
-                }
-                buttons_.push_back({{pad,y,pad+116,y+27},BtnKind::CycleBoost,0,"Boost",""});
-                buttons_.push_back({{pad+122,y,pad+242,y+27},BtnKind::ToggleNative,0,"Filter",""});
-                buttons_.push_back({{pad+248,y,pad+inner_w,y+27},BtnKind::ToggleHudGuard,0,"HUD",""});
-                y+=34;
-                buttons_.push_back({{pad,y,pad+116,y+27},BtnKind::StoreImage,0,"Store A",""});
-                buttons_.push_back({{pad+122,y,pad+242,y+27},BtnKind::RestoreImage,0,"Swap A/B",""});
-                buttons_.push_back({{pad+248,y,pad+inner_w,y+27},BtnKind::ResetImage,0,"Reset tuning",""});
-                y+=34;
-                buttons_.push_back({{pad,y,pad+inner_w,y+26},BtnKind::PinApp,0,"Pin App",""});
-                y+=34;
-            } else {
-                y+=91;
-                auto action=[&](int x,int w,HexEnTray::Action a,const char* title) {
-                    buttons_.push_back({{pad+x,y,pad+x+w,y+28},BtnKind::CaptureAction,int(a),title,""});
-                };
-                action(0,116,HexEnTray::AutoCapture,"Auto");
-                action(122,120,HexEnTray::WindowsCapture,"WGC");
-                action(248,124,HexEnTray::Duplication,"DXGI");
-                y+=34;
-                const char* intervals[]={"System","Async only","Always","Adaptive","Eco"};
-                const int widths[]={70,88,68,78,52};
-                int left=pad;
-                for(int i=0;i<5;++i) {
-                    buttons_.push_back({{left,y,left+widths[i],y+27},BtnKind::WindowInterval,i,intervals[i],""});
-                    left+=widths[i]+4;
-                }
-                y+=33;
-                action(0,180,HexEnTray::LockGame,"Lock in 3 seconds");
-                action(186,186,HexEnTray::Monitor,"Whole display");
-                y+=34;
-                action(0,inner_w,HexEnTray::Retry,"Retry capture");
-                y+=36;
-            }
-            y_footer_=y;
-            panel_h_=y+26;
-            return;
-        }
-        if (multi && models_open_) {
-            const int cols = (families_.size() == 4) ? 2 : std::min(3, int(families_.size()));
-            const int fam_w = (inner_w - col_gap * (cols - 1)) / cols;
-            for (size_t k = 0; k < families_.size(); ++k) {
-                const int col = int(k % size_t(cols));
-                const int row = int(k / size_t(cols));
-                const int x = pad + col * (fam_w + col_gap);
-                const int by = y + row * 30;
-                buttons_.push_back({{x, by, x + fam_w, by + 25}, BtnKind::Family, int(k), families_[k].short_label, ""});
-            }
-            y += int((families_.size() + size_t(cols) - 1) / size_t(cols)) * 30 + 6;
-        }
-
-        // Separate 1x and 2x presets
-        std::vector<int> idx_1x, idx_2x;
-        for (int i = 0; i < int(presets_.size()); ++i) {
-            if (presets_[size_t(i)].is_2x) idx_2x.push_back(i);
-            else idx_1x.push_back(i);
-        }
-
-        // One label per tile. The heading supplies the pass count, and the
-        // current preset's full description remains in the status strip.
-        const int col3_w = (inner_w - col_gap * 2) / 3;
-        auto add_ladder = [&](const std::vector<int>& ids, int& header) {
-            header = -1;
-            if (ids.empty()) return;
-            header = y;
-            y += 20;
-            const int cols = std::min(3, int(ids.size()));
-            const int width = (inner_w - (cols-1)*col_gap) / cols;
-            for (int k = 0; k < int(ids.size()); ++k) {
-                const int index = ids[k];
-                const auto& p = presets_[size_t(index)];
-                std::string label = p.short_label.empty() ? p.id : p.short_label;
-                if (label.rfind(p.is_2x ? "2x " : "1x ", 0) == 0) label.erase(0, 3);
-                const auto split = label.find('>');
-                if (split != std::string::npos)
-                    label.replace(split, 1, " \xe2\x86\x92 ");
-                const int x = pad + (k % cols) * (width + col_gap);
-                const int by = y + (k / cols) * 32;
-                buttons_.push_back({{x, by, x + width, by + 26}, BtnKind::Preset, index, label, ""});
-            }
-            y += ((int(ids.size()) + cols - 1) / cols) * 32 + 6;
+        auto cell=[&](BtnKind kind,const std::string& name,int col,int count,int param=0,int h=27) {
+            int start=col*(inner_w+6)/count;
+            add(kind,name,start,(col+1)*(inner_w+6)/count-start-6,param,h);
         };
-        add_ladder(idx_1x, y_1x_header_);
-        add_ladder(idx_2x, y_2x_header_);
-
-        y_ctrl_header_ = y;
-        y += 20;
-
-        // Mode toggles row (3 buttons)
-        buttons_.push_back({{pad, y, pad + col3_w, y + 28}, BtnKind::ToggleEnabled, 0, "ON", ""});
-        buttons_.push_back({{pad + col3_w + col_gap, y, pad + col3_w * 2 + col_gap, y + 28}, BtnKind::ToggleSync, 0, "SYNC", ""});
-        buttons_.push_back({{pad + (col3_w + col_gap) * 2, y, pad + inner_w, y + 28}, BtnKind::ToggleNative, 0, "Fast", ""});
-        y += 34;
-
-        if (hooks_.get_deadline && hooks_.set_deadline) {
-            buttons_.push_back({{pad, y, pad + col2_w, y + 26}, BtnKind::ToggleDeadline, 0, "NPU deadline", ""});
-            buttons_.push_back({{pad + col2_w + col_gap, y, pad + col2_w + col_gap + 76, y + 26},
-                                BtnKind::DeadlineRate, 0, "", ""});
-            rc_deadline_status_ = {pad + col2_w + col_gap + 78, y, pad + inner_w, y + 26};
-            y += 32;
-        }
-
-        // Strength (- / label / +) + Boost cycle + Split A/B/Cursor/Loupe
-        buttons_.push_back({{pad, y, pad + 24, y + 26}, BtnKind::StrengthDown, 0, "-", ""});
-        rc_strength_lbl_ = {pad + 27, y, pad + 111, y + 26};
-        buttons_.push_back({{pad + 114, y, pad + 138, y + 26}, BtnKind::StrengthUp, 0, "+", ""});
-        buttons_.push_back({{pad + 144, y, pad + 225, y + 26}, BtnKind::CycleBoost, 0, "Boost", ""});
-        buttons_.push_back({{pad + 231, y, pad + inner_w, y + 26}, BtnKind::CycleSplit, 0, "Split", ""});
-        y += 32;
-
-        if (tools_open_) {
-            // Extra tools row (4 buttons): Auto Governor | HUD Guard | X-Ray | Snap PNG
-            const int gap4 = 6;
-            const int col4_w = (inner_w - gap4 * 3) / 4;
-            buttons_.push_back({{pad, y, pad + col4_w, y + 26}, BtnKind::ToggleAuto, 0, "Auto", ""});
-            buttons_.push_back({{pad + (col4_w + gap4), y, pad + col4_w * 2 + gap4, y + 26}, BtnKind::ToggleHudGuard, 0, "HUD", ""});
-            buttons_.push_back({{pad + (col4_w + gap4) * 2, y, pad + col4_w * 3 + gap4 * 2, y + 26}, BtnKind::CycleXray, 0, "X-Ray", ""});
-            buttons_.push_back({{pad + (col4_w + gap4) * 3, y, pad + inner_w, y + 26}, BtnKind::SnapPng, 0, "Snap PNG", ""});
-            y += 32;
-
+        auto heading=[&](const wchar_t* label) {
+            headings_.push_back({y,label});
+            y+=21;
+        };
+        add(BtnKind::StepPreset,"<",0,32,-1);
+        add(BtnKind::CurrentPreset,"Current",38,inner_w-76);
+        add(BtnKind::StepPreset,">",inner_w-32,32,1);
+        y=94;
+        add(BtnKind::ToggleEnabled,"Effect",0,90);
+        add(BtnKind::ToggleSync,"Sync",96,78);
+        add(BtnKind::ToggleAuto,"Auto preset",180,84);
+        add(BtnKind::CycleSplit,"Split",270,102);
+        y=130;
+        cell(BtnKind::Presets,"Presets",0,5);
+        cell(BtnKind::Image,"Image",1,5);
+        cell(BtnKind::Fovea,"Fovea",2,5);
+        cell(BtnKind::Tools,"Tools",3,5);
+        cell(BtnKind::Capture,"Capture",4,5);
+        y=168;
+        auto motion=[&]() {
             if (hooks_.get_local_motion && hooks_.set_local_motion) {
-                buttons_.push_back({{pad, y, pad + inner_w, y + 26}, BtnKind::ToggleLocalMotion, 0, "Local motion", ""});
-                y += 32;
+                add(BtnKind::ToggleLocalMotion,"Local motion",0,inner_w);
+                y+=32;
             }
-
-            // Per-App Auto-Profile Pin row
-            buttons_.push_back({{pad, y, pad + inner_w, y + 25}, BtnKind::PinApp, 0, "Pin App", ""});
-            y += 30;
-
+        };
+        switch (page_) {
+        case BtnKind::Presets: {
+            // Group by cost structure. Button parameters remain manifest indices,
+            // so preset stepping and persisted choices keep their original order.
+            const wchar_t* titles[]={L"Single pass",L"Two passes  /  same grid",
+                                    L"Two passes  /  mixed grids",L"Tiled stills"};
+            for (int group=0;group<4;++group) {
+                std::vector<int> ids;
+                for(int i=0;i<int(presets_.size());++i) {
+                    const auto& p=presets_[i];
+                    const int type=p.is_tile_ref ? 3 : !p.is_2x ? 0 :
+                        (p.pass2_idx<0 || p.pass1_idx==p.pass2_idx) ? 1 : 2;
+                    if(type==group) ids.push_back(i);
+                }
+                if (ids.empty()) continue;
+                heading(titles[group]);
+                const int cols=std::min(group==0?5:group==2?4:3,int(ids.size()));
+                for(int k=0;k<int(ids.size());++k) {
+                    const int n=std::min(cols,int(ids.size())-k/cols*cols);
+                    const auto& p=presets_[ids[k]];
+                    std::string label=p.short_label.empty()?p.id:p.short_label;
+                    if (!p.is_tile_ref && label.rfind(p.is_2x?"2x ":"1x ",0)==0) label.erase(0,3);
+                    if (auto arrow=label.find('>');arrow!=std::string::npos)
+                        label.replace(arrow,1," \xe2\x86\x92 ");
+                    cell(BtnKind::Preset,label,k%cols,n,ids[k],30);
+                    if (k%cols==cols-1 || k+1==int(ids.size())) y+=34;
+                }
+                y+=6;
+            }
+            if(y<371) y=371;
+            add(BtnKind::Slider,"Strength",0,inner_w,0,32);
+            y+=38;
+            break;
         }
-        y_footer_ = y;
-        panel_h_ = y + 22;
+        case BtnKind::Models: {
+            heading(L"Installed models");
+            const int count=int(families_.size());
+            const int last=std::max(0,count-1)/models_per_page;
+            model_page_=std::clamp(model_page_,0,last);
+            const int first=model_page_*models_per_page;
+            for(int i=first;i<std::min(first+models_per_page,count);++i) {
+                add(BtnKind::Family,families_[i].short_label,0,inner_w,i,35);
+                y+=41;
+            }
+            if(last) {
+                y=400;
+                add(BtnKind::ModelPage,"Previous",0,115,-1);
+                add(BtnKind::ModelPage,"Next",inner_w-115,115,1);
+            }
+            break;
+        }
+        case BtnKind::Image: {
+            heading(L"Neural correction");
+            const char* labels[]={"Strength","Lighting","Color","Detail","Highlight guard"};
+            for(int i=0;i<5;++i) {
+                add(BtnKind::Slider,labels[i],0,inner_w,i,29);
+                y+=33;
+            }
+            y+=4;
+            cell(BtnKind::CycleBoost,"Boost",0,3);
+            cell(BtnKind::ToggleNative,"Filter",1,3);
+            cell(BtnKind::ToggleHudGuard,"HUD",2,3);
+            y+=33;
+            cell(BtnKind::StoreImage,"Store A",0,3);
+            cell(BtnKind::RestoreImage,"Swap A/B",1,3);
+            cell(BtnKind::ResetImage,"Reset tuning",2,3);
+            y+=33;
+            break;
+        }
+        case BtnKind::Fovea: {
+            add(BtnKind::Foveation,"Foveated NR",0,157);
+            add(BtnKind::PairMode,"1x only",163,103);
+            add(BtnKind::ResetFocus,"Reset center and views",272,100);
+            y+=32;
+            const char* singles[]={"1x Step","1x 384","1x 320"};
+            for(int i=0;i<3;++i) add(BtnKind::SingleMode,singles[i],93+95*i,89,i,25);
+            y+=29;
+            const char* modes[]={"Step","Balanced","Dense","Step","Mixed","Fast"};
+            for (int row=0;row<2;++row) {
+                for(int col=0;col<3;++col) {
+                    int i=row*3+col;
+                    add(BtnKind::PairMode,modes[i],93+95*col,89,i+1,25);
+                }
+                y+=29;
+            }
+            motion();
+            const char* labels[]={"Center width","Center height","X offset","Y offset"};
+            for(int i=0;i<4;++i) {
+                cell(BtnKind::Slider,labels[i],i%2,2,5+i,28);
+                if(i%2) y+=32;
+            }
+            auto views=[&](BtnKind kind,std::initializer_list<const char*> labels) {
+                int i=0,n=int(labels.size());
+                for(auto label:labels) {
+                    add(kind,label,93+285*i/n,285*(i+1)/n-285*i/n-6,i,25);
+                    ++i;
+                }
+                y+=29;
+            };
+            views(BtnKind::PreviewInput,{"Output","Pass 1","Pass 2"});
+            views(BtnKind::Outline,{"Off","P1","P2","Both"});
+            ++y;
+            break;
+        }
+        case BtnKind::Tools:
+            heading(L"Motion and scheduling");
+            motion();
+            if (hooks_.get_deadline && hooks_.set_deadline) {
+                add(BtnKind::ToggleDeadline,"NPU deadline",0,183);
+                add(BtnKind::DeadlineRate,"Rate",189,76);
+                rc_deadline_status_={pad+271,y,pad+inner_w,y+27};
+                y+=34;
+            }
+            y+=7;
+            heading(L"Inspection");
+            cell(BtnKind::CycleXray,"X-Ray",0,2);
+            cell(BtnKind::SnapPng,"Snap PNG",1,2);
+            y+=42;
+            heading(L"Live performance");
+            info_top_=y;
+            y+=89;
+            break;
+        case BtnKind::Capture: {
+            heading(L"Capture source");
+            auto action=[&](int col,int count,HexEnTray::Action a,const char* label) {
+                cell(BtnKind::CaptureAction,label,col,count,int(a));
+            };
+            action(0,3,HexEnTray::AutoCapture,"Auto");
+            action(1,3,HexEnTray::WindowsCapture,"WGC");
+            action(2,3,HexEnTray::Duplication,"DXGI");
+            y+=33;
+            action(0,2,HexEnTray::LockGame,"Lock in 3 seconds");
+            action(1,2,HexEnTray::Monitor,"Whole display");
+            y+=38;
+            heading(L"Window timing");
+            const char* intervals[]={"System","Async only","Always","Adaptive","Eco"};
+            const int widths[]={70,88,68,78,52};
+            int x=0;
+            for(int i=0;i<5;++i) {
+                add(BtnKind::WindowInterval,intervals[i],x,widths[i],i);
+                x+=widths[i]+4;
+            }
+            y+=31;
+            info_top_=y;
+            y+=104;
+            break;
+        }
+        default: break;
+        }
+        y=std::max(451,y+3);
+        if (page_==BtnKind::Capture) add(BtnKind::CaptureAction,"Retry capture",0,inner_w,int(HexEnTray::Retry));
+        else add(BtnKind::PinApp,"Pin App",0,inner_w);
+        y_footer_=y+31;
+        panel_h_=y_footer_+26;
     }
 
     int hit_test(POINT pt) const {
@@ -646,6 +776,10 @@ private:
     std::wstring pair_hint(int idx,foveated::Settings s) const {
         if (hover_idx_<0 || hover_idx_>=int(buttons_.size())) return {};
         const auto& b=buttons_[hover_idx_];
+        if (b.kind==BtnKind::SingleMode)
+            return b.param ? L"Sync 1x 448 or 512   /   limits center to protect edges" :
+                             L"Sync 1x   /   use the next smaller compatible grid";
+        if (b.kind==BtnKind::ResetFocus) return L"Reset center and views, keeping grid choices";
         if (b.kind!=BtnKind::PairMode) return {};
         if (!b.param) return L"Use uniform sampling for every 2x preset";
         if ((!hooks_.get_sync || !hooks_.get_sync()) && !foveated::first_only(static_cast<foveated::Pair>(b.param)))
@@ -676,6 +810,13 @@ private:
                 if (hooks_.set_mini) hooks_.set_mini(nm);
                 return;
             }
+            case BtnKind::FoldStrip:
+                toggle_strip(b.param,true);
+                return;
+            case BtnKind::DockLens:
+                lens_.set_docked(!lens_.docked);
+                reflow();
+                return;
             case BtnKind::Compact:
                 toggle_compact();
                 return;
@@ -686,15 +827,20 @@ private:
                 }
                 break;
             case BtnKind::CurrentPreset:
+            case BtnKind::Presets:
+            case BtnKind::Models:
             case BtnKind::Image:
+            case BtnKind::Tools:
             case BtnKind::Fovea:
             case BtnKind::Capture: {
                 const bool was_compact=compact_;
                 compact_=false;
-                image_open_ = b.kind==BtnKind::Image && (was_compact || !image_open_);
-                fovea_open_ = b.kind==BtnKind::Fovea && !fovea_open_;
-                capture_open_ = b.kind==BtnKind::Capture && (was_compact || !capture_open_);
-                models_open_=tools_open_=false;
+                const auto next=b.kind==BtnKind::CurrentPreset || (b.kind==BtnKind::Models && page_==b.kind)
+                    ? BtnKind::Presets : b.kind;
+                if (!was_compact && page_==next) return;
+                if (next==BtnKind::Models)
+                    model_page_=(hooks_.get_family ? hooks_.get_family() : 0)/models_per_page;
+                page_=next;
                 if (was_compact && hooks_.set_compact) hooks_.set_compact(false);
                 reflow();
                 return;
@@ -710,6 +856,7 @@ private:
                 drag_=idx;
                 SetCapture(hwnd_);
                 return;
+            case BtnKind::SingleMode:
             case BtnKind::PairMode:
             case BtnKind::Foveation:
             case BtnKind::PreviewInput:
@@ -720,13 +867,16 @@ private:
                     if (b.kind==BtnKind::Foveation) {
                         s.enabled=!s.enabled;
                         if (!s.enabled) s.outline=s.preview=false;
+                    } else if (b.kind==BtnKind::SingleMode) {
+                        s.single=static_cast<foveated::Single>(b.param);
                     } else if (b.kind==BtnKind::PairMode) {
                         if (!pair_available(hooks_.get_preset ? hooks_.get_preset() : 0,s,b.param)) break;
                         s.pair=static_cast<foveated::Pair>(b.param);
                     } else if (b.kind==BtnKind::ResetFocus) {
-                        const auto pair=s.pair;
-                        s=foveated::Settings{s.enabled};
-                        s.pair=pair;
+                        const auto previous=s;
+                        s=foveated::Settings{previous.enabled};
+                        s.pair=previous.pair;
+                        s.single=previous.single;
                     }
                     else if (s.enabled) {
                         const int current=hooks_.get_preset ? hooks_.get_preset() : -1;
@@ -735,7 +885,7 @@ private:
                         else s.outline=uint8_t(b.param);
                     }
                     hooks_.set_foveation(s);
-                    if (hooks_.save_settings && (b.kind==BtnKind::Foveation || b.kind==BtnKind::PairMode || b.kind==BtnKind::ResetFocus))
+                    if (hooks_.save_settings && (b.kind==BtnKind::Foveation || b.kind==BtnKind::SingleMode || b.kind==BtnKind::PairMode || b.kind==BtnKind::ResetFocus))
                         hooks_.save_settings();
                 }
                 break;
@@ -754,19 +904,13 @@ private:
                     if (hooks_.save_settings) hooks_.save_settings();
                 }
                 break;
-            case BtnKind::Models:
-                models_open_ = !models_open_;
-                image_open_=capture_open_=fovea_open_=tools_open_=false;
+            case BtnKind::ModelPage:
+                model_page_+=b.param;
                 reflow();
-                break;
-            case BtnKind::Tools:
-                tools_open_ = !tools_open_;
-                image_open_=capture_open_=fovea_open_=models_open_=false;
-                reflow();
-                break;
+                return;
             case BtnKind::Family:
                 if (hooks_.set_family) hooks_.set_family(b.param);
-                models_open_ = false;
+                page_=BtnKind::Presets;
                 reflow();
                 break;
             case BtnKind::Preset:
@@ -792,14 +936,6 @@ private:
             }
             case BtnKind::ToggleNative:
                 if (hooks_.get_native && hooks_.set_native) hooks_.set_native(!hooks_.get_native());
-                break;
-            case BtnKind::StrengthDown:
-                if (hooks_.get_strength && hooks_.set_strength)
-                    hooks_.set_strength(std::max(10, hooks_.get_strength() - 10));
-                break;
-            case BtnKind::StrengthUp:
-                if (hooks_.get_strength && hooks_.set_strength)
-                    hooks_.set_strength(std::min(100, hooks_.get_strength() + 10));
                 break;
             case BtnKind::CycleBoost:
                 if (hooks_.cycle_boost) hooks_.cycle_boost();
@@ -839,13 +975,25 @@ private:
     static int slider_min(int param,int hi) {
         return param>=7 ? -hi : param>=5 ? 20 : param==0 ? 10 : 0;
     }
-    int track_left(const Button& b) const { return b.rc.left + (compact_ ? 66 : 112); }
+    int track_left(const Button& b) const { return b.rc.left + (b.param>=5 ? 58 : compact_ ? 66 : 112); }
     void update_drag(int x) {
         if (drag_<0 || drag_>=int(buttons_.size())) return;
         const auto& b=buttons_[size_t(drag_)];
         const int left=track_left(b), width=b.rc.right-48-left;
         const int hi=slider_max(b.param,pending_focus_), minval=slider_min(b.param,hi);
-        const int value=minval+MulDiv(std::clamp(x-left,0,width),hi-minval,width);
+        apply_slider(b,minval+MulDiv(std::clamp(x-left,0,width),hi-minval,width));
+    }
+    void reset_slider(int i) {
+        if (drag_>=0 || i<0 || i>=int(buttons_.size())) return;
+        const auto& b=buttons_[i];
+        if (b.kind!=BtnKind::Slider) return;
+        if (b.param>=5 && hooks_.get_foveation) pending_focus_=hooks_.get_foveation();
+        constexpr int defaults[]={100,100,100,100,0,60,60,0,0};
+        apply_slider(b,defaults[b.param]);
+        if (b.param>=5 && hooks_.set_foveation) hooks_.set_foveation(pending_focus_);
+        if (hooks_.save_settings) hooks_.save_settings();
+    }
+    void apply_slider(const Button& b,int value) {
         if (!b.param) {
             if (hooks_.preview_strength) hooks_.preview_strength(value);
             else if (hooks_.set_strength) hooks_.set_strength(value);
@@ -883,6 +1031,29 @@ private:
         return w;
     }
 
+    // Recessed LCDs and raised, chamfered metal keys share a one-pixel bevel.
+    static void keycap(HDC dc,RECT box,COLORREF base,COLORREF rim,bool inset=false) {
+        auto tone=[&](int lift) {
+            return RGB(std::clamp(GetRValue(base)+lift,0,255),std::clamp(GetGValue(base)+lift,0,255),
+                       std::clamp(GetBValue(base)+lift,0,255));
+        };
+        auto paint=[&](RECT r,COLORREF color) {
+            SetDCBrushColor(dc,color);
+            FillRect(dc,&r,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        };
+        paint(box,RGB(5,8,16));
+        InflateRect(&box,-1,-1);
+        const int x=box.left,y=box.top,r=box.right,b=box.bottom;
+        paint(box,inset?RGB(88,103,126):tone(-16));
+        paint({x,y,r-1,b-1},inset?RGB(3,6,9):rim);
+        paint({x+1,y+1,r-1,b-1},base);
+        if(!inset) {
+            paint({x+1,y+1,r-1,y+2},tone(45));
+            paint({x+1,y+2,r-1,y+4},tone(24));
+            paint({x+1,y+4,r-1,(y+b)/2},tone(13));
+            paint({x+1,b-3,r-1,b-1},tone(-8));
+        }
+    }
     static void fill_round(HDC dc, const RECT& r, int rad, COLORREF fill, COLORREF border) {
         HBRUSH br = CreateSolidBrush(fill);
         HPEN pen = CreatePen(PS_SOLID, 1, border);
@@ -932,16 +1103,22 @@ private:
         }
         if (mini_mode_ && tel.capture_denied) return std::string(buf) + "|wait";
         std::string signature(buf);
+        signature+="|fold"+std::to_string(folded_)+std::to_string(lens_.scale)+std::to_string(lens_.docked);
         if (hooks_.calibrated && hooks_.calibrated()) signature+="|cal";
-        signature+="|fov"+std::to_string(tel.foveated_preset)+tel.pair_grids+tel.pair_center;
+        signature+="|fov"+std::to_string(tel.foveated_preset)+tel.pair_grids+tel.pair_center+tel.protected_center;
         if (hooks_.get_foveation) {
             auto s=hooks_.get_foveation();
-            signature+="|"+std::to_string(int(s.pair))+std::to_string(s.enabled)+
+            signature+="|"+std::to_string(int(s.pair))+std::to_string(int(s.single))+std::to_string(s.enabled)+
                 std::to_string(s.preview)+std::to_string(s.outline)+std::to_string(s.width)+
                 std::to_string(s.height)+"|"+std::to_string(s.x)+"|"+std::to_string(s.y);
         }
         signature += "|" + tel.capture_status;
-        if (capture_open_ && !compact_) signature += tel.capture_detail + tel.capture_target + tel.capture_error + std::to_string(tel.capture_mode)+std::to_string(tel.wgc_policy);
+        signature+="|page"+std::to_string(int(page_))+"|"+std::to_string(model_page_);
+        if (page_==BtnKind::Tools && !compact_ && !mini_mode_)
+            signature+="|"+std::to_string(int(tel.fresh_hz+.5))+"|"+std::to_string(int(tel.suppressed_pct*10+.5))+
+                "|"+std::to_string(tel.width)+"x"+std::to_string(tel.height)+
+                "|"+std::to_string(int(tel.sustained_tops*100+.5));
+        if (page_==BtnKind::Capture && !compact_) signature += tel.capture_detail + tel.capture_target + tel.capture_error + std::to_string(tel.capture_mode)+std::to_string(tel.wgc_policy);
         if (hooks_.get_image && !mini_mode_) {
             auto t=hooks_.get_image();
             signature += "|" + std::to_string(t.lighting) + "|" + std::to_string(t.color) +
@@ -989,7 +1166,7 @@ private:
 
         const bool tiled = cur_p >= 0 && cur_p < int(presets_.size()) && presets_[size_t(cur_p)].is_tile_ref;
         auto focus=hooks_.get_foveation ? hooks_.get_foveation() : foveated::Settings{};
-        if (fovea_open_ && drag_>=0 && drag_<int(buttons_.size()) && buttons_[drag_].param>=5)
+        if (page_==BtnKind::Fovea && drag_>=0 && drag_<int(buttons_.size()) && buttons_[drag_].param>=5)
             focus=pending_focus_;
         capture_width_=tel.width;
         capture_height_=tel.height;
@@ -998,13 +1175,16 @@ private:
                            (active_is_2x ? tel.foveated_preset==cur_p && !tel.pair_grids.empty() : tel.pair_grids.empty()) &&
                            tel.foveated_preset>=0 && tel.foveated_preset<int(presets_.size());
         if (focused && active_is_2x) {
-            active_lbl=active_short+" -> "+tel.pair_grids+(focus.preview==2 ? "  IN 2" : focus.preview ? "  IN 1" : "  FOV");
+            active_lbl=active_short+"  /  "+tel.pair_grids+
+                (focus.preview==2 ? "  Pass 2" : focus.preview ? "  Pass 1" : "  Foveated");
             active_short=tel.pair_grids+" FOV";
         } else if (focused) {
             const auto& work=presets_[tel.foveated_preset];
-            active_lbl=active_short+" -> "+work.res_label+(focus.preview ? "  INPUT" : "  FOV");
+            active_lbl=active_short+"  /  "+work.res_label+(focus.preview ? "    Input" : "  Foveated");
             active_short=work.short_label+" FOV";
         }
+        for (auto pos=active_lbl.find('>');pos!=std::string::npos;pos=active_lbl.find('>',pos+1))
+            active_lbl.replace(pos,1," \xe2\x86\x92 ");
         if (mini_mode_) {
             RECT full{0, 0, panel_w_, panel_h_};
             fill_round(dc, full, 10, RGB(18, 22, 30), RGB(72, 88, 116));
@@ -1043,12 +1223,12 @@ private:
             } else if (tel.npu_watts >= 0.0 && tel.active_tops > 0.05) {
                 std::snprintf(pill, sizeof(pill), "%s %.0fHz %.1fT %.1fW",
                               active_short.c_str(),
-                              tel.npu_hz > 0.5 ? tel.npu_hz : tel.fps,
+                              tel.npu_hz,
                               tel.active_tops, tel.npu_watts);
             } else if (tel.active_tops > 0.05) {
                 std::snprintf(pill, sizeof(pill), "%s | %.0fHz | %.1fT",
                               active_short.c_str(),
-                              tel.npu_hz > 0.5 ? tel.npu_hz : tel.fps,
+                              tel.npu_hz,
                               tel.active_tops);
             } else {
                 std::snprintf(pill, sizeof(pill), "%s | %.0f FPS | %.1fms",
@@ -1079,149 +1259,127 @@ private:
             return;
         }
 
-        // Background + outer border
-        RECT full{0, 0, panel_w_, panel_h_};
-        fill_round(dc, full, 10, RGB(18, 22, 30), RGB(62, 74, 96));
-
-        // Header bar
-        RECT hdr{1, 1, panel_w_ - 1, 33};
-        HBRUSH hbr = CreateSolidBrush(RGB(26, 33, 46));
-        FillRect(dc, &hdr, hbr);
-        DeleteObject(hbr);
-
-        SetBkMode(dc, TRANSPARENT);
-        SelectObject(dc, font_title_);
-        SetTextColor(dc, RGB(235, 244, 255));
-        RECT tr{12, 6, panel_w_ - 134, 28};
-        std::wstring whdr = compact_ ? L"HexEn" : to_wide(tel.header_title.empty() ? std::string("HexEn · Hexagon V81") : tel.header_title);
-        if (!compact_ && cur_f>=0 && cur_f<int(families_.size()) && !families_[cur_f].short_label.empty())
-            whdr = L"HexEn   /   " + to_wide(families_[cur_f].short_label);
-        DrawTextW(dc, whdr.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-        const bool show_ladder = !compact_ && !image_open_ && !capture_open_ && !fovea_open_;
+        // Persistent navigation and status. Only the content below the tabs changes.
+        RECT full{0,0,panel_w_,panel_h_};
+        keycap(dc,full,RGB(27,32,47),RGB(134,152,182));
+        RECT chassis{4,4,panel_w_-4,panel_h_-4};
+        SetDCBrushColor(dc,RGB(23,28,42));
+        FillRect(dc,&chassis,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        SetBkMode(dc,TRANSPARENT);
+        auto text=[&](RECT rc,const std::wstring& value,HFONT font,COLORREF color,UINT align=DT_LEFT) {
+            SelectObject(dc,font);
+            SetTextColor(dc,color);
+            DrawTextW(dc,value.c_str(),-1,&rc,align|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
+        };
+        constexpr COLORREF accent=RGB(115,222,247), muted=RGB(162,180,201);
+        auto bar=[&](RECT rc,COLORREF color) {
+            HBRUSH brush=CreateSolidBrush(color);
+            FillRect(dc,&rc,brush);
+            DeleteObject(brush);
+        };
+        for(int y=4;y<32;++y) {
+            const int z=std::max(0,24-std::abs(y-11)*3);
+            bar({4,y,panel_w_-4,y+1},RGB(37+z,46+z,68+z));
+        }
+        for(int y=7;y<28;y+=3) bar({7,y,compact_?55:61,y+1},RGB(96,113,146));
+        bar({9,8,compact_?54:58,27},RGB(14,20,34));
+        text({9,6,compact_?54:58,28},L"HexEn",font_title_,is_on?RGB(162,250,122):muted,DT_CENTER);
+        bar({5,32,panel_w_-5,33},RGB(7,11,18));
+        bar({5,33,panel_w_-5,34},RGB(62,76,99));
+        const int mid=panel_w_/2;
+        keycap(dc,{7,35,panel_w_-7,35+grip_h},RGB(45,53,74),RGB(107,123,151));
+        for(int y:{41,45,49}) for(int x:{15,mid+54}) {
+            int end=x==15?mid-54:panel_w_-15;
+            bar({x,y,end,y+1},RGB(16,22,33));
+            bar({x,y+1,end,y+2},RGB(105,121,147));
+        }
+        text({mid-54,35,mid+54,35+grip_h},L"DRAG TO MOVE",font_display_,RGB(219,233,248),DT_CENTER);
+        for(int i=0;i<4;++i) {
+            int x=i<2?7:panel_w_-10;
+            int y=i%2?panel_h_-13:37+grip_h;
+            bar({x,y,x+3,y+3},RGB(84,98,117));
+            bar({x,y+1,x+3,y+2},RGB(7,10,15));
+        }
         if (!compact_) {
-            // 3-line Telemetry box
-            RECT tbox{12, 38, panel_w_ - 12, 98};
-            fill_round(dc, tbox, 6, RGB(12, 16, 22), RGB(44, 54, 72));
-
-            char line1[160], line2[160], line3[160];
-            const bool has_toast = !tel.toast_text.empty();
-            if (has_toast) {
-                std::snprintf(line1, sizeof(line1), "%s", tel.toast_text.c_str());
-            } else if (tel.family_switching) {
-                std::snprintf(line1, sizeof(line1), "Loading model...");
-            } else if (tel.capture_denied && is_on) {
-                std::snprintf(line1, sizeof(line1), "Windows denied capture. Retrying...");
-            } else {
-                std::snprintf(line1, sizeof(line1), "%s  [%s%s%s]",
-                              active_lbl.c_str(),
-                              is_on ? "ACTIVE" : "BYPASS",
-                              is_auto ? " · AUTO" : "",
-                              is_hud ? " · HUD" : "");
+            if (families_.size()<=1) {
+                const auto model=families_.empty() ? tel.model_title : families_[0].short_label;
+                text({64,4,165,30},to_wide(model),font_body_,muted);
             }
-            if (tel.capture_denied && is_on) {
-                std::snprintf(line2, sizeof(line2), "Run HexEn from the unlocked game desktop.");
-            } else if (tel.fps < 0.05 && is_on && !tel.family_switching) {
-                std::snprintf(line2, sizeof(line2), "Idle    Last NPU %.1f ms    %s%s",
-                              tel.npu_ms, tel.is_dxgi ? "DXGI" : "WGC", tel.zero_copy_ion ? " + ION" : "");
-            } else if (!is_on) {
-                std::snprintf(line2, sizeof(line2), "Effect off    %s", is_sync ? "Sync" : "Async");
-            } else {
-                std::snprintf(line2, sizeof(line2), "%.0f FPS    NPU %.1f ms    Total %.1f ms    %s%s",
-                              tel.fps, tel.npu_ms, tel.total_ms, tel.is_dxgi ? "DXGI" : "WGC",
-                              tel.zero_copy_ion ? " + ION" : "");
+            char stats[192];
+            if (tel.family_switching) std::snprintf(stats,sizeof(stats),"Loading model...");
+            else if (tel.capture_denied && is_on) std::snprintf(stats,sizeof(stats),"Capture denied. Open Capture to retry.");
+            else if (!is_on && lens_.shown()) std::snprintf(stats,sizeof(stats),"Lens only   /   %s   /   Boost 1.75x",
+                cur_p>=0 && cur_p<int(presets_.size()) ?
+                    presets_[lens_preset(presets_,cur_p)].short_label.c_str() : "Preview");
+            else if (!is_on) std::snprintf(stats,sizeof(stats),"Effect paused    /    %s",is_sync?"Sync":"Async");
+            else if (tel.fps<.05) std::snprintf(stats,sizeof(stats),"Idle    /    %s",tel.capture_status.c_str());
+            else std::snprintf(stats,sizeof(stats),"%s     Overlay %.0f FPS     NPU %.1f ms     Dispatch %.1f ms",
+                               tiled || is_sync?"Sync":"Async",tel.fps,tel.npu_ms,tel.total_ms);
+            keycap(dc,{12,68+grip_h,panel_w_-12,91+grip_h},RGB(5,16,21),0,true);
+            text({16,68+grip_h,panel_w_-16,91+grip_h},to_wide(tel.toast_text.empty()?stats:tel.toast_text),
+                 font_body_,tel.toast_text.empty()?RGB(147,238,187):RGB(255,201,115),DT_CENTER);
+            bar({12,156+grip_h,panel_w_-12,157+grip_h},RGB(58,71,89));
+            for(const auto& h:headings_)
+                text({13,h.first,panel_w_-12,h.first+18},h.second,font_bold_,muted);
+            if(page_==BtnKind::Models && families_.size()>models_per_page) {
+                const int pages=(int(families_.size())+models_per_page-1)/models_per_page;
+                text({130,400+grip_h,266,427+grip_h},std::to_wstring(model_page_+1)+L" / "+std::to_wstring(pages),
+                     font_body_,muted,DT_CENTER);
             }
-            std::string energy;
-            if (tel.npu_watts >= 0 || tel.soc_watts >= 0) {
-                auto append = [&](const char* name, double w) {
-                    if (w < 0) return;
-                    char label[40];
-                    std::snprintf(label, sizeof(label), "    %s %.1f W", name, w);
-                    energy += label;
+            if(page_==BtnKind::Tools) {
+                std::string energy;
+                auto rail=[&](const char* name,double watts) {
+                    if(watts<0) return;
+                    char v[48];
+                    std::snprintf(v,sizeof(v),"    %s %.1f W",name,watts);
+                    energy+=v;
                 };
-                append(tel.hwinfo_sources&1 ? "NPU*" : "NPU", tel.npu_watts);
-                append(tel.hwinfo_sources&2 ? "SoC*" : "SoC", tel.soc_watts);
-            } else {
-                if (tel.ac >= 0) energy = tel.ac ? "    AC" : "    Battery";
-                if (tel.battery >= 0) energy += " " + std::to_string(tel.battery) + "%";
-                energy += "    Watts unavailable";
+                rail(tel.hwinfo_sources&1?"NPU*":"NPU",tel.npu_watts);
+                rail(tel.hwinfo_sources&2?"SoC*":"SoC",tel.soc_watts);
+                if(energy.empty()) energy="    Watts unavailable";
+                char work[120];
+                std::snprintf(work,sizeof(work),"%.1f TOPS    %.0f Hz    -- TOPS/W",tel.active_tops,tel.npu_hz);
+                if(tel.npu_watts>=.05 && tel.sustained_tops>.05)
+                    std::snprintf(work,sizeof(work),"%.1f TOPS    %.0f Hz    %.2f TOPS/W",
+                        tel.active_tops,tel.npu_hz,tel.sustained_tops/tel.npu_watts);
+                std::string supply=tel.ac<0?"Power":tel.ac?"AC":"Battery";
+                if(tel.battery>=0) supply+=" "+std::to_string(tel.battery)+"%";
+                std::string source=std::to_string(tel.width)+" x "+std::to_string(tel.height);
+                source+=tel.is_dxgi?"    DXGI":"    WGC";
+                if(tel.zero_copy_ion) source+="    ION";
+                const int y=info_top_;
+                char delivery[112];
+                std::snprintf(delivery,sizeof(delivery),"%.0f fresh corrections/s     %.1f%% suppressed",
+                              tel.fresh_hz,tel.suppressed_pct);
+                fill_round(dc,{12,y,panel_w_-12,y+89},6,RGB(12,16,22),RGB(44,54,72));
+                text({22,y+4,panel_w_-22,y+24},to_wide(delivery),font_body_,accent);
+                text({22,y+24,panel_w_-22,y+44},to_wide(work),font_body_,RGB(215,226,244));
+                text({22,y+44,panel_w_-22,y+64},to_wide(supply+energy),font_body_,RGB(154,223,193));
+                text({22,y+64,panel_w_-22,y+84},to_wide(source),font_body_,muted);
             }
-            if (tel.active_tops > 0.01 && tel.npu_watts >= 0.05 && tel.sustained_tops > 0.05)
-                std::snprintf(line3, sizeof(line3), "%.1f TOPS    %.2f T/W%s",
-                              tel.active_tops, tel.sustained_tops/tel.npu_watts, energy.c_str());
-            else if (tel.active_tops > 0.01)
-                std::snprintf(line3, sizeof(line3), "%.1f TOPS    %.0f Hz%s",
-                              tel.active_tops, tel.npu_hz, energy.c_str());
-            else
-                std::snprintf(line3, sizeof(line3), "Hexagon V81%s", energy.c_str());
-
-            SelectObject(dc, font_bold_);
-            SetTextColor(dc, has_toast ? RGB(130, 245, 185)
-                                       : (!is_on ? RGB(230, 100, 100)
-                                                 : (active_is_2x ? RGB(255, 198, 72) : RGB(82, 218, 255))));
-            RECT tl1{18, 41, panel_w_ - 18, 59};
-            std::wstring wl1 = to_wide(line1);
-            DrawTextW(dc, wl1.c_str(), -1, &tl1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-            SelectObject(dc, font_small_);
-            SetTextColor(dc, RGB(175, 190, 212));
-            RECT tl2{18, 59, panel_w_ - 18, 77};
-            std::wstring wl2 = to_wide(line2);
-            DrawTextW(dc, wl2.c_str(), -1, &tl2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-            SetTextColor(dc, RGB(132, 214, 196));
-            RECT tl3{18, 77, panel_w_ - 18, 95};
-            std::wstring wl3 = to_wide(line3);
-            DrawTextW(dc, wl3.c_str(), -1, &tl3, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-        }
-        if (!compact_ && capture_open_) {
-            const char* modes[]={"Auto","WGC","DXGI"};
-            const char* timing[]={"Window timing follows Windows.",
-                "1 ms window capture in Async only.",
-                "1 ms window capture in Sync and Async.",
-                "Async saves power at high rates on battery.",
-                "Async saves power at high rates on AC and battery."};
-            std::string info[]={
-                std::string("Requested ")+modes[std::clamp(tel.capture_mode,0,2)]+"    "+tel.capture_target,
-                tel.capture_detail,
-                tel.capture_error.empty() ? "No previous capture errors" : "Last error   "+tel.capture_error,
-                tel.shortcut_failures ? "Shortcut unavailable. Use the tray menu." : timing[std::clamp(tel.wgc_policy,0,4)]
-            };
-            SelectObject(dc,font_small_);
-            for (int j=0;j<4;++j) {
-                RECT r{16,175+21*j,panel_w_-16,196+21*j};
-                SetTextColor(dc,j==1 ? RGB(132,226,204) : RGB(190,205,221));
-                DrawTextW(dc,to_wide(info[j]).c_str(),-1,&r,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
+            if(page_==BtnKind::Capture) {
+                const char* timing[]={"System uses the Windows update interval.",
+                    "Async requests 1 ms. Sync uses system timing.",
+                    "Both Sync and Async request 1 ms.",
+                    "Adaptive limits high rates on battery.",
+                    "Eco limits high rates on AC and battery."};
+                int mode=std::clamp(tel.wgc_policy,0,4);
+                if(hover_idx_>=0 && hover_idx_<int(buttons_.size()) &&
+                   buttons_[hover_idx_].kind==BtnKind::WindowInterval) mode=buttons_[hover_idx_].param;
+                const int y=info_top_;
+                text({13,y,383,y+20},to_wide(timing[mode]),font_body_,accent);
+                fill_round(dc,{12,y+27,384,y+100},6,RGB(12,16,22),RGB(44,54,72));
+                const char* modes[]={"Auto","WGC","DXGI"};
+                text({20,y+32,376,y+52},to_wide(std::string("Requested ")+modes[std::clamp(tel.capture_mode,0,2)]+
+                     "    "+tel.capture_target),font_body_,muted);
+                text({20,y+52,376,y+72},to_wide(tel.capture_detail),font_body_,RGB(219,232,247));
+                text({20,y+72,376,y+92},to_wide(tel.capture_error.empty()?"No capture errors":"Last error   "+tel.capture_error),
+                    font_small_,tel.capture_error.empty()?muted:RGB(255,190,118));
             }
-        }
-        if (show_ladder) {
-            // Section headers
-            auto draw_hdr = [&](int yy, const wchar_t* txt, COLORREF col) {
-                if (yy < 0) return;
-                SelectObject(dc, font_bold_);
-                SetTextColor(dc, col);
-                RECT r{14, yy, panel_w_ - 14, yy + 16};
-                DrawTextW(dc, txt, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            };
-            draw_hdr(y_1x_header_, L"1x   Single pass", RGB(96, 205, 245));
-            draw_hdr(y_2x_header_, L"2x   Two passes", RGB(255, 190, 68));
-            draw_hdr(y_ctrl_header_, L"Controls", RGB(155, 170, 195));
-
-            // Strength center readout
-            fill_round(dc, rc_strength_lbl_, 5, RGB(24, 30, 40), RGB(48, 58, 76));
-            char sbuf[48];
-            std::snprintf(sbuf, sizeof(sbuf), "Str %d%%", str_pct);
-            SelectObject(dc, font_body_);
-            SetTextColor(dc, RGB(220, 230, 245));
-            std::wstring ws = to_wide(sbuf);
-            RECT srr = rc_strength_lbl_;
-            DrawTextW(dc, ws.c_str(), -1, &srr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
         }
         const int deadline = hooks_.get_deadline ? hooks_.get_deadline() : 0;
         const bool local_motion = hooks_.get_local_motion && hooks_.get_local_motion();
-        if (show_ladder && hooks_.get_deadline && hooks_.set_deadline) {
+        if (!compact_ && page_==BtnKind::Tools && hooks_.get_deadline && hooks_.set_deadline) {
             using State = overlay_extras::DeadlineState;
             const wchar_t* status = L"BURST";
             COLORREF color = RGB(160, 185, 208);
@@ -1255,7 +1413,35 @@ private:
             COLORREF fg = RGB(225, 234, 248);
             std::string label = b.text;
 
+            if (b.kind==BtnKind::FoldStrip) {
+                const bool up=!(folded_&b.param);
+                if(up && b.param==1) label+=lens_.scale==3?" 3x":" 1x";
+                keycap(dc,b.rc,up?RGB(17,27,41):RGB(57,67,87),RGB(130,147,168),up);
+                const int x=b.rc.left+5;
+                auto led=up?(b.param==1?RGB(99,241,255):RGB(163,246,102)):RGB(118,126,143);
+                bar({x,13,x+4,21},led);
+                bar({x,13,x+4,14},RGB(227,247,255));
+                RECT rc=b.rc; rc.left+=9;
+                text(rc,to_wide(label),font_small_,hov?RGB(255,255,255):up?led:fg,DT_CENTER);
+                continue;
+            }
+            if (!compact_ && tab(b.kind)) {
+                const bool current=page_==b.kind;
+                if(hov) bar(b.rc,RGB(30,43,57));
+                if(current) bar({b.rc.left,154+grip_h,b.rc.right,157+grip_h},accent);
+                RECT rc=b.rc;
+                rc.bottom-=3;
+                text(rc,to_wide(label),current?font_bold_:font_body_,current?accent:hov?RGB(242,247,255):muted,DT_CENTER);
+                const bool marked=(b.kind==BtnKind::Fovea && focus.enabled) ||
+                    (b.kind==BtnKind::Image && hooks_.get_image && hooks_.get_image().active()) ||
+                    (b.kind==BtnKind::Capture && tel.capture_denied);
+                if (marked && !current)
+                    bar({rc.right-6,rc.top+4,rc.right-2,rc.top+8},b.kind==BtnKind::Capture?RGB(253,159,98):accent);
+                continue;
+            }
             if (b.kind==BtnKind::Slider) {
+                if(b.param==5) label="Width";
+                if(b.param==6) label="Height";
                 const auto t=hooks_.get_image ? hooks_.get_image() : overlay_extras::ImageTuning{};
                 const int values[]={str_pct,t.lighting,t.color,t.detail,t.highlights,focus.width,focus.height,focus.x,focus.y};
                 const int v=values[b.param], maxval=slider_max(b.param,focus), minval=slider_min(b.param,maxval);
@@ -1269,7 +1455,8 @@ private:
                     int tick=left+MulDiv(100,right-left,150);
                     fill_round(dc,{tick-1,cy-5,tick+1,cy+5},1,RGB(135,210,184),RGB(135,210,184));
                 }
-                fill_round(dc,{x-5,cy-6,x+6,cy+6},6,RGB(157,218,255),RGB(178,233,255));
+                keycap(dc,{x-6,cy-8,x+7,cy+8},RGB(112,140,170),RGB(220,242,255));
+                for(int z=-2;z<=2;z+=2) bar({x+z,cy-4,x+z+1,cy+4},RGB(35,54,75));
                 SelectObject(dc,compact_?font_small_:font_body_);
                 SetTextColor(dc,RGB(226,236,248));
                 RECT name{b.rc.left+7,b.rc.top,left-5,b.rc.bottom};
@@ -1299,6 +1486,19 @@ private:
                     bd=amber ? RGB(255,181,68) : RGB(70,189,222);
                     fg=amber ? RGB(255,215,167) : RGB(172,243,255);
                 }
+            } else if (b.kind==BtnKind::ResetFocus) {
+                label="Reset";
+            } else if (b.kind==BtnKind::SingleMode) {
+                if (!b.param) {
+                    RECT rc{12,b.rc.top,b.rc.left-4,b.rc.bottom};
+                    SelectObject(dc,font_body_);
+                    SetTextColor(dc,RGB(166,190,211));
+                    DrawTextW(dc,L"1x  Grid",-1,&rc,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+                }
+                label=label.substr(3);
+                if (int(focus.single)==b.param) {
+                    bg=RGB(22,66,84); bd=RGB(70,189,222); fg=RGB(172,243,255);
+                }
             } else if (b.kind==BtnKind::PairMode) {
                 if (b.param==1 || b.param==4) {
                     RECT rc{12,b.rc.top,b.rc.left-4,b.rc.bottom};
@@ -1310,19 +1510,13 @@ private:
                     bg=RGB(22,66,84); bd=RGB(70,189,222); fg=RGB(172,243,255);
                 }
                 if (!pair_available(cur_p,focus,b.param)) fg=RGB(118,132,150);
-            } else if (b.kind==BtnKind::Fovea) {
-                if (focus.enabled) label+=" *";
-                if (fovea_open_) { bg=RGB(22,66,84); bd=RGB(70,189,222); }
-            } else if (b.kind==BtnKind::Image || b.kind==BtnKind::Capture) {
-                const bool image=b.kind==BtnKind::Image;
-                bool open=!compact_ && (image?image_open_:capture_open_);
-                if (compact_ && !image) label=tel.toast_text.empty()?tel.capture_status:tel.toast_text;
-                else if (open) label+="   -";
-                else if (image && hooks_.get_image && hooks_.get_image().active()) label+=" *";
-                if (open) { bg=RGB(22,66,84); bd=RGB(70,189,222); }
+            } else if (b.kind==BtnKind::Capture && compact_) {
+                label=tel.toast_text.empty()?tel.capture_status:tel.toast_text;
             } else if (b.kind==BtnKind::CurrentPreset) {
-                label=(cur_f>=0 && cur_f<int(families_.size()) ? families_[cur_f].short_label+"   " : "")+
-                    (fovea_open_ && cur_p>=0 && cur_p<int(presets_.size()) ? presets_[cur_p].short_label : active_short);
+                label=compact_ ? (cur_f>=0 && cur_f<int(families_.size()) ?
+                    families_[cur_f].short_label+"   " : "")+active_short : active_lbl;
+                bg=hov?RGB(34,53,74):RGB(22,33,46);
+                fg=active_is_2x?RGB(255,205,124):accent;
             } else if (b.kind==BtnKind::RestoreImage && !have_stored_image_) {
                 fg=RGB(130,146,170);
             } else if (b.kind==BtnKind::CaptureAction && b.param>=int(HexEnTray::AutoCapture) &&
@@ -1334,30 +1528,26 @@ private:
             } else if (b.kind == BtnKind::ToggleMini) {
                 bg = hov ? RGB(52, 76, 108) : RGB(40, 48, 64);
                 bd = hov ? RGB(112, 186, 240) : RGB(68, 78, 98);
-            } else if (b.kind == BtnKind::Models || b.kind == BtnKind::Tools) {
-                const bool models = b.kind == BtnKind::Models;
-                const bool open = models ? models_open_ : tools_open_;
-                if (models) label = "Models";
-                if (!models && !open && (is_auto || is_hud || xray_m || tel.current_app_pinned || local_motion))
-                    label = "Tools  *";
-                label += open ? "   -" : "   +";
-                if (open) {
-                    bg = RGB(22, 66, 84);
-                    bd = RGB(70, 189, 222);
-                }
+            } else if (b.kind==BtnKind::Models) {
+                label=cur_f>=0 && cur_f<int(families_.size()) ? families_[cur_f].short_label : "Models";
+                label+=page_==BtnKind::Models?"   ^":"   \xe2\x96\xbe";
+                if(page_==BtnKind::Models) { fg=accent; bd=RGB(70,189,222); }
+            } else if (b.kind==BtnKind::ModelPage) {
+                if ((b.param<0 && !model_page_) || (b.param>0 &&
+                    (model_page_+1)*models_per_page>=int(families_.size()))) fg=RGB(118,132,150);
             } else if (b.kind == BtnKind::Family) {
                 const bool sel = (b.param == cur_f);
                 if (sel) {
-                    bg = RGB(20, 96, 62);
-                    bd = RGB(104, 232, 162);
+                    bg = RGB(22,66,84);
+                    bd = RGB(70,189,222);
                     fg = RGB(255, 255, 255);
                 }
             } else if (b.kind == BtnKind::Preset) {
                 const bool sel = (b.param == cur_p);
                 const bool is2 = (b.param >= 0 && b.param < int(presets_.size()) && presets_[size_t(b.param)].is_2x);
                 if (sel) {
-                    bg = is2 ? RGB(125, 82, 16) : RGB(16, 86, 118);
-                    bd = is2 ? RGB(255, 196, 66) : RGB(78, 215, 255);
+                    bg = is2 ? RGB(79,57,27) : RGB(22,66,84);
+                    bd = is2 ? RGB(236,177,89) : RGB(70,189,222);
                     fg = RGB(255, 255, 255);
                 }
             } else if (b.kind == BtnKind::ToggleEnabled) {
@@ -1365,15 +1555,14 @@ private:
                 bg = is_on ? RGB(22, 92, 54) : RGB(112, 34, 42);
                 bd = is_on ? RGB(72, 210, 130) : RGB(225, 92, 102);
             } else if (checkbox) {
-                bg = checked ? RGB(22, 76, 120) : (hov ? RGB(44, 56, 76) : RGB(30, 38, 52));
-                bd = checked ? RGB(88, 198, 255) : (hov ? RGB(105, 130, 170) : RGB(68, 82, 106));
+                bg = checked ? RGB(22,55,71) : (hov ? RGB(44, 56, 76) : RGB(30, 38, 52));
+                bd = checked ? RGB(63,140,168) : (hov ? RGB(105, 130, 170) : RGB(68, 82, 106));
                 fg = checked ? RGB(255, 255, 255) : RGB(215, 226, 244);
             } else if (b.kind == BtnKind::DeadlineRate) {
                 label = std::to_string(deadline ? deadline : last_deadline_hz_) + " Hz";
             } else if (b.kind == BtnKind::ToggleNative) {
                 label = is_nat ? "RGB-JBU" : "Bilinear";
-                bg = is_nat ? RGB(78, 52, 114) : RGB(44, 52, 70);
-                bd = is_nat ? RGB(178, 128, 245) : RGB(78, 92, 116);
+                label = "Filter   " + label;
             } else if (b.kind == BtnKind::CycleBoost) {
                 char bb[32];
                 std::snprintf(bb, sizeof(bb), "Boost %.2fx", bst);
@@ -1432,12 +1621,30 @@ private:
                 }
             }
 
-            fill_round(dc, b.rc, 5, bg, bd);
+            const bool display=b.kind==BtnKind::CurrentPreset || (b.kind==BtnKind::Capture && compact_);
+            if(display) { bg=RGB(4,14,19); fg=active_is_2x?RGB(255,198,92):RGB(164,250,114); }
+            keycap(dc,b.rc,bg,bd,display);
+            if(display && !compact_) {
+                for(int q=0;q<5;++q) {
+                    int x=b.rc.left+10+q*4;
+                    int h=is_on ? 3+std::clamp(int(tel.fresh_hz/6)-2*std::abs(q-2),0,10) : 2;
+                    for(int z=0;z<h;z+=3)
+                        bar({x,b.rc.bottom-7-z,x+3,b.rc.bottom-5-z},is_on?fg:muted);
+                }
+            }
+            if (b.kind==BtnKind::Family) {
+                const bool selected=b.param==cur_f;
+                text({b.rc.left+12,b.rc.top,b.rc.right-86,b.rc.bottom},to_wide(label),
+                    selected?font_bold_:font_body_,fg);
+                text({b.rc.right-85,b.rc.top,b.rc.right-12,b.rc.bottom},
+                    selected?L"Active":L"Switch",font_body_,selected?accent:muted,DT_RIGHT);
+                continue;
+            }
             if (checkbox) {
                 const int cy = (b.rc.top + b.rc.bottom) / 2;
                 const RECT cb{b.rc.left + 11, cy - 7, b.rc.left + 25, cy + 7};
                 fill_round(dc, cb, 3,
-                           checked ? RGB(42, 152, 238) : RGB(14, 18, 26),
+                           checked ? RGB(38, 142, 168) : RGB(14, 18, 26),
                            checked ? RGB(154, 228, 255) : RGB(118, 136, 164));
                 if (checked) {
                     HPEN cpen = CreatePen(PS_SOLID, 2, RGB(255, 255, 255));
@@ -1466,10 +1673,16 @@ private:
             const bool compact_btn = (b.kind==BtnKind::WindowInterval || b.kind == BtnKind::ToggleAuto || b.kind == BtnKind::ToggleHudGuard ||
                                       b.kind == BtnKind::CycleXray || b.kind == BtnKind::SnapPng ||
                                       b.kind == BtnKind::PinApp);
-            SelectObject(dc, bold_sel ? font_bold_ : (compact_btn ? font_small_ : font_body_));
+            SelectObject(dc, display?font_display_:bold_sel ? font_bold_ : (compact_btn ? font_small_ : font_body_));
             SetTextColor(dc, fg);
             std::wstring wl = to_wide(label);
             RECT rtxt = b.rc;
+            if (display && !compact_) {
+                rtxt.left+=30; rtxt.right-=8;
+                SIZE width{};
+                GetTextExtentPoint32W(dc,wl.c_str(),int(wl.size()),&width);
+                if (width.cx>rtxt.right-rtxt.left) SelectObject(dc,font_body_);
+            }
             if (!b.sub.empty()) {
                 rtxt.left += 8;
                 DrawTextW(dc, wl.c_str(), -1, &rtxt, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -1490,9 +1703,9 @@ private:
         SelectObject(dc, font_small_);
         SetTextColor(dc, RGB(124, 138, 162));
         RECT rf{8, y_footer_, panel_w_ - 8, panel_h_ - 4};
-        const auto hint=fovea_open_ ? pair_hint(cur_p,focus) : std::wstring{};
-        const std::wstring footer=compact_ ? to_wide(active_short+"    "+std::to_string(int(tel.fps+.5))+" FPS    "+(is_sync?"Sync":"Async"))
-            : fovea_open_ ? (
+        const auto hint=page_==BtnKind::Fovea ? pair_hint(cur_p,focus) : std::wstring{};
+        std::wstring footer=compact_ ? to_wide(active_short+"    "+std::to_string(int(tel.fps+.5))+" FPS    "+(is_sync?"Sync":"Async"))
+            : page_==BtnKind::Fovea ? (
                 tiled ? L"Paused   /   tiled still preset" :
                 !hint.empty() ? hint :
                 !focus.enabled ? L"Enable Foveated NR to use these settings" :
@@ -1501,14 +1714,47 @@ private:
                 active_is_2x && focus.pair==foveated::Pair::Off ? L"2x uniform   /   select a mode in either row" :
                 active_is_2x && focus.pair==foveated::Pair::Dense && (focus.width>65 || focus.height>65) ?
                     L"Dense paused   /   reduce both axes to 65% or less" :
-                !is_on ? L"Enable Effect to check the working grid" :
+                !is_on && !lens_.shown() ? L"Enable Effect or Lens to check the working grid" :
+                !focused && !active_is_2x && focus.single!=foveated::Single::Step ?
+                    L"Uniform   /   choose 448 or 512 with the target installed" :
                 !focused ? L"Uniform   /   no compatible smaller grid for this mode" :
                 active_is_2x ? to_wide((focus.preview==2 ? "Input 2    " : focus.preview ? "Input 1    " : is_sync ? "Grids  " : local_motion ? "Async + motion   " : "Async   ")+tel.pair_grids+"     Center  "+tel.pair_center) :
                 focus.preview ? L"Packed input preview   /   snapshots stay clean" :
+                !tel.protected_center.empty() ? to_wide("Protected center   "+tel.protected_center+"    /    adaptive edges") :
                 L"Center protected   /   edges use fewer samples")
-            : image_open_ ? L"Lighting, color and detail affect the neural edit only"
-            : capture_open_ ? L"1 ms applies to WGC windows. System restores normal timing."
+            : page_==BtnKind::Image ? L"Store A keeps the four tuning values in memory"
+            : page_==BtnKind::Tools ? L"Local motion uses Async. NPU deadline uses Sync."
+            : page_==BtnKind::Models ? L"Select a model to return to Presets"
+            : page_==BtnKind::Capture ? (tel.shortcut_failures ? L"Shortcut unavailable. Use the tray menu." :
+                L"Try borderless windowed mode if the effect is missing")
             : to_wide(tel.capture_status.empty() ? "Insert   Menu      Ctrl+Alt+N   Mini      Ctrl+Alt+F12   Exit" : tel.capture_status);
+        if(hover_idx_>=0 && hover_idx_<int(buttons_.size())) {
+            const auto& b=buttons_[hover_idx_];
+            switch (b.kind) {
+                case BtnKind::FoldStrip:
+                    footer=b.param==1 ? L"Lens cycles 1x, 3x and off. Right-click glass to hide." :
+                                        L"Show or hide the scrolling display";
+                    break;
+                case BtnKind::DockLens:
+                    footer=L"Drag glass to float. Double-click it to dock.";
+                    break;
+                case BtnKind::Slider: footer=L"Drag to adjust. Right-click to reset this slider."; break;
+                case BtnKind::ToggleSync: footer=is_sync ? L"Uncheck for Async and Local motion" :
+                    L"Sync waits for the correction before display"; break;
+                case BtnKind::ToggleAuto: footer=L"Auto chooses a preset. Picking one turns Auto off."; break;
+                case BtnKind::CurrentPreset: footer=L"Open the preset list"; break;
+                case BtnKind::Tools: footer=L"Live performance, power, TOPS/W and inspection"; break;
+                case BtnKind::Models: footer=L"Switch the active model"; break;
+                case BtnKind::ToggleDeadline: footer=L"Allow lower NPU power when Sync has time to spare"; break;
+                case BtnKind::CycleSplit: footer=L"Cycle comparisons, cursor wipe and loupe"; break;
+                case BtnKind::ToggleNative: footer=L"Switch between RGB-JBU and bilinear filtering"; break;
+                case BtnKind::ToggleHudGuard: footer=L"Protect bright interface text from the neural edit"; break;
+                case BtnKind::Preset:
+                    if(!presets_[b.param].label.empty()) footer=to_wide(presets_[b.param].label);
+                    break;
+                default: break;
+            }
+        }
         DrawTextW(dc, footer.c_str(), -1, &rf,
                   DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
@@ -1531,13 +1777,16 @@ private:
         switch (msg) {
             case WM_MOUSEACTIVATE:
                 return MA_NOACTIVATE;
+            case WM_SETCURSOR:
+                if(LOWORD(lp)==HTCAPTION) { SetCursor(LoadCursorW(nullptr,IDC_SIZEALL)); return TRUE; }
+                return DefWindowProcW(hwnd,msg,wp,lp);
             case WM_NCHITTEST: {
                 POINT pt{short(LOWORD(lp)), short(HIWORD(lp))};
                 ScreenToClient(hwnd, &pt);
                 if (self->mini_mode_) {
                     return (self->hit_test(pt) < 0) ? HTCAPTION : HTCLIENT;
                 }
-                if (pt.y >= 0 && pt.y < 33 && self->hit_test(pt) < 0) {
+                if (pt.y >= 0 && pt.y < 38+grip_h && self->hit_test(pt) < 0) {
                     return HTCAPTION; // Drag anywhere in title bar
                 }
                 return HTCLIENT;
@@ -1568,6 +1817,9 @@ private:
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
                 return 0;
+            case WM_RBUTTONDOWN:
+                self->reset_slider(self->hit_test({short(LOWORD(lp)),short(HIWORD(lp))}));
+                return 0;
             case WM_LBUTTONDOWN: {
                 POINT pt{short(LOWORD(lp)), short(HIWORD(lp))};
                 int idx = self->hit_test(pt);
@@ -1583,7 +1835,25 @@ private:
             case WM_CANCELMODE:
                 self->finish_drag();
                 return 0;
+            case PanelStrip::dock_change:
+                if(wp) self->lens_.set_docked(!self->lens_.docked);
+                self->reflow();
+                return 0;
+            case PanelStrip::fold:
+                self->toggle_strip(int(wp));
+                return 0;
+            case WM_DISPLAYCHANGE:
+                if(self->hwnd_) self->reflow();
+                return 0;
+            case WM_MOVING:
+                self->fit_panel(*reinterpret_cast<RECT*>(lp));
+                return TRUE;
+            case WM_MOVE:
+                if(self->lens_.shown()) self->lens_.place();
+                if(self->marquee_.shown()) self->marquee_.place();
+                return 0;
             case WM_EXITSIZEMOVE: {
+                self->sync_strips();
                 RECT wr{};
                 if (GetWindowRect(hwnd, &wr) && self->hooks_.on_move) {
                     self->hooks_.on_move(int(wr.left), int(wr.top));
@@ -1594,9 +1864,10 @@ private:
                 if (wp == kRefreshTimerId) {
                     self->refresh_timer_ticks_.fetch_add(1, std::memory_order_relaxed);
                     if (self->visible_) {
-                        if ((self->visible_tick_div_++ % 4u) == 0u && self->hooks_.on_visible_tick) {
+                        if (self->shows_power() && (self->visible_tick_div_++ % 4u) == 0u && self->hooks_.on_visible_tick) {
                             self->hooks_.on_visible_tick();
                         }
+                        self->update_strips();
                         if (self->build_paint_signature() != self->last_paint_sig_) {
                             InvalidateRect(hwnd, nullptr, FALSE);
                         }
@@ -1626,11 +1897,7 @@ private:
     std::atomic<uint64_t> refresh_timer_ticks_{0};
     int panel_w_ = 356;
     int panel_h_ = 360;
-    int y_1x_header_ = -1;
-    int y_2x_header_ = -1;
-    int y_ctrl_header_ = 100;
     int y_footer_ = 330;
-    RECT rc_strength_lbl_{};
     int hover_idx_ = -1;
     std::vector<LadderPreset> presets_;
     std::vector<ModelFamilyTab> families_;
@@ -1638,6 +1905,7 @@ private:
     PanelHooks hooks_;
     int last_deadline_hz_ = overlay_extras::default_deadline_hz;
     RECT rc_deadline_status_{};
+    HFONT font_display_=nullptr;
     HFONT font_title_ = nullptr;
     HFONT font_body_ = nullptr;
     HFONT font_bold_ = nullptr;

@@ -1,0 +1,200 @@
+"""Weight-free, device-independent regression cases for the private study."""
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from scripts import fidelity, fidelity_c32 as graph, fidelity_numbers as numbers
+from scripts import fidelity_reference as ref, fidelity_player as player, fidelity_validate as validation
+from scripts.fidelity_search import Trial
+
+
+def fixture(root):
+    """A single real-format attention branch. No downloaded tensors."""
+    (root/"weights").mkdir()
+    tensors=[]
+    ops=[]
+    field=(1,8,8,32)
+    def tensor(name,shape=field,role=0,data=None):
+        file="-"
+        if data is not None:
+            role=3
+            file="weights/"+name+".bin"
+            data.tofile(root/file)
+        tensors.append(list(map(str,[name,role,16,1 if data is not None else 0,1,0,len(shape),*shape,file])))
+        return len(tensors)-1
+    def op(name,kind,inputs,params=None,shape=field):
+        y=tensor(name,shape)
+        ops.append(dict(name=name,type=kind,inputs=inputs,outputs=[y],params=params or []))
+        return y
+    def proj(name,x):
+        w=np.eye(32,dtype="<i2").reshape(1,1,32,32)
+        b=np.zeros(32,dtype="<i2")
+        iw=tensor(name+"_w",w.shape,data=w)
+        ib=tensor(name+"_b",b.shape,data=b)
+        return op(name,"Conv2d",[x,iw,ib],[dict(name="group",value=1),
+            dict(name="pad_amount",values=[0,0,0,0]),dict(name="stride",values=[1,1])])
+    x=tensor("input",role=1)
+    axis=[dict(name="axis",value=3)]
+    q=op("b00_qn0","L2Norm",[proj("b00_q_c",x)],axis)
+    k=op("b00_kn0","L2Norm",[proj("b00_k_c",x)],axis)
+    v=proj("b00_v_c",x)
+    logits=op("b00_logits","MatMul",[q,k],shape=(1,1,64,64))
+    a=op("b00_pr","Softmax",[logits],axis,(1,1,64,64))
+    value=op("b00_pack","Reshape",[v],shape=(1,1,64,32))
+    z=op("b00_h0_at","MatMul",[a,value],shape=(1,1,64,32))
+    y=proj("b00_proj_c",op("b00_unpack","Reshape",[z]))
+    end=op("b00_end","ElementWiseAdd",[y,x])
+    tensors[end][1]="2"
+    graph.q.save(root/"graph.json",ops)
+    graph.q.save(root/"axis_scales.json",{})
+    (root/"tensors.txt").write_text("".join(" ".join(row)+"\n" for row in tensors))
+    return graph.Graph(root)
+
+
+class Fidelity(unittest.TestCase):
+    def test_mathematical_controls(self):
+        proof=numbers.proofs()
+        self.assertLess(max(proof["maximum"].values()),1e-10)
+        self.assertGreater(proof["wrong_logits"],.1)
+        self.assertEqual(numbers.controls()["alternating"],"rejected")
+
+    def test_window_phase(self):
+        x=np.arange(16*24*2).reshape(16,24,2)
+        for pad in ((0,0,0,0),(4,4,4,4),(0,0,4,4),(4,4,0,0)):
+            packed=ref.windows(x,pad)
+            np.testing.assert_array_equal(ref.raster(packed,pad,16,24),x)
+            if pad[0]:
+                self.assertFalse(packed[0,:32].any())
+        with self.assertRaises(ValueError):
+            numbers.mix(np.ones((2,64,64)),np.ones((1,64,4)))
+
+    def test_valid_fold_and_idempotence(self):
+        with tempfile.TemporaryDirectory() as t:
+            g=fixture(Path(t))
+            self.assertTrue(g.inventory()["b00"]["eligible"])
+            v_sha=graph.q.digest(Path(t)/"weights/b00_v_c_w.bin")
+            g.rewrite("b00")
+            g.write()
+            self.assertNotIn("b00_v_c_w",g.id)
+            self.assertEqual(v_sha,graph.q.digest(Path(t)/"weights/b00_v_c_w.bin"))
+            self.assertIn("b00_fold",g.op)
+            self.assertFalse(g.inventory()["b00"]["eligible"])
+            with self.assertRaises((ValueError,KeyError)):
+                g.rewrite("b00")
+
+    def test_side_consumer_and_bad_heads(self):
+        for case in ("side","head","bias","axis","tie"):
+            with self.subTest(case=case),tempfile.TemporaryDirectory() as t:
+                g=fixture(Path(t))
+                if case=="side":
+                    g.op["b00_end"]["inputs"][1]=g.id["b00_v_c"]
+                elif case=="head":
+                    g.op["b00_h0_at"]["name"]="b00_h1_at"
+                elif case=="bias":
+                    np.ones(32,"<i2").tofile(g.src/"weights/b00_v_c_b.bin")
+                elif case=="axis":
+                    g.op["b00_pr"]["params"][0]["value"]=1
+                else:
+                    g.op["b00_q_c"]["inputs"][1]=g.op["b00_v_c"]["inputs"][1]
+                g.index()
+                if case=="tie":
+                    g.rewrite("b00")
+                    g.write()
+                    self.assertIn("b00_v_c_w",g.id)
+                else:
+                    self.assertFalse(g.inventory()["b00"]["eligible"])
+
+    def test_quality(self):
+        s=np.full((16,16,3),140,np.uint8)
+        a,prev=numbers.image(s,s,s)
+        b,_=numbers.image(s,s,s+1,prev)
+        self.assertIsNone(b["relative"])
+        self.assertEqual(b["temporal"],1)
+        self.assertEqual(numbers.screen([a],True,True),"unverified")
+        self.assertNotEqual(numbers.screen([a,dict(a,temporal=0.)],False,False),"byte-matched")
+        self.assertEqual(validation.tier([dict(games=False)]),"unverified")
+        self.assertEqual(validation.tier([dict(games=True,exact=False,history_ok=False,screen="near")]),"history failed")
+
+    def test_no_cross_tier_combinations(self):
+        group=Trial("a",384,("b00","b01"),"V3")
+        rows=fidelity.members(group)
+        self.assertEqual(len(rows),3)
+        ev={s:dict(quality=dict(tier="near",dataset="model",split="validation",policy=numbers.POLICY_VERSION)) for s in rows}
+        self.assertTrue(fidelity.admissible(group,ev,"model"))
+        self.assertFalse(fidelity.admissible(group,ev,"other"))
+        ev[rows[0]]["quality"]["tier"]="byte-matched"
+        self.assertFalse(fidelity.admissible(group,ev,"model"))
+        ev.pop(rows[0])
+        self.assertFalse(fidelity.admissible(group,ev,"model"))
+
+    def test_strategy_checks(self):
+        for t in (Trial("a",640,batch=2),Trial("b",384,mask=("b01","b01")),
+                  Trial("a",384,terminal="V7"),Trial("a",640,schedule="e6d4"),
+                  Trial("b",384,terminal="V4",width=8)):
+            with self.assertRaises(ValueError):
+                t.validate()
+        self.assertEqual(len(fidelity.group_masks(["b00","b01","b02","b28","b29"],"b30")),4)
+        for preset in fidelity.PRESETS:
+            self.assertTrue(fidelity.options([preset,"--dry-run"]).dry_run)
+
+    def test_split_fails_closed(self):
+        with self.assertRaises(ValueError):
+            player.validate_split(dict(calibration={},validation={},final={}))
+
+    def test_prompted_mixed_precision_is_separate(self):
+        s=Trial("b",384,terminal="V2",mix_bits=16)
+        s.validate()
+        self.assertEqual(fidelity.members(s),[s])
+        with self.assertRaises(ValueError):
+            Trial("a",384,terminal="V2",mix_bits=16).validate()
+        with self.assertRaises(ValueError):
+            Trial("b",384,terminal="V1",mix_bits=16).validate()
+
+    def test_real_zero_and_window_isolation(self):
+        from scripts.fidelity_windows import fixtures
+        for bits in (8,16):
+            samples=list(fixtures(bits,8,16))
+            tag,p,v=samples[0]
+            self.assertTrue(np.all(v[:,:,4:]==2**(bits-1)))
+            self.assertTrue(np.all(p.sum(axis=-1)==2**bits-1))
+            for tag,a,b in samples[1:-1]:
+                i=int(tag[1:])
+                others=np.arange(8)!=i
+                self.assertTrue(np.array_equal(a[others],p[others]))
+                self.assertTrue(np.array_equal(b[others],v[others]))
+            self.assertTrue(np.all(samples[-1][2][-1]==2**(bits-1)))
+
+    def test_reference_accuracy_cannot_override_raw_mismatch(self):
+        from scripts.fidelity_ladder import rank
+        def arm(ms):
+            return dict(htp=dict(spill_fill_buffer_bytes=128),samples=[
+                dict(pattern_sha256="same",median_ms=ms,p95_ms=ms,npu_mj=None,soc_mj=None)
+                for _ in range(4)])
+        timing=dict(arms=dict(control=arm(3),trial=arm(2)))
+        self.assertEqual(rank(timing,dict(trial=dict(tier="near")))["winner"],"stock")
+        self.assertEqual(rank(timing,dict(trial=dict(tier="byte-matched")))["winner"],"trial")
+        timing["arms"]["trial"]["htp"]["spill_fill_buffer_bytes"]+=1
+        self.assertEqual(rank(timing,dict(trial=dict(tier="byte-matched")))["winner"],"stock")
+
+    def test_order_needs_locked_frames_and_repeatable_speedup(self):
+        from scripts.fidelity_optin import eligible
+        row=dict(tier="byte-matched",dataset="set1")
+        choice=dict(change_pct=-1.5,p95_change_pct=-1.,wins=4)
+        perf={str(i):{} for i in range(11)}
+        perf["1x_640"]=choice
+        record=dict(perf=perf,validation={i:row for i in range(5)},locked=dict(row,split="final"))
+        self.assertTrue(eligible(record))
+        choice["wins"]=2
+        self.assertFalse(eligible(record))
+        choice["wins"]=4
+        record["locked"]["dataset"]="other"
+        self.assertFalse(eligible(record))
+        record["locked"]=None
+        self.assertFalse(eligible(record))
+
+    def test_requant_clip_count(self):
+        q,clipped=ref.requant(np.array([-1.,0.,255.,256.]),(8,1,0))
+        np.testing.assert_array_equal(q,[0.,0.,255.,255.])
+        self.assertEqual(clipped,2)

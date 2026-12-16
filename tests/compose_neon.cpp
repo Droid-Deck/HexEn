@@ -12,6 +12,63 @@ static void check(bool ok, const char *msg) {
         throw std::runtime_error(msg);
 }
 
+static void check_hex_loupe() {
+    using overlay_extras::SpeedHex;
+    // The upper shoulder extends toward the right, the lower one to the left.
+    constexpr auto upper=SpeedHex::row(200,-85,180),lower=SpeedHex::row(200,85,180);
+    static_assert(upper.left>90 && upper.right>340 && lower.left<60 && lower.right<310);
+    static_assert(SpeedHex::row(200,-28,180).right==380);
+    static_assert(SpeedHex::row(200,28,180).left==20);
+    constexpr int w=401;
+    std::vector<uint32_t> source(w,0xff030506),output(w+2);
+    overlay_extras::OverlayPostView view;
+    view.split_mode=5;
+    view.loupe_half=180;
+    // Compare all aperture edges against a full heatmap, including the
+    // unaligned scalar tail at the end of this 401-pixel row.
+    std::mt19937 rng(894);
+    std::vector<uint32_t> input(w),effect(w);
+    for(int i=0;i<w;++i) {
+        input[i]=0xff000000u|rng();
+        effect[i]=0xff000000u|rng();
+    }
+    auto full=effect;
+    view.xray_mode=2;
+    view.render_xray_span(2,reinterpret_cast<const uint8_t*>(input.data()),
+                          reinterpret_cast<uint8_t*>(full.data()),0,w);
+    for(int cx:{0,200,400}) for(int dy=-90;dy<=90;++dy) {
+        view.cursor_x=cx;
+        view.cursor_y=100;
+        auto actual=effect;
+        view.apply_row_neon(100+dy,w,reinterpret_cast<const uint8_t*>(input.data()),
+                            reinterpret_cast<uint8_t*>(actual.data()),0);
+        auto mask=SpeedHex::row(cx,dy,180);
+        auto rim=SpeedHex::row(cx,dy,182);
+        for(int x=0;x<w;++x) {
+            if(mask.contains(x) && std::abs(dy)<85 && x>mask.left && x<mask.right)
+                check(actual[x]==full[x],"X-Ray edge rounding changed");
+            if(!rim.contains(x)) check(actual[x]==effect[x],"X-Ray escaped its aperture");
+        }
+    }
+    for(int cx:{0,200,400}) for(int xray:{0,1,2}) for(int dy=-90;dy<=90;++dy) {
+        view.cursor_x=cx;
+        view.cursor_y=100;
+        view.xray_mode=xray;
+        std::fill(output.begin(),output.end(),0xff607a96);
+        view.apply_row_neon(100+dy,w,reinterpret_cast<const uint8_t*>(source.data()),
+                            reinterpret_cast<uint8_t*>(output.data()+1),0);
+        check(output.front()==0xff607a96 && output.back()==0xff607a96,"Loupe overrun");
+        for(int x=0;x<w;++x) {
+            const int dx=x-cx;
+            if (std::abs(dy)>87 || std::abs(dx)>183 ||
+                (dy<-65 && dx<-125) || (dy>65 && dx>125))
+                check(output[x+1]==(xray?0xff607a96:source[x]),"Effect leaked beyond sheared edges");
+            if (std::abs(dx)<85 && std::abs(dy)<75)
+                check((output[x+1]==0xff607a96)==!xray,"Loupe center changed");
+        }
+    }
+}
+
 static void exercise(int w, int h, int gw, int gh, int threads, int runs) {
     auto engine = std::make_unique<Engine>(Engine::CompositorCanvasTag{}, gw, gh);
     engine->configure(w, h);
@@ -541,6 +598,7 @@ int main(int argc, char **argv) {
             local_motion_check(true);
             return 0;
         }
+        check_hex_loupe();
         image_controls();
         if (argc==2 && std::string(argv[1])=="--image") {
             image_benchmark();

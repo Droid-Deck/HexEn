@@ -54,6 +54,14 @@ The scene-cut test remains in force. A rejected correction always leaves the cur
 
 Use `--no-fresh-pair` to restore immediate pickup. Use `--fresh-pair` to prefer newer frames even on continuous motion when the timing conditions are met. That can reduce the number of corrections computed each second. Omit both for automatic selection.
 
+#### Longer inference times
+
+The experimental `--fresh-cadence` policy also covers single-pass graphs and work spanning two to eight capture intervals. Use it with uncapped Async and Local motion or temporal reprojection. It replaces the automatic timing policy for the session and skips calibrated Auto profiles. Leave the flag out for the existing behavior.
+
+When a newer input is imminent, only the NPU worker waits. The prediction requires three stable observations, a matching preset and a recent measured execution. It limits predicted slack to 12.5% of the interval budget, 48% of one source interval or 4.5 ms, whichever is smaller. The wait including wake-up allowance never requests more than 5.5 ms. A missed wake triggers a cooldown. Reused results cannot trigger the next wait.
+
+Use [paired replay](PIPELINE_TUNING.md#async-input-timing) to check the tradeoff between age and fresh corrections per second. The timing option leaves the motion acceptance test unchanged.
+
 #### B512 scheduling measurements
 
 A 60 Hz headless replay used the installed B512 ladder, eight threads, strength 100, boost 1.75, temporal 0.30, local motion and reprojection. The cuts sequence cycled through 20 local frames from several scenes. The pan shifted one image by six pixels per frame for 20 positions and then reversed, without duplicating the endpoints. Each arm warmed for two seconds. The table averages per-run statistics across four alternating seven-second rounds for cuts and two six-second rounds for the pan.

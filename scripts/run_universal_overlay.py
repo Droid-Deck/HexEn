@@ -168,6 +168,8 @@ DEFAULT_THREADS = {
 SOURCES = [
     NATIVE_DIR / "universal_hexagon_overlay.cpp",
     NATIVE_DIR / "unified_overlay_panel.hpp",
+    NATIVE_DIR / "panel_strips.hpp",
+    ROOT / "docs" / "images" / "hexen_logo_wordmark.png",
     NATIVE_DIR / "overlay_post_view.hpp",
     NATIVE_DIR / "foveated_nr.hpp",
     NATIVE_DIR / "overlay_extras.hpp",
@@ -176,11 +178,14 @@ SOURCES = [
     NATIVE_DIR / "hwinfo_power.hpp",
     NATIVE_DIR / "overlay_idle.hpp",
     NATIVE_DIR / "qnn_ion_shm.hpp",
+    NATIVE_DIR / "qnn_partition.hpp",
     NATIVE_DIR / "qnn_dep_check.hpp",
     NATIVE_DIR / "universal_v7_engine.hpp",
     NATIVE_DIR / "universal_v8_engine.hpp",
     NATIVE_DIR / "universal_teacher_engine.hpp",
     NATIVE_DIR / "local_motion.hpp",
+    NATIVE_DIR / "pan_recovery.hpp",
+    NATIVE_DIR / "lift_quant.hpp",
     NATIVE_DIR / "correction_cadence.hpp",
     NATIVE_DIR / "pipeline_quality.hpp",
     NATIVE_DIR / "pipeline_auto.hpp",
@@ -283,7 +288,7 @@ def compile_overlay_image(compiler: Path, output: Path, *, windowed: bool = Fals
     with tempfile.TemporaryDirectory(dir=output.parent) as work:
         rc=Path(work)/"hexen.rc"
         obj=Path(work)/"hexen.o"
-        rc.write_text('101 ICON "hexen.ico"\n',encoding="ascii")
+        rc.write_text('101 ICON "hexen.ico"\n102 RCDATA "../docs/images/hexen_logo_wordmark.png"\n',encoding="ascii")
         subprocess.run([windres,"-i",rc,"-O","coff","-o",obj],cwd=NATIVE_DIR,check=True)
         command=overlay_compile_command(compiler,NATIVE_DIR/"universal_hexagon_overlay.cpp",output)
         subprocess.run([*command,obj,*(["-mwindows"] if windowed else [])],cwd=ROOT,check=True)
@@ -623,7 +628,7 @@ def main() -> int:
     ap.add_argument("--force-borderless", action="store_true",
                     help="Convert a windowed target game into borderless fullscreen (helps DX9/DX11 games like Skyrim)")
     ap.add_argument("--tray", action="store_true", help="Stay in the notification area with the effect paused and panel hidden")
-    ap.add_argument("--start-on", action="store_true", help="Enable the effect immediately in tray mode")
+    ap.add_argument("--start-on", action="store_true", help="Enable full-screen enhancement immediately")
     ap.add_argument("--start-off", action="store_true", help="Start in Bypass mode (press Ctrl+Alt+F8 to enable)")
     ap.add_argument("--always-visible", action="store_true", help="Keep overlay visible even when target window loses focus")
     ap.add_argument("--split", choices=["off", "50", "25", "75", "cursor", "loupe"], default=None,
@@ -644,7 +649,10 @@ def main() -> int:
                     help="Window WGC timing. auto requests 1 ms in Async, system uses Windows timing, 1 forces the request in both modes. Adaptive limits sustained high rates on battery, Eco also on AC.")
     ap.add_argument("--early-refresh", action=argparse.BooleanOptionalAction, default=None,
                     help="Experimental Async WGC refresh during slow capture gaps. May increase correction age.")
-    ap.add_argument("--fresh-pair", action=argparse.BooleanOptionalAction, default=None,
+    timing = ap.add_mutually_exclusive_group()
+    timing.add_argument("--fresh-cadence", action="store_true",
+                        help="Experimental Async input timing for graphs spanning multiple frames. Requires motion checks.")
+    timing.add_argument("--fresh-pair", action=argparse.BooleanOptionalAction, default=None,
                     help="Prefer newer inputs in uncapped two-pass Async with motion checks (default automatic after repeated cuts)")
     ap.add_argument("--local-motion", action=argparse.BooleanOptionalAction, default=None,
                     help="Align independently moving regions on the Async display path (default off)")
@@ -662,8 +670,8 @@ def main() -> int:
     ap.add_argument("--self-test", nargs="?", const=str(OUT_DIR / "selftest_report.json"), default=None,
                     help="Run live automated silicon + DWM self-test and write JSON report")
     args = ap.parse_args()
-    if args.start_on and (not args.tray or args.start_off):
-        ap.error("--start-on requires --tray and conflicts with --start-off")
+    if args.start_on and args.start_off:
+        ap.error("--start-on conflicts with --start-off")
     if args.tray and (args.self_test is not None or args.session_log or args.session_seconds or args.measure_energy):
         ap.error("Use foreground mode for timed sessions and self-tests")
     if args.native_power and not args.measure_energy:
@@ -743,6 +751,8 @@ def main() -> int:
         cmd += ["--wgc-interval", args.wgc_interval]
     if args.early_refresh is not None:
         cmd.append("--early-refresh" if args.early_refresh else "--no-early-refresh")
+    if args.fresh_cadence:
+        cmd.append("--fresh-cadence")
     if args.fresh_pair is not None:
         cmd.append("--fresh-pair" if args.fresh_pair else "--no-fresh-pair")
     if args.local_motion is not None:
@@ -832,8 +842,8 @@ def main() -> int:
 
     if args.tray:
         cmd.append("--tray")
-        if args.start_on:
-            cmd.append("--start-on")
+    if args.start_on:
+        cmd.append("--start-on")
     cmd += target_args
     if args.native:
         cmd.append("--native")

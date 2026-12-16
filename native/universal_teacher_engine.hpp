@@ -33,7 +33,9 @@
 #include "returnal_fast_pool.hpp"
 #include "overlay_post_view.hpp"
 #include "local_motion.hpp"
+#include "pan_recovery.hpp"
 #include "foveated_nr.hpp"
+#include "lift_quant.hpp"
 
 namespace universal_teacher {
 
@@ -51,6 +53,19 @@ struct PublishedEffect {
 
 class UniversalTeacherEngine {
 public:
+#ifdef HEXEN_FIDELITY
+    // Only the offline diagnostic executable has these taps.
+    mutable std::vector<float> trace_alpha;
+    mutable bool trace_history=false;
+    void trace_previous(const std::vector<uint8_t>& proxy,const std::vector<uint8_t>& edit) {
+        if (proxy.size()!=prev_proxy_.size()*sizeof(float) || edit.size()!=prev_edit_.size()*sizeof(float))
+            throw std::runtime_error("History geometry mismatch");
+        std::memcpy(prev_proxy_.data(),proxy.data(),proxy.size());
+        std::memcpy(prev_edit_.data(),edit.data(),edit.size());
+        prev_published_.reset();
+        has_prev_=true;
+    }
+#endif
     static constexpr float kPresetBBlendScale = 0.76708984375f; // block30.layer0.blend_scale from preset-b
 
     struct Slot {
@@ -846,19 +861,20 @@ public:
     // Match the immutable published edit with the frame about to be displayed.
     // This is independent of filtering the producer's previous neural output.
     bool align_display(const std::vector<float>& edit_proxy, ProxyView current,
-                       int& dx, int& dy, bool local = false, bool recover_display=false,
-                       bool* recovered=nullptr) const {
+                       int& dx, int& dy, bool local = false, pan::Mode policy=pan::Mode::Off,
+                       bool* recovered=nullptr, float* weight=nullptr) const {
+        if (weight) *weight=1.f;
         if (recovered) *recovered=false;
         dx = dy = 0;
         const size_t need = size_t(grid_h_) * size_t(grid_w_) * 3;
         if (edit_proxy.size() != need || current.size() != need) return !local && !temporal_reprojection_;
-        return estimate_shift_data(edit_proxy.data(), current.data(), dx, dy, local || temporal_reprojection_, local && recover_display, recovered);
+        return estimate_shift_data(edit_proxy.data(), current.data(), dx, dy, local || temporal_reprojection_, local ? policy : pan::Mode::Off, recovered, weight);
     }
 
     // Return false on a hard cut. Match previous RGB to current RGB.
     bool estimate_shift_data(const float* edit_proxy, const float* cur_proxy,
                              int& out_dx, int& out_dy, bool history,
-                             bool recover_display=false, bool* recovered=nullptr) const {
+                             pan::Mode policy=pan::Mode::Off, bool* recovered=nullptr, float* weight=nullptr) const {
 
         const int y_beg = grid_h_ / 8, y_end = grid_h_ - grid_h_ / 8;
         const int x_beg = grid_w_ / 8, x_end = grid_w_ - grid_w_ / 8;
@@ -1013,51 +1029,13 @@ public:
                 shortlist(false, threshold);
             if (best >= threshold && grid_w_ >= 192 && grid_h_ >= 128)
                 shortlist(true, threshold * 0.5f);
-            // A foreground object can cover several of the eight landmarks.
-            // On a rejected display match only, look for a small pan using a
-            // separate lattice. Keep the original whole-image RGB check.
-            if (best>=0.20f && recover_display && grid_w_>=128 && grid_h_>=96) {
-                const float bound=std::min(0.18f, original*0.50f);
-                float winner=bound*48.f;
-                int sx=0, sy=0;
-                auto error=[&](int x,int y,int dx,int dy) {
-                    const int i=(y*grid_w_+x)*3;
-                    const int j=i-3*(dy*grid_w_+dx);
-                    return std::abs(edit_proxy[j]-cur_proxy[i])+
-                           std::abs(edit_proxy[j+1]-cur_proxy[i+1])+
-                           std::abs(edit_proxy[j+2]-cur_proxy[i+2]);
-                };
-                for (int y=-6;y<=6;++y) for (int x=-8;x<=8;++x) {
-                    if (!x && !y) continue;
-                    float cost=0;
-                    for (int k=0;k<48 && cost<winner;++k) {
-                        const int px=grid_w_*(2*(k%8)+3)/20;
-                        const int py=grid_h_*(2*(k/8)+3)/16;
-                        cost+=error(px,py,x,y);
-                    }
-                    if (cost<winner) { winner=cost; sx=x; sy=y; }
-                }
-                if ((sx || sy) && sad2d(sx,sy,bound)<bound) {
-                    // Require the translation to explain at least three
-                    // quadrants on independent, denser samples. Reject cuts,
-                    // stationary UI and foreground-only changes.
-                    int supported=0;
-                    for (int q=0;q<4;++q) {
-                        float zero=0,shifted=0;
-                        int n=0;
-                        for(int y=grid_h_*(1+2*(q/2))/6+3;y<grid_h_*(3+2*(q/2))/6;y+=7)
-                            for(int x=grid_w_*(1+2*(q%2))/6+3;x<grid_w_*(3+2*(q%2))/6;x+=7) {
-                                zero+=error(x,y,0,0);
-                                shifted+=error(x,y,sx,sy);
-                                ++n;
-                            }
-                        if (zero>.06f*n && shifted<std::min(.16f*n,zero*.55f)) ++supported;
-                    }
-                    if (supported>=3) {
-                        out_dx=sx; out_dy=sy;
-                        if (recovered) *recovered=true;
-                        return true;
-                    }
+            if (best>=.20f && policy!=pan::Mode::Off) {
+                const auto match=pan::search(policy,grid_w_,grid_h_,edit_proxy,cur_proxy,original,sad2d);
+                if (match.weight>0) {
+                    out_dx=match.x; out_dy=match.y;
+                    if (recovered) *recovered=true;
+                    if (weight) *weight=match.weight;
+                    return true;
                 }
             }
             if (best < threshold) {
@@ -1126,14 +1104,11 @@ public:
                     const int y0 = (field_h_ * band) / bands;
                     const int y1 = (field_h_ * (band + 1)) / bands;
                     const float32x4_t visc = vdupq_n_f32(inv_sc), vzp = vdupq_n_f32(zp);
-                    const float32x4_t v0 = vdupq_n_f32(0.0f), v65535 = vdupq_n_f32(65535.0f);
                     const float32x4_t v_half = vdupq_n_f32(0.5f), v_0125 = vdupq_n_f32(0.125f);
                     const float16x8_t vzero_h = vdupq_n_f16((__fp16)0.0f);
 
                     auto quant_store8 = [&](uint16_t* dst, float16x8_t h8) {
-                        const float32x4_t f0 = vminq_f32(vmaxq_f32(vrndnq_f32(vfmaq_f32(vzp, vcvt_f32_f16(vget_low_f16(h8)), visc)), v0), v65535);
-                        const float32x4_t f1 = vminq_f32(vmaxq_f32(vrndnq_f32(vfmaq_f32(vzp, vcvt_f32_f16(vget_high_f16(h8)), visc)), v0), v65535);
-                        vst1q_u16(dst, vcombine_u16(vqmovn_u32(vcvtq_u32_f32(f0)), vqmovn_u32(vcvtq_u32_f32(f1))));
+                        vst1q_u16(dst, hexen::quantize_lift(h8, visc, vzp));
                     };
                     for (int y = y0; y < y1; ++y) {
                         const int ry = (y < grid_h_) ? y : reflect_index(y, grid_h_);
@@ -1620,8 +1595,9 @@ public:
                     post_view->apply_row_neon(y, src_w_, src_bgra + size_t(y) * src_pitch,
                                               dst_bgra + size_t(y) * dst_pitch, split_x);
                 };
-                while (y0 < y1 && y0 < post_view->cursor_y - post_view->loupe_half) raw_row(y0++);
-                while (y0 < y1 && y1 - 1 > post_view->cursor_y + post_view->loupe_half) raw_row(--y1);
+                const int hh=overlay_extras::SpeedHex::height(post_view->loupe_half);
+                while (y0 < y1 && y0 < post_view->cursor_y - hh) raw_row(y0++);
+                while (y0 < y1 && y1 - 1 > post_view->cursor_y + hh) raw_row(--y1);
             }
             if (y0 >= y1) return;
             auto edit_row = [&](int gy,const float* proxy) -> const float* {
@@ -2131,6 +2107,10 @@ private:
         const float sc = W_.out_scale;
         const float sc025 = 0.25f * sc;
         const float zp = float(W_.out_zp);
+#ifdef HEXEN_FIDELITY
+        trace_alpha.assign(size_t(grid_h_)*grid_w_,0.f);
+        trace_history=use_temp;
+#endif
         const bool do_sig_skip = temporal_sigmoid_skip_;
         pool.parallel_for([&](int band, int bands) {
             const int r0 = (grid_h_ * band) / bands;
@@ -2211,6 +2191,9 @@ private:
                                 // Negative indices also fail the unsigned comparison.
                                 a=vbslq_f32(vcltq_u32(vreinterpretq_u32_s32(ix),vdupq_n_u32(grid_w_)),a,v_zero);
                             }
+#ifdef HEXEN_FIDELITY
+                            vst1q_f32(trace_alpha.data()+size_t(r)*grid_w_+c+off,a);
+#endif
                             er = vfmaq_f32(er, vsubq_f32(pe.val[0], er), a);
                             eg = vfmaq_f32(eg, vsubq_f32(pe.val[1], eg), a);
                             eb = vfmaq_f32(eb, vsubq_f32(pe.val[2], eb), a);

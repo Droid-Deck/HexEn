@@ -1,5 +1,7 @@
 # Hexagon Swin strip autotuner
 
+The [fidelity lab](FIDELITY_LAB.md) adds fixed-input attention replay and independent A640 scaling tests. See the [signed V81 study](FIDELITY_RESULTS.md) for the tested sites, timing conditions and rejection reasons.
+
 The [software distillation search](SOFTWARE_DISTILLATION.md) starts from the installed schedule. It explores shared QKV packing, attention strips and FFN bands together, with cached rejections and independent temporal quality checks. See the [hardware results](SOFTWARE_DISTILLATION.md#hardware-results) before selecting a trial.
 
 Run from the HexEn root with locally converted Preset B and Preset A
@@ -14,10 +16,75 @@ fresh inference results and timing samples.
 .\.venv\Scripts\python.exe -m scripts.tune_npu_strips --sdk-htp
 ```
 
-The default pair is B384 and A512. Use `--target b448`, `--target b512`, `--target b640`
+The default pair is B384 and A512. Use `--target a384`, `--target b448`, `--target b512`, `--target b640`
 or `--target a640` for one of the larger grids. The SDK option
 selects the SDK HTP runtime for the child processes. Omit it for the OS
 runtime. Record results from the two runtimes separately.
+
+## Near the 30 ms budget
+
+The tuner accepts `--target a384` for the 71-block 384 grid. The additional `--ffn` schedules for A384 and B640 keep the installed attention strips, activate the merged final pointwise block and vary the band height. The 16- and 32-row trials do not alter weights or activation bitwidths. Each control belongs to its own comparison. The SDK measurements below use four synthetic parity probes followed by six rounds in rotating, reversed order, with 64 calls per B640 round and 48 per A384 round. Some isolated trials ran while other schedules compiled. Energy samples were incomplete.
+
+~~~powershell
+.\.venv\Scripts\python.exe -B -m scripts.tune_npu_strips --target b640 --sdk-htp --rows 3,2 2,3 3,3 --rounds 6 --runs 64
+.\.venv\Scripts\python.exe -B -m scripts.tune_npu_strips --target b640 --sdk-htp --ffn --rounds 6 --runs 64
+.\.venv\Scripts\python.exe -B -m scripts.tune_npu_strips --target a384 --sdk-htp --rounds 6 --runs 48
+.\.venv\Scripts\python.exe -B -m scripts.tune_npu_strips --target a384 --sdk-htp --ffn --rounds 6 --runs 48
+~~~
+
+See [the pipeline budget](PIPELINE_TUNING.md#limit-qnn-execution-time) to measure the total of two QNN calls using the installed context. Independent graph medians cannot establish a pair's p95.
+
+### Isolated results on X2 Elite Extreme
+
+| Target | Trial | Median ms | p95 ms | Spill MiB |
+| --- | --- | ---: | ---: | ---: |
+| B640 | 2 / 2 control | 20.345 | 20.547 | 28.3125 |
+| B640 | 3 / 2 | 20.459 | 20.654 | 28.4375 |
+| B640 | 2 / 3 | 20.413 | 20.597 | 28.4375 |
+| B640 | 3 / 3 | 20.412 | 20.600 | 28.250 |
+| B640 | Band control | 20.528 | 20.759 | 28.3125 |
+| B640 | Merge 16 | 20.603 | 20.812 | 34.6875 |
+| B640 | Merge 32 | 20.594 | 20.798 | 34.375 |
+| A384 | 7 / 6 control | 28.595 | 28.820 | 5.500 |
+| A384 | 7 / 4 | 28.874 | 29.050 | 5.5625 |
+| A384 | 4 / 6 | 28.409 | 28.601 | 5.375 |
+| A384 | 4 / 4 | 28.780 | 29.008 | 16.250 |
+| A384 | Band control | 28.429 | 28.660 | 5.500 |
+| A384 | Merge 16 | 28.674 | 28.873 | 5.500 |
+| A384 | Merge 32 | 28.586 | 28.816 | 5.625 |
+
+All ten challengers matched the U16 probes. No schedule passed the 1% gain requirement. The best A384 variant used four encoder and six decoder rows. Its initial 0.49% gain became 0.65% on an independent six-round repeat with no concurrent builds. It won all six repeat rounds. The table uses that repeat for A384 attention. Keep the installed schedules.
+
+### Context comparison
+
+The same B640 source measured 20.642 ms alone and 21.658 ms in the installed five-graph context. Registering only the B640 input and output in the full context gave 21.707 ms. Reversing runtime registration gave 21.714 ms. The 384 → 640 pair took 30.641 ms in the usual order and 30.655 ms in reverse. Values are medians of four rotated rounds of 36 executions, with matching output hashes, ION and fixed power. These probes do not identify the cause of the difference.
+
+To test compiler ordering separately, run `python -m scripts.verify_qnn_order` with the local Preset B ladder and SDK. It builds a separate private context under `results/qnn_ladders` with 640 finalized first, restores the normal runtime registration order and compares all twelve presets against the installation. It does not install a model. Keep the generated trial local because it contains model data.
+
+### Finalization order results
+
+Run `python -m scripts.verify_qnn_order --adjacent` to build the two orders starting with 384 and 640 in parallel, then measure them serially. Every order keeps the original runtime registration order and all five graphs in one context. No extra graph switch or second context is required when using a trial. The compiler and SDK are required. All trials use local model data and stay out of the portable distribution.
+
+The numbers here compare **unchanged sampling and arithmetic** in the installed and reordered Preset B ladders. Each row used its own four alternating rounds of 24 executions per preset. Times are medians of the per-round statistics. Independent recompilation can contribute to these differences.
+
+| Compilation order | 640 median ms | 384 → 640 median ms | 384 → 640 p95 ms | 512 → 640 median ms | Graph checks |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 640, 320, 384, 448, 512 | 21.686 → 20.672 | 30.596 → 29.853 | 30.913 → 30.056 | 35.909 → 34.719 | 2×384 regression over 5% |
+| 640, 384, 320, 448, 512 | 21.687 → 20.811 | 30.581 → 30.195 | 30.869 → 30.417 | 35.913 → 35.058 | Passed |
+| 384, 640, 320, 448, 512 | 21.710 → 21.513 | 30.584 → 30.210 | 30.868 → 30.541 | 35.931 → 35.627 | 640 gain under 1% |
+
+Each candidate matched 60 raw U16 outputs across five grids and 96 temporal render hashes across twelve presets on synthetic data. The three trials retained the control's spill allocation at 640. The second order reduced the 640 median by 4.0% but raised the 320 and 384 single-pass medians by 3.2% and 3.5%. It is a candidate for 640-heavy use. No uniform order cleared a 30 ms p95 on the 384 → 640 pair. For that budget, see [first-pass Step](PIPELINE_TUNING.md#limit-qnn-execution-time).
+
+### Sustained replay of the 640, 384, 320, 448, 512 order
+
+Four matched 10-second rounds per configuration used the same synthetic 60 Hz scene, Async, Fast, boost 1.75, Local motion and temporal reprojection. Each cell shows the median of the installed results followed by the trial results. SoC energy is gross rail energy per fresh correction. The four matched samples per configuration do not establish battery life.
+
+| Preset | QNN median ms | QNN p95 ms | Fresh/s | Age p95 ms | SoC mJ/fresh |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1×640 | 21.670 → 20.829 | 22.074 → 21.136 | 41.13 → 44.33 | 51.85 → 51.79 | 428.53 → 403.12 |
+| 384 → 640 | 30.633 → 30.111 | 31.195 → 30.650 | 29.03 → 30.58 | 68.58 → 68.56 | 565.82 → 554.21 |
+
+The 640 preset passed the graph and replay checks. It improved throughput while displayed correction age barely changed. The mixed pair still exceeded 30 ms. Keep the original general-purpose ladder for smaller grids. To try the alternative, use the printed folder for the **640, 384** order followed by `\trial` as the `--config` directory. Exit the running tray app first. Start the normal app again to return to the installed model.
 
 ## Validate a complete stock ladder
 

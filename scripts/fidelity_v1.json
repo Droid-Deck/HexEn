@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "defaults": {
+    "families": ["b", "a"],
+    "grids": [384],
+    "jobs": 2,
+    "runs": 20,
+    "rounds": 4,
+    "count": 2,
+    "limit": 0,
+    "seed": 3108,
+    "shapes": ["544x306", "576x324", "608x342", "576x306", "544x324"]
+  },
+  "presets": {
+    "numerical": {"grids": [384, 512, 640, 320, 448]},
+    "quick": {"grids": [384]},
+    "c32": {"grids": [384]},
+    "cliff": {"grids": [512, 640], "runs": 24},
+    "dynamic": {"grids": [384]},
+    "fidelity-first": {"grids": [384, 512, 640, 320, 448]}
+  }
+}

@@ -25,6 +25,22 @@ int main() {
     assert(resolve_at(0)==4 && resolve_at(1)==3);
     assert(resolve_at(3)==-1 && resolve_at(5)==-1 && resolve_at(6)==-1);
     assert(resolve_at(2,false)==-1 && resolve_at(4,true,2)==-1);
+    auto original=s;
+    s.single=Single::Grid384;
+    assert(!s.same_geometry(original));
+    assert(resolve_at(0)==1 && l.x.reference==461 && l.x.work==384);
+    assert(resolve_at(4)==1 && l.y.work==224);
+    for (int i:{1,2,3,5,6}) assert(resolve_at(i)==-1);
+    presets[1].is_tile_ref=true;
+    assert(resolve_at(0)==-1);
+    presets[1].is_tile_ref=false;
+    s.single=Single::Grid320;
+    assert(resolve_at(4)==3 && resolve_at(0)==3);
+    assert(resolve_at(4,false)==-1 && resolve_at(0,true,2)==-1);
+    assert(protected_span(60,512,320)==40 && protected_span(60,461,320)==51);
+    assert(protected_span(60,288,192)==46 && protected_span(20,288,192)==20);
+    assert(s.width==60 && s.height==60);
+    s=original;
     presets[0].is_2x=true;
     assert(resolve_at(2)==-1); // No 640 to 448 jump.
     s={true,0,255,-100,100,true,true};
@@ -136,5 +152,16 @@ int main() {
         };
         check(l.x,w,g[i-1].w);
         check(l.y,h,g[i-1].h);
+        if (i==2 || i==3) for (int target:{0,1}) {
+            s.single=target ? Single::Grid384 : Single::Grid320;
+            const int best=resolve(presets,engines,i==2 ? 4 : 0,true,1,w,h,s,l);
+            assert(best==(target ? 1 : 3));
+            check(l.x,w,g[target].w);
+            check(l.y,h,g[target].h);
+            for (const Axis* ax:{&l.x,&l.y}) {
+                const double center=ax->right-ax->left;
+                assert(8*(ax->work-center)>=3*(ax->reference-center)-1e-7);
+            }
+        }
     }
 }

@@ -8,6 +8,27 @@ import unittest
 
 
 class FoveatedNRTests(unittest.TestCase):
+    def test_single_grid_benchmark_rejects_fallback_and_reuse(self):
+        from scripts.benchmark_single_foveation import choices, check_jobs
+        arms = list(choices())
+        targets = {name: (f"1x_{work}", bool(grid)) for name, _, grid, work, _ in arms}
+        self.assertEqual(len(arms), len(targets))
+        self.assertEqual(targets["512-step"], ("1x_448", True))
+        self.assertEqual(targets["512-320"], ("1x_320", True))
+        self.assertEqual(targets["448-384"], ("1x_384", True))
+        jobs = [dict(name=name, working_preset=work, foveation=dict(enabled=enabled),
+                     protected_center="40% x 40%" if enabled else "",
+                     frames=[dict(npu_calls=1, qnn_ms=22, processing_ms=24)])
+                for name, (work, enabled) in targets.items()]
+        check_jobs(jobs, targets, 1)
+        with self.assertRaisesRegex(ValueError, "order"):
+            check_jobs(jobs[:-1], targets, 1)
+        with self.assertRaisesRegex(ValueError, "fallback"):
+            check_jobs(jobs[:-1] + [dict(jobs[-1], protected_center="")], targets, 1)
+        jobs[-1]["frames"][0]["npu_calls"] = 0
+        with self.assertRaisesRegex(ValueError, "dispatch"):
+            check_jobs(jobs, targets, 1)
+
     def test_ladder_and_mapping(self):
         compiler = shutil.which("g++" if os.name == "nt" else "c++")
         if not compiler and os.name == "nt":

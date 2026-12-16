@@ -20,9 +20,28 @@ Read the printed run folder under `results/pipeline`. Each run has `runs.json` f
 
 Replace `run-EXAMPLE` with the chosen run. Alternatively, append `--install` to the measurement command. Installation requires at least two rounds of six seconds or more with a common energy source. It atomically replaces one local profile per model key. Any previous version is saved as `.json.bak`. For rollback, close HexEn, move the numbered JSON file out of `results/pipeline` and optionally restore its backup. Run folders and profiles are excluded from portable builds.
 
+### Limit QNN execution time
+
+Add `--max-qnn-ms 30` to require p95 QNN execution time of 30 ms or less **in every round**. This checks the measured total for the pass pair. The CPU bridge, image composition and time spent displaying an older correction are outside that measurement. Cached results cannot qualify as zero-time executions. The limit is optional and applies during calibration. It does not change the live clock policy.
+
+~~~powershell
+.\HexEn.ps1 --tune-pipeline --native --boost 1.35 --rail SOC --presets 2x_384_640 --reference 2x_512_640 --strategies off first --centers 45 --rounds 2 --seconds 8 --max-age 70 --max-qnn-ms 30 --seed 46
+~~~
+
+Check the rejection reasons in the console or each row's `reasons` in `report.json`. Passing the QNN budget alone does not qualify a preset. Check fresh corrections per second, age, suppression, source FPS and image error. Energy ranking still requires a common measured rail.
+
+On X2 Elite Extreme with AC power, the command above ran two eight-second rounds per setting at 120 Hz. The CPU used the optimized NEON input conversion. The more demanding 512 → 640 reference is fixed across both rows. Both had zero suppression.
+
+| Preset B 384 → 640 | Working grids | QNN median ms | Worst QNN p95 ms | Age p95 ms | Fresh/s | Weighted error |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Uniform | 384 → 640 | 30.52 | 31.17 | 69.04 | 30.28 | 2.817 |
+| First pass Step, 45% center | 320 → 640 | 28.12 | 28.81 | 64.77 | 32.16 | 2.598 |
+
+Only Step passed every limit in these two rounds. An earlier sweep during graph compilation fell below 30 fresh corrections per second in one Step run, even though QNN stayed within budget. Step changes the first pass's sample positions. The second grid remains uniform and Local motion stays enabled. The result is specific to the generated scene. It does not establish bitwise equivalence, game FPS or battery savings.
+
 ## Use the result
 
-Restart HexEn. Match the tested settings and turn on **Tools → Auto**. For the example above choose Preset B, any real-time 2× preset, Native, 1.35× boost, Async and Local motion. Leave the NPU cap off. **Auto: CAL** means a measured choice is active. **Auto: ON** uses ordinary Auto. To take over, turn Auto off or pick a preset manually. Editing the calibrated sampling geometry also leaves Auto. Preview and outline stay available.
+Restart HexEn. Match the tested settings and turn on **Auto** in the top row (**Tools → Auto** in r8). For the example above choose Preset B, any real-time 2× preset, Native, 1.35× boost, Async and Local motion. Leave the NPU cap off. **Auto: CAL** means a measured choice is active. **Auto: ON** uses ordinary Auto. To take over, turn Auto off or pick a preset manually. Editing the calibrated sampling geometry also leaves Auto. Preview and outline stay available.
 
 - The model key includes the manifest, sampled compiled context, context and runtime timestamps, and processor information. Recalibrate after changing builds, drivers, power plans or cooling. The key is only a cache hint.
 - Auto checks AC or battery, frame dimensions, 1× or 2×, worker count, Sync or Async, Native or Fast, boost, motion, reprojection, NPU cap and Sync deadline. It expects 100% strength, neutral image controls, temporal 0.30, HUD Guard off and standard pair timing. It leaves stored manual sampling settings intact. Tiled still-image presets and `--no-prefs` skip calibration.
@@ -203,6 +222,128 @@ Repeat with `--pan-recovery`, then repeat both with seed 108 in reverse order. T
 | 320 → 384 | On | 40.7% | 51.37 | 6.728 | 6.871 |
 
 Neither grid passed the 5% suppression limit. The smaller grid also increased frame-to-frame error. Expect `No eligible result` and exit code 2 on these trials. These are synthetic stress results, independent of the Neon Abyss 2 observations.
+
+## Matching and confidence
+
+**Keep pan recovery in replay.** Scaling the search helped a little on the 384 grid. On 512 the r8 matcher already found the same offsets in our fixed-cadence test, and fading its corrections increased weighted error by 8.2%. None of the stress configurations met the 5% suppression limit. Live Local motion, existing profiles and Auto keep their previous behavior.
+
+The control here is the r8 **experimental** matcher. All four modes use the same full-image check and require three supporting quadrants. **Scaled** sizes the search and sample spacing independently on each axis and caps the influence of foreground outliers when selecting a candidate. **Blend** uses the residual error and quadrant support to scale just the recovered neural correction. **Combined** applies both changes. Failed matches still show the current source. No policy writes a recovered edit into history.
+
+### Timed comparison
+
+Snapdragon X2 Elite Extreme on AC, 2880 × 1800 synthetic input at 120 Hz, Native, boost 1.35, eight threads, Async Local motion and first-pass foveation at 45%. Each row averages four six-second measurements after two seconds of warmup, reversing the order on the second round of each seed. The reference is a current-frame uniform 512 → 512 pass pair from the same model family. Age is the mean of per-run p95 correction ages. Error weights center, rim and temporal error 50%, 25% and 25%. Lower is better.
+
+| Model | Working grids | Policy | Suppressed | Fresh/s | Age (ms) | Error | Temporal |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| B | 320 → 384 | r8 | 40.55% | 50.40 | 35.53 | 6.702 | 6.791 |
+| B | 320 → 384 | Scaled | 35.61% | 52.27 | 35.56 | 6.675 | 6.694 |
+| B | 320 → 384 | Blend | 40.85% | 51.30 | 35.57 | 6.624 | 6.625 |
+| B | 320 → 384 | Combined | 35.21% | 52.29 | 35.50 | 6.602 | 6.578 |
+| B | 320 → 512 | r8 | 16.77% | 44.31 | 50.00 | 4.675 | 4.828 |
+| B | 320 → 512 | Scaled | 16.46% | 43.90 | 50.59 | 4.652 | 4.785 |
+| B | 320 → 512 | Blend | 16.86% | 44.39 | 51.74 | 5.103 | 5.061 |
+| B | 320 → 512 | Combined | 16.76% | 44.11 | 51.78 | 5.117 | 5.078 |
+| A | 320 → 384 | r8 | 58.90% | 17.42 | 103.25 | 9.334 | 8.283 |
+| A | 320 → 384 | Scaled | 58.56% | 17.83 | 102.39 | 9.297 | 8.170 |
+| A | 320 → 384 | Blend | 56.97% | 18.52 | 102.56 | 9.304 | 8.194 |
+| A | 320 → 384 | Combined | 57.39% | 18.02 | 102.38 | 9.293 | 8.167 |
+| A | 320 → 512 | r8 | 55.51% | 12.97 | 144.13 | 8.577 | 6.832 |
+| A | 320 → 512 | Scaled | 54.08% | 12.64 | 144.09 | 8.584 | 6.841 |
+| A | 320 → 512 | Blend | 55.26% | 12.79 | 144.08 | 8.632 | 6.825 |
+| A | 320 → 512 | Combined | 53.76% | 13.00 | 144.02 | 8.633 | 6.849 |
+
+The 64 stress runs used seeds 91 and 108. All 16 ordinary-motion control runs on B (seed 46) had zero suppression. On A the age alone exceeded the 56 ms budget on both grids. The next useful experiment there is reducing correction age before tuning match strength.
+
+### Same corrections at fixed cadence
+
+Timing can change which edit is available when a frame arrives. To isolate matching and blending, we replayed identical completed Preset B edits for all policies at 90, 120 and 144 Hz with simulated latencies of 16 ms for 384 and 21 ms for 512. These are test inputs. Each grid averages four stress seeds at three rates. Suppression counts only frames with a completed edit. Quality includes startup frames.
+
+| Policy | 384 suppressed | 384 error | 384 temporal | 512 suppressed | 512 error | 512 temporal |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Live policy (off) | 49.05% | 6.8223 | 6.6597 | 43.20% | 5.5467 | 5.5628 |
+| r8 | 41.86% | 6.7645 | 6.5535 | 10.07% | 4.5468 | 4.5649 |
+| Scaled | 40.34% | 6.7526 | 6.5335 | 10.07% | 4.5468 | 4.5649 |
+| Blend | 41.86% | 6.7832 | 6.6445 | 10.07% | 4.9193 | 4.8420 |
+| Combined | 40.34% | 6.7765 | 6.6354 | 10.07% | 4.9193 | 4.8420 |
+| Guarded | 40.34% | 6.7835 | 6.6561 | 10.07% | 4.5491 | 4.5565 |
+
+On 384, the apparent timed win for Combined disappeared with identical edit timing. Scaled alone reduced suppression by 1.52 percentage points and weighted error by 0.18% relative to r8. Guarded delayed fading until the final quarter of the residual budget and used a smaller penalty for three-quadrant matches. It still lost to Scaled on 384. All six policies produced identical scores in four ordinary-motion controls at 120 Hz. These synthetic comparisons do not establish gameplay quality or battery life.
+
+### Reproduce the comparison
+
+```powershell
+.\HexEn.ps1 --tune-pipeline --compare-pans --native --boost 1.35 --rail SOC --presets 2x_384_512 2x_384 --strategies first --centers 45 --rounds 2 --seconds 6 --max-age 56 --seed 91 --stress
+.\.venv\Scripts\python.exe -B -m scripts.compare_pan_fidelity --seeds 91 108 133 207 --hz 120
+```
+
+Repeat the first command with seed 108, then run both seeds with `--bundle models\dlss5_preseta_unified`. For the B control use seed 46 and omit `--stress`. Repeat the second command at 90 and 144 Hz, then with `--normal --seeds 46 207 --hz 120`. Timed trials write `comparison.md`, `comparison.json` and `runs.json` under `results/pipeline/run-*`. Fixed trials write `results.json` under `results/pipeline/fixed-*`. Neither command installs a profile.
+
+## Async input timing
+
+Use `--compare-cadence` to compare automatic timing with the [experimental timing policy](ATTENTION_AND_TEMPORAL.md#longer-inference-times). This requires uncapped Async with Local motion. Run order reverses in the second round. Each trial writes `comparison.md`, `comparison.json` and `runs.json` under `results/pipeline/run-*`. No profile can be installed from this comparison.
+
+~~~powershell
+.\HexEn.ps1 --tune-pipeline --bundle models\dlss5_preseta_unified --compare-cadence --native --boost 1.35 --rail SOC --presets 1x_384 1x_448 --strategies off --rounds 2 --seconds 6 --max-age 56 --seed 46
+~~~
+
+**Pickup** measures how old the input is when inference starts. **First use** measures age on the first accepted presentation of a newly computed correction. **Age** also counts presentations that reuse it. The report gives the mean of per-run p95 values for all three. Check fresh corrections per second and suppression alongside age.
+
+On the X2 Elite Extreme, this 120 Hz synthetic test produced the following two-round averages. The new timing policy remains optional. Other graph builds were still running during this comparison, so small differences may reflect system load.
+
+| Preset A | Timing | Pickup ms | First use ms | Age ms | Fresh/s | Suppressed | Error |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1×384 | Automatic | 7.98 | 43.97 | 60.64 | 33.18 | 0.1% | 5.568 |
+| 1×384 | Fresh cadence | 0.54 | 35.93 | 60.51 | 29.81 | 0.8% | 5.562 |
+| 1×448 | Automatic | 7.30 | 52.46 | 77.33 | 22.97 | 0% | 5.775 |
+| 1×448 | Fresh cadence | 2.93 | 50.33 | 77.17 | 24.25 | 0% | 5.781 |
+
+At 384 the first accepted correction arrived roughly one source interval sooner. Lower throughput meant more presentations reused it, so overall p95 age barely moved. Both grids still missed the 56 ms target. The earlier four-second screen on 320 → 384 recorded zero waits because the next input was outside the timing window.
+
+### Checking delivery and energy together
+
+The cadence report now tests every round against the configured limits for correction age, fresh corrections per second, suppression and presentation rate. It lists the failed limits even when the average passes. A measurement comparison cannot install a profile. The energy column uses the median gross millijoules per fresh correction on one rail and requires a common source and valid readings in every round. A dash means the measurements cannot be compared.
+
+In the r9 follow-up, add `1x_320` to the preset list above and run it once with `--hz 90` and once with `--hz 120`. Each row shows automatic → fresh cadence on the same 2880 × 1800 synthetic replay with Preset A, Local motion, native composition, seed 46, 8 threads and two reversed six-second rounds. The age column averages the per-run p95. SoC energy includes other applications.
+
+| Input | Grid | Age in ms | Fresh/s | SoC mJ per fresh |
+| --- | --- | ---: | ---: | ---: |
+| 90 Hz | 320 | 46.58 → 46.45 | 46.27 → 45.08 | 423 → 439 |
+| 90 Hz | 384 | 68.75 → 57.57 | 32.29 → 30.08 | 688 → 657 |
+| 90 Hz | 448 | 79.76 → 79.89 | 25.23 → 26.19 | 869 → 807 |
+| 120 Hz | 320 | 43.93 → 43.91 | 45.20 → 46.86 | 482 → 464 |
+| 120 Hz | 384 | 60.50 → 60.33 | 32.90 → 29.67 | 624 → 672 |
+| 120 Hz | 448 | 77.05 → 76.96 | 20.98 → 24.40 | 1,015 → 866 |
+
+Only 320 cleared the 56 ms age and 30 fresh/s targets in every round at both rates. Start there for that budget. At 90 Hz, cadence saved about one frame of age on 384 but still missed 56 ms. At 120 Hz the same mode improved first use from 43.93 to 35.63 ms while lowering fresh delivery below 30/s. Leave automatic timing as the default. The 90 Hz 448 cadence arm took zero waits, so differences in that row do not establish a scheduling gain. These short runs do not predict gameplay or battery life.
+
+### Does faster A384 inference deliver a newer correction?
+
+We repeated the seed 46 cadence test on the matched five-graph control and the [D4 A384 trial](FIDELITY_RESULTS.md). Both use the same front and back weights and only the 384 graph changed. The player sampled the same moving 2880 × 1800 scene, with native composition, 1.35× Boost, eight threads, Local motion and a shared 2×512 reference. Each rate used two reversed rounds of stock and D4 under both policies. The full 120 Hz comparison was repeated after a missing power window. The table uses the complete runs with Windows SoC counters on AC.
+
+| Input and timing | Median QNN ms | Correction age p95 ms | Fresh/s | Gross SoC mJ per fresh |
+| --- | ---: | ---: | ---: | ---: |
+| 90 Hz automatic | 29.11 → 28.64 | 68.58 → 68.48 | 33.34 → 33.52 | 564 → 557 |
+| 90 Hz cadence | 29.35 → 28.84 | 57.66 → 57.76 | 30.08 → 30.94 | 590 → 582 |
+| 120 Hz automatic | 29.11 → 28.62 | 60.52 → 60.37 | 32.92 → 32.49 | 636 → 645 |
+| 120 Hz cadence | 29.36 → 28.65 | 60.41 → 60.44 | 29.61 → 31.90 | 668 → 639 |
+
+Each cell shows stock → D4. Timings average the two per-run statistics. D4 improved execution in all four comparisons. Age changed by less than 0.2 ms in every row. At 120 Hz with cadence the trial accepted more corrections per second, but first-use p95 rose from 35.71 to 43.72 ms. The faster graph reached a different part of the input cycle. No row reached the 56 ms age target. Keep the existing defaults. Treat energy as a short synthetic measurement and compare only within a row.
+
+### When a shorter wait helps
+
+We repeated the comparison on seed 93 with both the 60 Hz and 120 Hz targets. The B trials used the 384 → 640 preset, first-pass Step at 45% when specified, a 512 → 640 reference and seven seconds per run. The A trials used the previous A settings and six seconds. These paired tests ran under CPU compilation load. Read each comparison within its row.
+
+| Source | Preset | p95 age, automatic → cadence (ms) | Fresh/s, automatic → cadence |
+| --- | --- | ---: | ---: |
+| 60 Hz | A 1×384 | 68.94 → 52.43 | 33.33 → 28.87 |
+| 60 Hz | A 1×448 | 85.67 → 85.70 | 24.32 → 23.99 |
+| 60 Hz | A 320 → 384 | 102.57 → 102.64 | 19.57 → 19.56 |
+| 60 Hz | B 384 → 640 uniform | 77.53 → 69.44 | 28.97 → 28.41 |
+| 60 Hz | B 384 → 640 Step | 69.41 → 52.85 | 30.50 → 28.81 |
+| 120 Hz | B 384 → 640 uniform | 69.30 → 69.24 | 29.31 → 28.97 |
+| 120 Hz | B 384 → 640 Step | 68.92 → 61.03 | 32.04 → 29.70 |
+
+On A 1×384 at 60 Hz, the new policy met the 56 ms age goal but fell below 30 fresh corrections per second. A 1×448 and 320 → 384 never entered the wait window. For those settings the extra timing option adds no demonstrated benefit. The B Step pair reduced age by about one display interval at each rate. A dedicated first-pass profile still requires a separate calibration with the normal timing policy.
 
 ## Low frame rates and early refresh
 

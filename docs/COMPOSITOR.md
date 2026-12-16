@@ -4,9 +4,46 @@
 
 The [peripheral compression design in Wilsjo2's OptiScaler fork](https://github.com/wilsjo2/OptiScaler-DLSSNR-PreSR-Multipass/blob/a8a7a950c9fc1fe553a28bc607149a1178fe1a95/docs/NR-SPATIAL-COMPRESSION.md) credits [Yuri Grib's spatial mapping](https://github.com/BeliyG3/optimizer-fps-dlss5/tree/64902dd6a02460e5f6b778504ec2a4005faf4d9c). HexEn uses the same idea with a fixed, manually positioned center. There is no eye tracking. The original game pixels stay at display resolution.
 
-The reference is the selected 1× preset. The next smaller installed 1× grid must keep at least 80% of both dimensions. The engine fits the source aspect ratio to the reference and reuses available padding on the smaller grid. In each axis the center translates by a whole number of samples. For distance `d` outside it, the packed distance is `d / (1 + k·d)`, where `k` is the difference of the reciprocal packed and source margins. This preserves the slope at the boundary. The inverse changes the sign of `k`.
+The reference is the selected 1× preset. In **Step**, the next smaller installed 1× grid must keep at least 80% of both dimensions. The engine fits the source aspect ratio to the reference and reuses available padding on the smaller grid. In each axis the center translates by a whole number of samples. For distance `d` outside it, the packed distance is `d / (1 + k·d)`, where `k` is the difference of the reciprocal packed and source margins. This preserves the slope at the boundary. The inverse changes the sign of `k`.
 
 The worker builds forward and inverse coordinate tables on geometry changes. The four-tap NEON input sampler and existing Surface Match or RGB-JBU compositor use those tables. No additional neural pass is required. Preview and outline draw after snapshots. Changing the mapping clears temporal and exact-reuse state with the async producer paused. The static-pixel history gate remains available. Global temporal shift estimation is suspended on the warped grid because a constant pan changes scale near the edges.
+
+### Fixed single-pass grids
+
+In the source build, **1x Grid → 384** and **320** select an installed graph by width on Sync 448 and 512. The selected preset sets the reference sampling density. Missing targets, tiled presets, other 1× widths and Async 1× stay uniform. Two-pass policies are independent. Profiles store `single` as `"step"`, `"384"` or `"320"`. Missing or unknown values select Step.
+
+A very wide protected region can leave almost no samples near an edge. For fitted reference length R and working capacity W, the protected length C must satisfy `W − C ≥ 3/8 × (R − C)`. The fixed modes cap each slider request at the largest whole percentage that meets this condition, after aspect fitting. This bound reserves samples across both margins combined. It does not guarantee a minimum local density at the outermost pixels. The footer and outline use the resulting map. Slider settings survive a change of preset. The ordinary Step and 2× policies keep their existing limits.
+
+#### Preset A replay at 2880 × 1800
+
+The Snapdragon X2 Elite Extreme ran the installed five-grid Preset A ladder through the normal player with Sync, eight threads, native composition, boost 1 and temporal weight 0.30. Four rounds alternated forward and reverse order with eight warm-ups and 20 timed frames per choice. Each timed frame made one inference. The numbers below pool 80 samples per row. Processing includes packing, inference, decoding and composition. Capture, presentation and the game are outside the timer.
+
+| Reference → working grid | Protected width × height | Median QNN (ms) | Median processing (ms) | p95 processing (ms) |
+| --- | --- | ---: | ---: | ---: |
+| Uniform 320 | — | 21.31 | 23.52 | 24.16 |
+| Uniform 384 | — | 29.22 | 31.75 | 33.25 |
+| Uniform 448 | — | 38.07 | 40.64 | 41.88 |
+| 448 → 384 | 60% × 60% | 29.23 | 31.60 | 32.91 |
+| 448 → 320 | 60% × 60% | 21.39 | 23.49 | 24.24 |
+| Uniform 512 | — | 48.16 | 51.08 | 52.49 |
+| 512 → 448 (Step) | 60% × 60% | 37.72 | 40.15 | 41.41 |
+| 512 → 384 | 60% × 60% | 29.24 | 31.66 | 32.72 |
+| 512 → 320 | 51% × 46% | 21.36 | 23.44 | 24.09 |
+
+All 80 frames for each fixed 320 choice finished processing under 30 ms in this run. Both fixed 384 options exceeded 30 ms at p95 for inference alone. Across runs, other system activity can increase tail latency.
+
+For fidelity, two separate two-frame scenes compare each result to its **own full uniform reference**. The first two columns measure mean absolute RGB8 error inside the central 40% × 40% rectangle and everywhere outside. The last two measure the error in the signed frame-to-frame changes. Each scene has equal weight. Smaller is closer to that reference.
+
+| Reference | Sampling | Center | Outside | Center change | Outside change |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 448 | Uniform 320 | 2.443 | 2.407 | 0.992 | 0.925 |
+| 448 | 448 → 320 | 2.830 | 2.671 | 0.818 | 0.798 |
+| 512 | Uniform 320 | 1.811 | 2.171 | 0.746 | 0.802 |
+| 512 | 512 → 320 | 1.812 | 2.164 | 0.648 | 0.663 |
+
+For a 30 ms processing target, try 512 → 320 with the default sliders. Its average center error was essentially tied with uniform 320, with smaller errors in frame-to-frame changes. The better center result varied by scene. Reducing the center to 40% looked promising on a separate calibration sequence but increased center error to 1.917 on the two comparison scenes. Uniform 320 was closer in average spatial error for the 448 reference. Preserving sample spacing cannot guarantee identical neural corrections. Two frame pairs are too few to establish a visual or motion-quality win.
+
+Reproduce with `python -m scripts.benchmark_single_foveation --frames-list <private-list>` from the source checkout. Use the [private scene splits](PRESET_A_GRID_STUDY.md) and add `--sweep` for the calibration-only center sweep. The script keeps numeric results in the ignored `results/fidelity_v1/single_foveation/` directory and removes temporary renders.
 
 ### Two-pass sampling
 
@@ -85,7 +122,9 @@ The optional `image` object in each `--render-batch` job accepts integer percent
 
 ## What changed
 
-The display thread prepares the horizontal indices for each group of four output pixels once per frame. In Surface Match and RGB-JBU, a contiguous NEON LD3 plus byte-table lookups gathers the neighboring RGB samples. Groups spanning more than four grid columns retain the general gather. Loads stay within the source row even with a motion shift. The plain loupe computes only aligned blocks that intersect the lens and keeps the existing opaque copy and outline. HUD Guard and X-Ray retain full-row processing.
+The display thread prepares the horizontal indices for each group of four output pixels once per frame. In Surface Match and RGB-JBU, a contiguous NEON LD3 plus byte-table lookups gathers the neighboring RGB samples. Groups spanning more than four grid columns retain the general gather. Loads stay within the source row even with a motion shift. The cursor-following **Split → Loupe** comparison computes only aligned blocks that intersect the lens and keeps the existing opaque copy and outline. HUD Guard and X-Ray retain full-row processing.
+
+The separate [panel lens](OVERLAY_PLAN.md#lens-rendering-and-verification) samples the completed enhanced surface at desktop coordinates. Its size changes the visible aperture. Both sizes keep the selected preview pair and the original pixel scale. A drag updates only the window pixels and can reuse a static result.
 
 Both compositors now round the signed correction to the nearest integer, with ties to even, before saturating the sum with the original byte. Previously, adding a small correction to a bright source in FP16 could turn nearby values into artificial half-integer ties. The change intentionally affects pixel values. The grid, taps, network precision, history, and boost stay unchanged.
 
