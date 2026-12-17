@@ -374,7 +374,7 @@ def export_unified_bundle(
     weights_source: Path,
     out_dir: Path,
     res_keys: list[str],
-    sdk_lib_dir: Path,
+    sdk_lib_dir: Path | None,
     *,
     preset: str = "auto",
     wbits_vit: int = 4,
@@ -772,7 +772,7 @@ def main() -> None:
     wbits_vit = args.wbits_vit if args.wbits_vit is not None else prof["wbits_vit"]
     alpha_vit = 0.0 if wbits_vit == 4 else prof["alpha_vit"]
 
-    sdk_lib_dir = discover_qnn_sdk(args.qnn_sdk)
+    sdk_lib_dir = None if args.export_only else discover_qnn_sdk(args.qnn_sdk)
     presets_to_run = ["preset-b", "preset-a"] if args.preset == "both" else [args.preset]
     built_outputs: list[Path] = []
     suffix = "4k_ref" if args.profile == "ref4k" else "unified"

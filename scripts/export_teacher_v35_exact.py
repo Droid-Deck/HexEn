@@ -30,7 +30,13 @@ import shutil
 import subprocess
 from types import SimpleNamespace
 import numpy as np
-from scipy.special import erf
+try:
+    from scipy.special import erf
+except ModuleNotFoundError as exc:
+    if exc.name != "scipy":
+        raise
+    # DroidDeck's ARM64 converter ships a small libm kernel instead of SciPy.
+    from erf_android import erf
 
 from nrprobe.blocks import PHASES, window_pack, window_unpack
 from scripts import check_teacher_hexagon_fidelity as fid

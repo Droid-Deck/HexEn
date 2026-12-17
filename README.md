@@ -1,3 +1,5 @@
+For the DroidDeck port, see [Android builds](android/README.md). The original Windows instructions follow.
+
 <p align="center">
   <img src="docs/images/hexen_logo.png" alt="HexEn · Hexagon Neural Visual Enhancer" width="840" />
 </p>
