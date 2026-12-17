@@ -520,6 +520,8 @@ def apply_exact_smoothquant_preseta(
 class TeacherV35PresetABuilder(v35.TeacherV35Builder):
     """Hexagon V81 QNN HTP builder for 71-block Preset-A with vectorized multi-head Swin & W4 C=1024/512/256."""
 
+    batch_windows = False  # Only the FP16 GPU compiler ignores activation ranges.
+
     def __init__(
         self,
         out_graph: Path,
@@ -772,7 +774,7 @@ class TeacherV35PresetABuilder(v35.TeacherV35Builder):
                 f"{nm}_atr", "Reshape", [att],
                 self.add_act_b(f"{nm}_atr", [1, h, w_sz, c], ab, copy_enc=self.tensors[at]["enc"]),
             )
-        elif heads > 1 and c >= self.vec_mha_min_c:
+        elif heads > 1 and (c >= self.vec_mha_min_c or self.batch_windows):
             # Hybrid Batched-Prep Single-Window-Pack Multi-Head Swin (M4_bprep_win1, silicon-verified!):
             # 1x batched L2Norm + 1x Pad + 1x channel-wide Window-Pack Transpose + exact per-head
             # batch-1 MatMul/Softmax(beta=temp[hi])/MatMul + 1x Unpack Transpose + 1x Unpad.
@@ -829,7 +831,35 @@ class TeacherV35PresetABuilder(v35.TeacherV35Builder):
 
             # 4. Exact per-head batch-1 MatMul / Add / Softmax(beta=temp[hi]) / MatMul (zero temp dynamic-range loss!)
             at_outs = []
-            for hi in range(heads):
+            batch = self.batch_windows
+            if batch:
+                # Adreno computes in FP16. Batch windows and heads and keep
+                # the learned temperature and positional bias for each head.
+                def op(tag, kind, inputs, shape, params=None):
+                    name = f"{nm}_{tag}"
+                    out = self.add_act_b(name, shape, ab, range_key=unit_sym_rk)
+                    return self.add_node(name, kind, inputs, out, params or [])
+
+                packed = [n_win, 64, heads, 32]
+                tokens = [n_win, heads, 64, 32]
+                scores = [n_win, heads, 64, 64]
+                def split(tag, tid):
+                    r = op(tag+"split", "Reshape", [tid], packed)
+                    return op(tag+"heads", "Transpose", [r], tokens, perm)
+
+                q, k, v = split("q", qw_all), split("k", kw_all), split("v", vw_all)
+                temp = self.get_or_add_static_b(f"{nm}_temp", f"{nm}_temp", w["temp"].reshape(1, heads, 1, 1), 16)
+                bias = self.get_or_add_static_b(f"{nm}_bias", f"{nm}_bias", w["prior"].reshape(1, heads, 64, 64), 16)
+                sc = op("scores", "MatMul", [q, k], scores, [dict(name="transpose_in1", value=True, kind="bool")])
+                scaled = op("scaled", "ElementWiseMultiply", [sc, temp], scores)
+                logits = op("logits", "ElementWiseAdd", [scaled, bias], scores)
+                probs = op("probs", "Softmax", [logits], scores,
+                           [dict(name="axis", value=3, kind="uint"), dict(name="beta", value=1.0, kind="float")])
+                att = op("weighted", "MatMul", [probs, v], tokens)
+                merged = op("merge", "Transpose", [att], packed, perm)
+                at_all = op("acat", "Reshape", [merged], [1, n_win, 64, c])
+                self.mac_count += 2 * heads * n_win * 64 * 64 * 32
+            for hi in range(0 if batch else heads):
                 rg = [dict(name="ranges", shape=[4, 3], values=[0, 1, 1, 0, n_win, 1, 0, 64, 1, hi * 32, (hi + 1) * 32, 1], kind="tensor_i32")]
                 qw = self.add_node(f"{nm}_qw{hi}", "StridedSlice", [qw_all], self.add_act_b(f"{nm}_qw{hi}", [1, n_win, 64, 32], ab, copy_enc=self.tensors[qw_all]["enc"]), rg)
                 kw = self.add_node(f"{nm}_kw{hi}", "StridedSlice", [kw_all], self.add_act_b(f"{nm}_kw{hi}", [1, n_win, 64, 32], ab, copy_enc=self.tensors[kw_all]["enc"]), rg)
@@ -867,11 +897,12 @@ class TeacherV35PresetABuilder(v35.TeacherV35Builder):
                 ))
 
             # 5. Single Concat + single channel-wide Unpack Transpose + single Unpad
-            at_all = self.add_node(
-                f"{nm}_acat", "Concat", at_outs,
-                self.add_act_b(f"{nm}_acat", [1, n_win, 64, c], ab, range_key=f"{rnm}_hcat"),
-                [dict(name="axis", value=3, kind="uint")],
-            )
+            if not batch:
+                at_all = self.add_node(
+                    f"{nm}_acat", "Concat", at_outs,
+                    self.add_act_b(f"{nm}_acat", [1, n_win, 64, c], ab, range_key=f"{rnm}_hcat"),
+                    [dict(name="axis", value=3, kind="uint")],
+                )
             enc_a = self.tensors[at_all]["enc"]
             u1 = self.add_node(f"{nm}_u1", "Reshape", [at_all], self.add_act_b(f"{nm}_u1", [nh, nw, 8, 8 * c], ab, copy_enc=enc_a))
             u2 = self.add_node(f"{nm}_u2", "Transpose", [u1], self.add_act_b(f"{nm}_u2", [nh, 8, nw, 8 * c], ab, copy_enc=enc_a), perm)

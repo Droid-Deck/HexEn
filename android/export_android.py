@@ -12,6 +12,7 @@ parser.add_argument("--output", type=Path, default=Path("model"))
 parser.add_argument("--detail", action="store_true")
 args = parser.parse_args()
 model = args.output.resolve()
+c.v35a.TeacherV35PresetABuilder.batch_windows = args.chip == "gpu"
 # Keep the existing W4 schedule and slot name for both field sizes.
 if not args.detail:
     c.RES_SPECS["320"] = (128, 64, 128, 64)
